@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Cameras and tolls on a drive, as on iPhone.** A driving route lists the speed, red-light, average-speed and toll cameras it drives into, in order with their distance, and draws them on the map with traffic lights and stop signs. All of it comes from OpenStreetMap (Overpass); where OSM has nothing, nothing is shown. NYC DOT traffic cameras draw with their live picture, which opens in a card; the camera list is proxied by the `google` Edge Function (`GET /nyc/cameras`) because it has no CORS headers.
+
 ## 1.0.9 — 2026-11-22
 
 Syncs with iPhone build 76.
