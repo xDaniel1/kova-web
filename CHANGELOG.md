@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **Lower Google cost.**
+  - **Place panel:** looks places up with a free id-only search and then one Details call. Before, it used an Atmosphere Text Search.
+  - **Lists:** ask for Pro fields only, so results rows no longer show stars or hours. The place panel still does.
+  - **Photos:** load only when on screen, and the photo sorter uses only photos already shown.
+- **Edge function limits:** a per-IP rate limit, a daily cap and a kill switch; see `docs/google-cost.md`.
+- **CI:** e2e mocks Google; one live check runs after each deploy of main.
+
 ## 1.0.11 — 2026-11-24
 
 Syncs with iPhone build 77.

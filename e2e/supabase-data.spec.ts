@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, test } from './fixtures'
 
 test('Tower disabling indoor maps prevents venue and cell requests', async ({ page }) => {
   let requests = 0

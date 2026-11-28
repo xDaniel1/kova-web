@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, test } from './fixtures'
 
 // iPhone builds 19-20 parity: Kova's own 3D trees from tree_cover_tiles, from zoom 15.
 test('Central Park plants Kova trees from our tree tiles', async ({ page }) => {

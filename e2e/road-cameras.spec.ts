@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, test } from './fixtures'
 
 // Cameras and tolls along a drive (iPhone build 77). The data comes from public OpenStreetMap
 // servers, so the panel must be honest when they are down and when nothing is mapped.

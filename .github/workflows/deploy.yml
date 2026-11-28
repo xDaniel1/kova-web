@@ -32,6 +32,7 @@ jobs:
           VITE_MAPBOX_TOKEN: ${{ secrets.MAPBOX_TOKEN }}
           VITE_CHANNEL: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'production' || 'test' }}
       - run: npx playwright install --with-deps chromium
+      # Google is mocked (e2e/fixtures.ts); only live-google below calls it for real.
       - run: npm run e2e
         env:
           CI: true
@@ -50,3 +51,22 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@v4
+
+  live-google:
+    # The one real Google check (billed): after a deploy of main only, never on pull requests,
+    # against the live site, Chrome only. See e2e/live/google.live.spec.ts.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: deploy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npm run e2e:live
+        env:
+          CI: true
+          E2E_BASE_URL: https://app.kovamaps.com

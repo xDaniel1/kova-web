@@ -1,10 +1,11 @@
 import { roleLabel, type FavoritePatch } from '../lib/favorites'
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type SyntheticEvent } from 'react'
 import { lookupPlace, photoURL, type PlaceDetails } from '../lib/google'
-import { CATEGORY_LABELS, CATEGORY_ORDER, sortPhotos, type PhotoCategory } from '../lib/photoSorter'
+import { CATEGORY_LABELS, CATEGORY_ORDER, knownCategories, sortLoadedPhoto, type PhotoCategory } from '../lib/photoSorter'
 import type { FavoritePlace, Place } from '../lib/types'
 import { Icon } from './Icon'
 import { PRICE, Stars, openLine } from './Stars'
+import { VisiblePhoto } from './VisiblePhoto'
 
 interface Props {
   place: Place
@@ -64,14 +65,18 @@ export function PlacePanel(p: Props) {
   const address = d?.formattedAddress || place.subtitle
   const hours = d?.currentOpeningHours
 
-  // Sort the photos into Menu / Food & drink / Atmosphere on this device, as iPhone does.
+  // Sort the photos into Menu / Food & drink / Atmosphere on this device, as iPhone does, but
+  // only the ones this page has loaded anyway (hero, grid tiles on screen): no extra downloads.
   useEffect(() => {
-    if (!photos.length) return
-    const controller = new AbortController()
-    void sortPhotos(photos, setPhotoCats, controller.signal)
-    return () => controller.abort()
+    if (photos.length) setPhotoCats(knownCategories(photos))
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [d])
+  const sortWhenLoaded = (name: string) => (e: SyntheticEvent<HTMLImageElement>) => {
+    const img = e.currentTarget
+    void sortLoadedPhoto(name, img).then((c) => {
+      if (c !== undefined) setPhotoCats((m) => (m.get(name) === c ? m : new Map(m).set(name, c)))
+    })
+  }
   const inTab = (c: PhotoCategory) => photos.filter((ph) => photoCats.get(ph.name) === c)
   const menus = inTab('menu')
   const photoTabs = CATEGORY_ORDER.filter((c) => inTab(c).length > 0)
@@ -120,7 +125,7 @@ export function PlacePanel(p: Props) {
         <div className="hero skeleton" />
       ) : photos.length > 0 ? (
         <div className="hero">
-          <img src={photoURL(photos[photoIndex], 800)} alt={name} onError={() => setPhotoFailed(true)} style={photoFailed ? { display: 'none' } : undefined} />
+          <img src={photoURL(photos[photoIndex], 800)} alt={name} crossOrigin="anonymous" onLoad={sortWhenLoaded(photos[photoIndex].name)} onError={() => setPhotoFailed(true)} style={photoFailed ? { display: 'none' } : undefined} />
           {photoFailed && <div className="photo-unavailable"><Icon name="location_on" />Photo unavailable</div>}
           {photos.length > 1 && (
             <div className="hero-nav">
@@ -238,7 +243,7 @@ export function PlacePanel(p: Props) {
               <div className="menu-shelf">
                 {menus.map((ph, i) => (
                   <button key={ph.name} aria-label={`Menu photo ${i + 1}`} onClick={() => showPhoto(ph)}>
-                    <img src={photoURL(ph, 400)} alt="" loading="lazy" />
+                    <VisiblePhoto src={photoURL(ph, 400)} crossOrigin="anonymous" />
                   </button>
                 ))}
               </div>
@@ -259,7 +264,7 @@ export function PlacePanel(p: Props) {
               <div className="photo-grid">
                 {shownPhotos.slice(0, 9).map((ph) => (
                   <button key={ph.name} onClick={() => showPhoto(ph)}>
-                    <img src={photoURL(ph, 200)} alt="" loading="lazy" />
+                    <VisiblePhoto src={photoURL(ph, 200)} crossOrigin="anonymous" onLoad={sortWhenLoaded(ph.name)} />
                   </button>
                 ))}
               </div>

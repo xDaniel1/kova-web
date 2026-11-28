@@ -77,23 +77,22 @@ export function photoURL(photo: PlacePhoto, maxWidth = 800): string {
   return `${BASE}/places/photo?${q}`
 }
 
+/** A list or shelf row. Pro fields only: ratings, price and hours are Enterprise and come with
+ *  the place panel's own Details call instead. */
 export interface NearbyPlace {
   id: string
   displayName?: { text: string }
   formattedAddress?: string
   shortFormattedAddress?: string
-  priceLevel?: string
-  currentOpeningHours?: { openNow?: boolean; weekdayDescriptions?: string[] }
   location: { latitude: number; longitude: number }
-  rating?: number
-  userRatingCount?: number
   photos?: PlacePhoto[]
   primaryTypeDisplayName?: { text: string }
 }
 
+/** Shelf places in Google's POPULARITY order (the request asks for it; ratings aren't fetched). */
 export async function nearbyPlaces(center: { latitude: number; longitude: number }, types: string[], radius = 3000): Promise<NearbyPlace[]> {
   const data = await call<{ places?: NearbyPlace[] }>('/places/nearby', { latitude: center.latitude, longitude: center.longitude, radius, types })
-  return (data.places ?? []).filter((p) => p.location && (p.userRatingCount ?? 0) >= 20).sort((a, b) => (b.rating ?? 0) - (a.rating ?? 0))
+  return (data.places ?? []).filter((p) => p.location)
 }
 
 /** Google-ranked list for a text query ("pizza", "Restaurants") around a point. */

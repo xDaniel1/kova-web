@@ -1,0 +1,84 @@
+# Google Places cost controls (web)
+
+Every Google request the web app makes goes through the `google` edge function
+(`supabase/functions/google`). This page explains what each request costs, the limits on it, and
+how to roll changes out.
+
+## What each route asks Google for
+
+| Route | Google calls | SKU |
+|---|---|---|
+| `POST /places/search` (place panel) | Text Search with field mask `places.id`, then `GET places/{id}` | Text Search **IDs Only (free)** + Place Details Enterprise + Atmosphere |
+| `POST /places/list` (category chips, results) | Text Search, Pro mask | Text Search **Pro** |
+| `POST /places/nearby` (guide shelves) | Nearby Search, Pro mask | Nearby Search **Pro** |
+| `GET /places/photo` | Place Photo media | Place Details Photos |
+| `POST /transit` | Routes `computeRoutes` | Routes |
+
+- **The Pro mask** for lists and shelves is: id, displayName, formattedAddress, shortFormattedAddress, location, photos and primaryTypeDisplayName.
+  - Ratings, price and hours are Enterprise fields. The place panel shows them from its own Details call.
+  - Lists keep Google's ranking: POPULARITY for shelves, relevance for lists.
+- **Never** add a field to the search mask (`SEARCH_ID_FIELDS`). Any other field turns a free lookup into a paid one.
+  - `policy.test.ts` checks the masks.
+
+## Limits
+
+These are set as edge function secrets and read when the function starts:
+
+| Secret | Default | Effect |
+|---|---|---|
+| `GOOGLE_DISABLED` | off | `1` or `true` makes every Google route return **503**. NYC cameras keep working. This is the kill switch. |
+| `GOOGLE_IP_PER_MINUTE` | 120 | Requests per caller IP per minute. Over it: **429**, `Retry-After: 60`. |
+| `GOOGLE_DAILY_CAP` | 1500 | Billed Google calls per UTC day, across all callers. Over it: **429**. |
+| `ALLOWED_ORIGINS` | `https://app.kovamaps.com` | Comma-separated. Production has no localhost. For local `supabase functions serve`, set it in that env file only. |
+
+- **Counting:** the counters live in Postgres (`google_counters`, `google_take()`).
+  - The IP is stored only as a SHA-256 hash, in a bucket that expires after 2 minutes.
+  - A request refused by either limit isn't added to the daily total.
+- **If the database can't be reached,** the function lets the request through and logs `google_take failed`.
+  - Pair this with Google Cloud Console per-method daily quotas as the hard backstop.
+
+## Server cache: only what Google allows
+
+- Google Maps Platform Terms §3.2.3 forbids caching Google Maps Content except where the Service Specific Terms allow it.
+- For the Places API, those terms allow exactly two things:
+  - **Place IDs, indefinitely.**
+  - **Latitude and longitude, for up to 30 days** (§15.3).
+- Names, addresses, details, photos, photo names and photo URIs have **no** caching allowance.
+- So `google_cache` keeps only the query → place id step of `/places/search`, for 30 days. Every other route's TTL is 0 (`CACHE_TTL_SECONDS` in `policy.ts`).
+  - The id lookup is free, so this cache saves latency, not money.
+  - The money is saved by the masks, the caps and the client changes below.
+- Browsers still get the short `Cache-Control` headers they had before, which applies per user, as the browser's own HTTP cache.
+- See `docs/photo-cache.md` for photos.
+
+## Client side
+
+- **Results list thumbnails and place panel grid tiles** load only once on screen (`VisiblePhoto`). Chrome's `loading="lazy"` starts 1,250–2,500 px early, which loaded every tile at once.
+- **The photo sorter** classifies only images the page has already shown: the hero and visible tiles. Before, it downloaded every photo of a place, which was about 10 billed photos per panel.
+
+## CI
+
+- **Every Playwright spec imports `test` from `e2e/fixtures.ts`.**
+  - It answers every `**/functions/v1/google/**` call from fixtures, including in contexts a test opens itself.
+  - An unmocked path gets a 404. It never reaches the network.
+- **`browsers.yml`** (pull requests, 6 browser setups) runs mocked tests only.
+- **`deploy.yml`:**
+  - Its build job runs the mocked Chrome suite on every push and pull request.
+  - Then `live-google` runs the one real Google test (`e2e/live/google.live.spec.ts`).
+    - It runs against https://app.kovamaps.com, Chrome only, after a deploy of `main`.
+    - It never runs on pull requests and is not retried.
+    - Each run makes one free id search, one Place Details call and one photo.
+
+## Rollout
+
+Apply the migration, then deploy the function. The new function calls `google_take`; without the migration it only logs and lets requests through.
+
+1. `supabase db push`, or run `supabase/migrations/20261128120000_google_proxy_cache_and_limits.sql` in the SQL editor.
+   - Check: `select public.google_take('test', 120, 0, 1500);` returns `ok`.
+   - Then `delete from google_counters where bucket like 'ip:test:%';`.
+2. Optional: set the limits, for example `supabase secrets set GOOGLE_DAILY_CAP=1500 GOOGLE_IP_PER_MINUTE=120`. The defaults apply without this.
+3. `supabase functions deploy google --no-verify-jwt`
+4. Check: open a place on https://app.kovamaps.com. Its panel should show a rating.
+5. Merge the PR. The first `live-google` job confirms the live path.
+
+**To roll back:** redeploy the previous function. The tables can stay.
+**Emergency stop:** `supabase secrets set GOOGLE_DISABLED=1`. Unset it to resume.

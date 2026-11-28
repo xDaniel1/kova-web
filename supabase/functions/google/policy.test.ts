@@ -1,0 +1,78 @@
+import { describe, expect, it } from 'vitest'
+import {
+  BILLED_CALLS, CACHE_TTL_SECONDS, DEFAULT_ORIGINS, DETAIL_FIELDS, LIST_FIELDS, SEARCH_ID_FIELDS, allowedOrigins, clientIp,
+  hasEnterpriseFields, isPlaceId, limitsFrom, searchCacheKey,
+} from './policy'
+
+describe('field masks', () => {
+  it('place lookups are an id-only Text Search', () => {
+    expect(SEARCH_ID_FIELDS).toBe('places.id')
+  })
+  it('lists and shelves stay on Pro fields', () => {
+    expect(hasEnterpriseFields(LIST_FIELDS)).toBe(false)
+    expect(LIST_FIELDS.split(',').sort()).toEqual(
+      ['displayName', 'formattedAddress', 'id', 'location', 'photos', 'primaryTypeDisplayName', 'shortFormattedAddress'].map((f) => `places.${f}`),
+    )
+  })
+  it('the guard spots Enterprise and Atmosphere fields', () => {
+    expect(hasEnterpriseFields('places.id,places.rating')).toBe(true)
+    expect(hasEnterpriseFields('places.currentOpeningHours.openNow')).toBe(true)
+    expect(hasEnterpriseFields('reviews')).toBe(true)
+    expect(hasEnterpriseFields(DETAIL_FIELDS)).toBe(true) // details are expected to be Enterprise + Atmosphere
+  })
+  it('details are fetched per place, so no places. prefix', () => {
+    expect(DETAIL_FIELDS).not.toContain('places.')
+  })
+})
+
+describe('cache rules follow Google’s terms', () => {
+  it('only the place id lookup is kept, for at most 30 days', () => {
+    expect(CACHE_TTL_SECONDS.search).toBeLessThanOrEqual(30 * 86_400)
+    expect(CACHE_TTL_SECONDS.photo).toBe(0)
+    expect(CACHE_TTL_SECONDS.list).toBe(0)
+    expect(CACHE_TTL_SECONDS.nearby).toBe(0)
+    expect(CACHE_TTL_SECONDS.transit).toBe(0)
+  })
+  it('every route counts against the daily cap', () => {
+    for (const n of Object.values(BILLED_CALLS)) expect(n).toBeGreaterThan(0)
+  })
+  it('search keys ignore case, spacing and sub-11 m jitter', async () => {
+    const a = await searchCacheKey('Joe’s  Pizza', { latitude: 40.730612, longitude: -73.98921 })
+    const b = await searchCacheKey(' joe’s pizza ', { latitude: 40.730598, longitude: -73.989204 })
+    const c = await searchCacheKey('Joe’s Pizza', { latitude: 40.7312, longitude: -73.98921 })
+    const d = await searchCacheKey('Joe’s Pizza', null)
+    expect(a).toMatch(/^[0-9a-f]{64}$/)
+    expect(a).toBe(b)
+    expect(a).not.toBe(c)
+    expect(a).not.toBe(d)
+  })
+})
+
+describe('limits and origins', () => {
+  const env = (vars: Record<string, string>) => (n: string) => vars[n]
+  it('defaults', () => {
+    expect(limitsFrom(env({}))).toEqual({ disabled: false, perIpPerMinute: 120, dailyCap: 1500 })
+  })
+  it('kill switch and overrides', () => {
+    expect(limitsFrom(env({ GOOGLE_DISABLED: 'true', GOOGLE_IP_PER_MINUTE: '30', GOOGLE_DAILY_CAP: '200' }))).toEqual({ disabled: true, perIpPerMinute: 30, dailyCap: 200 })
+    expect(limitsFrom(env({ GOOGLE_DISABLED: '1' })).disabled).toBe(true)
+    expect(limitsFrom(env({ GOOGLE_DISABLED: '0' })).disabled).toBe(false)
+    expect(limitsFrom(env({ GOOGLE_DAILY_CAP: '-5', GOOGLE_IP_PER_MINUTE: 'lots' }))).toMatchObject({ perIpPerMinute: 120, dailyCap: 1500 })
+  })
+  it('production allows only the web app; localhost needs an explicit override', () => {
+    expect(allowedOrigins(undefined)).toEqual(DEFAULT_ORIGINS)
+    expect(DEFAULT_ORIGINS.some((o) => o.includes('localhost'))).toBe(false)
+    expect(allowedOrigins('http://localhost:5173, https://app.kovamaps.com')).toEqual(['http://localhost:5173', 'https://app.kovamaps.com'])
+    expect(allowedOrigins('not a url')).toEqual(DEFAULT_ORIGINS)
+  })
+  it('reads the first forwarded IP', () => {
+    expect(clientIp(new Headers({ 'x-forwarded-for': '203.0.113.9, 10.0.0.1' }))).toBe('203.0.113.9')
+    expect(clientIp(new Headers({ 'cf-connecting-ip': '198.51.100.2' }))).toBe('198.51.100.2')
+    expect(clientIp(new Headers())).toBe('unknown')
+  })
+  it('accepts only real-looking place ids in URLs', () => {
+    expect(isPlaceId('ChIJOwg_06VPwokRYv534QaPC8g')).toBe(true)
+    expect(isPlaceId('../../v1/places:searchText')).toBe(false)
+    expect(isPlaceId(undefined)).toBe(false)
+  })
+})
