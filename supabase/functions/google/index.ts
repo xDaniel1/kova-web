@@ -152,7 +152,8 @@ Deno.serve(async (req) => {
         if (!r.ok) return json(data, r.status, h)
         const id = data.places?.[0]?.id
         cached = { id: isPlaceId(id) ? id : null }
-        await cachePut(key, 'search', cached)
+        // Only a found id is kept: a miss costs nothing to repeat, and a new place shouldn't stay unfound for 30 days.
+        if (cached.id) await cachePut(key, 'search', cached)
       }
       if (!cached.id) return json({ places: [] }, 200, h, 3600)
       // Step 2: details for that one place, fetched fresh.

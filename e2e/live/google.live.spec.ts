@@ -5,11 +5,13 @@ import { expect, test } from '@playwright/test'
 // Search, one Place Details and one Place Photo. Every other Google request is refused here.
 test('a place opens with live Google details and one photo', async ({ page }) => {
   const google: string[] = []
+  let heroSent = false
   await page.route('**/functions/v1/google/**', (route) => {
     const url = new URL(route.request().url())
     const path = url.pathname.replace(/^.*\/functions\/v1\/google/, '')
     // The hero (800 px on desktop Chrome) is the one photo let through; grid tiles get a 404.
-    const heroPhoto = path === '/places/photo' && url.searchParams.get('maxWidth') === '800' && !google.includes('/places/photo')
+    const heroPhoto = path === '/places/photo' && url.searchParams.get('maxWidth') === '800' && !heroSent
+    if (heroPhoto) heroSent = true
     const allowed = path === '/places/search' || heroPhoto
     if (route.request().method() !== 'OPTIONS') google.push(path)
     return allowed ? route.continue() : route.fulfill({ status: 404, body: '' })
