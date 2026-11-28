@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  BILLED_CALLS, CACHE_TTL_SECONDS, DEFAULT_ORIGINS, DETAIL_FIELDS, LIST_FIELDS, SEARCH_ID_FIELDS, allowedOrigins, clientIp,
+  CACHE_TTL_SECONDS, DEFAULT_ORIGINS, DETAIL_FIELDS, LIST_FIELDS, SEARCH_ID_FIELDS, allowedOrigins, clientIp,
   hasEnterpriseFields, isPlaceId, limitsFrom, searchCacheKey,
 } from './policy'
 
@@ -33,9 +33,6 @@ describe('cache rules follow Google’s terms', () => {
     expect(CACHE_TTL_SECONDS.nearby).toBe(0)
     expect(CACHE_TTL_SECONDS.transit).toBe(0)
   })
-  it('every route counts against the daily cap', () => {
-    for (const n of Object.values(BILLED_CALLS)) expect(n).toBeGreaterThan(0)
-  })
   it('search keys ignore case, spacing and sub-11 m jitter', async () => {
     const a = await searchCacheKey('Joe’s  Pizza', { latitude: 40.730612, longitude: -73.98921 })
     const b = await searchCacheKey(' joe’s pizza ', { latitude: 40.730598, longitude: -73.989204 })
@@ -65,9 +62,10 @@ describe('limits and origins', () => {
     expect(allowedOrigins('http://localhost:5173, https://app.kovamaps.com')).toEqual(['http://localhost:5173', 'https://app.kovamaps.com'])
     expect(allowedOrigins('not a url')).toEqual(DEFAULT_ORIGINS)
   })
-  it('reads the first forwarded IP', () => {
+  it('prefers proxy-set IP headers over a caller-supplied forwarded chain', () => {
     expect(clientIp(new Headers({ 'x-forwarded-for': '203.0.113.9, 10.0.0.1' }))).toBe('203.0.113.9')
-    expect(clientIp(new Headers({ 'cf-connecting-ip': '198.51.100.2' }))).toBe('198.51.100.2')
+    expect(clientIp(new Headers({ 'cf-connecting-ip': '198.51.100.2', 'x-forwarded-for': '1.2.3.4' }))).toBe('198.51.100.2')
+    expect(clientIp(new Headers({ 'x-real-ip': '198.51.100.3', 'x-forwarded-for': '1.2.3.4' }))).toBe('198.51.100.3')
     expect(clientIp(new Headers())).toBe('unknown')
   })
   it('accepts only real-looking place ids in URLs', () => {

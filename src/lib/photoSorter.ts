@@ -138,10 +138,14 @@ let queue: Promise<unknown> = Promise.resolve()
 export function sortLoadedPhoto(name: string, img: HTMLImageElement): Promise<PhotoCategory | null | undefined> {
   if (known.has(name)) return Promise.resolve(known.get(name)!)
   if (!canSortPhotos() || !img.complete || !img.naturalWidth) return Promise.resolve(undefined)
+  // React may reuse this <img> for another photo while the job waits (the hero's next/previous):
+  // only read it if it still shows the photo it loaded with.
+  const src = img.currentSrc || img.src
   const job = queue.then(async () => {
     if (known.has(name)) return known.get(name)!
     const classify = await loadClassifier()
     if (!classify) return undefined
+    if ((img.currentSrc || img.src) !== src || !img.complete || !img.naturalWidth) return undefined
     try {
       const category = categoryOf(await classify(img))
       known.set(name, category)

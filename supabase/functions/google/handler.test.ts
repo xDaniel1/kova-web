@@ -1,0 +1,195 @@
+import { describe, expect, it } from 'vitest'
+import { createHandler, type Config, type Store } from './handler'
+import { CACHE_TTL_SECONDS, DETAIL_FIELDS, LIST_FIELDS, SEARCH_ID_FIELDS } from './policy'
+
+// Offline: Google is a fake fetch and Postgres is an in-memory store. Nothing here hits a network.
+
+const ANON = 'sb_publishable_test'
+const ORIGIN = 'https://app.kovamaps.com'
+const PLACE_ID = 'ChIJOwg_06VPwokRYv534QaPC8g'
+const NEW_ID = 'ChIJnewIdAfterGoogleMovedIt'
+
+function config(over: Partial<Config['limits']> = {}): Config {
+  return { googleKey: 'g', anonKey: ANON, bundleId: 'b', origins: [ORIGIN], limits: { disabled: false, perIpPerMinute: 5, dailyCap: 3, ...over } }
+}
+
+class MemoryStore implements Store {
+  ip = new Map<string, number>()
+  daily = 0
+  cache = new Map<string, unknown>()
+  puts: { route: string; body: unknown; ttl: number }[] = []
+  failLimits = false
+  async takeIp(hash: string, limit: number) {
+    if (this.failLimits) throw new Error('db down')
+    const n = (this.ip.get(hash) ?? 0) + 1
+    this.ip.set(hash, n)
+    return n <= limit
+  }
+  async reserveDaily(n: number, cap: number) {
+    if (this.failLimits) throw new Error('db down')
+    if (this.daily + n > cap) return false
+    this.daily += n
+    return true
+  }
+  async cacheGet(key: string) { return this.cache.get(key) }
+  async cachePut(key: string, route: string, body: unknown, ttl: number) {
+    if (ttl <= 0) return
+    this.puts.push({ route, body, ttl })
+    this.cache.set(key, body)
+  }
+  async cacheDelete(key: string) { this.cache.delete(key) }
+}
+
+interface Call { url: string; mask: string | null }
+function fakeGoogle(reply: (url: string) => { status?: number; body: unknown }) {
+  const calls: Call[] = []
+  const f = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    calls.push({ url, mask: new Headers(init?.headers).get('X-Goog-FieldMask') })
+    const { status = 200, body } = reply(url)
+    return new Response(JSON.stringify(body), { status })
+  }) as typeof fetch
+  return { f, calls }
+}
+
+const details = (id: string) => ({ id, displayName: { text: 'Empire State Building' }, location: { latitude: 40.7484, longitude: -73.9857 } })
+const standardGoogle = () => fakeGoogle((url) => {
+  if (url.endsWith('places:searchText')) return { body: { places: [{ id: PLACE_ID }] } }
+  if (url.includes('/places/') && url.includes('/media')) return { body: { photoUri: 'https://lh3.googleusercontent.com/p/x' } }
+  if (url.includes(`/places/${PLACE_ID}`)) return { body: details(PLACE_ID) }
+  if (url.endsWith('places:searchNearby')) return { body: { places: [] } }
+  return { status: 404, body: {} }
+})
+
+function request(path: string, body?: unknown, headers: Record<string, string> = {}) {
+  return new Request(`https://x.supabase.co/google${path}`, {
+    method: body === undefined ? 'GET' : 'POST',
+    headers: { apikey: ANON, origin: ORIGIN, 'x-real-ip': '203.0.113.7', 'content-type': 'application/json', ...headers },
+    body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body),
+  })
+}
+const search = (query = 'Empire State Building', headers?: Record<string, string>) =>
+  request('/places/search', { query, near: { latitude: 40.7484, longitude: -73.9857 } }, headers)
+
+describe('place lookup', () => {
+  it('is an id-only Text Search, then one Details call with the detail mask', async () => {
+    const store = new MemoryStore()
+    const g = standardGoogle()
+    const res = await createHandler({ config: config(), store, fetch: g.f })(search())
+    expect(res.status).toBe(200)
+    expect((await res.json()).places[0].id).toBe(PLACE_ID)
+    expect(g.calls.map((c) => c.mask)).toEqual([SEARCH_ID_FIELDS, DETAIL_FIELDS])
+    expect(store.daily).toBe(1) // the id search is free, Details is billed
+    expect(store.puts).toEqual([{ route: 'search', body: { id: PLACE_ID }, ttl: CACHE_TTL_SECONDS.search }])
+    expect(res.headers.get('Cache-Control')).toBe('private, max-age=3600')
+  })
+
+  it('a cached id skips the search', async () => {
+    const store = new MemoryStore()
+    const g = standardGoogle()
+    const handle = createHandler({ config: config(), store, fetch: g.f })
+    await handle(search())
+    await handle(search())
+    expect(g.calls.filter((c) => c.url.endsWith('places:searchText'))).toHaveLength(1)
+    expect(store.daily).toBe(2)
+  })
+
+  it('no match is not cached and bills nothing', async () => {
+    const store = new MemoryStore()
+    const g = fakeGoogle(() => ({ body: {} }))
+    const res = await createHandler({ config: config(), store, fetch: g.f })(search('nowhere at all'))
+    expect(await res.json()).toEqual({ places: [] })
+    expect(store.cache.size).toBe(0)
+    expect(store.daily).toBe(0)
+  })
+
+  it('a retired cached id is dropped and looked up again once', async () => {
+    const store = new MemoryStore()
+    let moved = false
+    const g = fakeGoogle((url) => {
+      if (url.endsWith('places:searchText')) return { body: { places: [{ id: moved ? NEW_ID : PLACE_ID }] } }
+      if (url.includes(`/places/${PLACE_ID}`)) return moved ? { status: 404, body: { error: { status: 'NOT_FOUND' } } } : { body: details(PLACE_ID) }
+      if (url.includes(`/places/${NEW_ID}`)) return { body: details(NEW_ID) }
+      return { status: 404, body: {} }
+    })
+    const handle = createHandler({ config: config(), store, fetch: g.f })
+    await handle(search())
+    moved = true
+    const res = await handle(search())
+    expect((await res.json()).places[0].id).toBe(NEW_ID)
+    expect([...store.cache.values()]).toEqual([{ id: NEW_ID }])
+  })
+
+  it('a bad request is refused before any budget is used', async () => {
+    const store = new MemoryStore()
+    const g = standardGoogle()
+    const handle = createHandler({ config: config(), store, fetch: g.f })
+    expect((await handle(request('/places/search', { query: '  ' }))).status).toBe(400)
+    expect((await handle(request('/places/search', 'not json'))).status).toBe(400)
+    expect((await handle(request('/places/photo?name=../../etc'))).status).toBe(400)
+    expect((await handle(request('/places/nearby', { latitude: 'x' }))).status).toBe(400)
+    expect(store.daily).toBe(0)
+    expect(g.calls).toHaveLength(0)
+  })
+})
+
+describe('limits', () => {
+  it('the daily cap returns 429 and stops calling Google', async () => {
+    const store = new MemoryStore()
+    const g = standardGoogle()
+    const handle = createHandler({ config: config({ dailyCap: 2, perIpPerMinute: 100 }), store, fetch: g.f })
+    const statuses = []
+    for (let i = 0; i < 4; i++) statuses.push((await handle(request('/places/nearby', { latitude: 40, longitude: -73, types: ['cafe'] }))).status)
+    expect(statuses).toEqual([200, 200, 429, 429])
+    expect(g.calls).toHaveLength(2)
+  })
+
+  it('the per-IP limit returns 429; other IPs are unaffected', async () => {
+    const store = new MemoryStore()
+    const g = standardGoogle()
+    const handle = createHandler({ config: config({ perIpPerMinute: 2, dailyCap: 100 }), store, fetch: g.f })
+    const statuses = []
+    for (let i = 0; i < 3; i++) statuses.push((await handle(search())).status)
+    expect(statuses).toEqual([200, 200, 429])
+    expect((await handle(search('Empire State Building', { 'x-real-ip': '198.51.100.1' }))).status).toBe(200)
+  })
+
+  it('fails closed when the limits can’t be checked', async () => {
+    const g = standardGoogle()
+    const store = new MemoryStore()
+    store.failLimits = true
+    expect((await createHandler({ config: config(), store, fetch: g.f })(search())).status).toBe(503)
+    expect((await createHandler({ config: config(), store: null, fetch: g.f })(search())).status).toBe(503)
+    expect(g.calls).toHaveLength(0)
+  })
+
+  it('the kill switch turns Google routes off but not the cameras', async () => {
+    const g = fakeGoogle(() => ({ body: [] }))
+    const handle = createHandler({ config: config({ disabled: true }), store: new MemoryStore(), fetch: g.f })
+    expect((await handle(search())).status).toBe(503)
+    expect((await handle(request('/nyc/cameras'))).status).toBe(200)
+    expect(g.calls.map((c) => c.url)).toEqual(['https://webcams.nyctmc.org/api/cameras'])
+  })
+
+  it('refuses other origins and a missing key', async () => {
+    const handle = createHandler({ config: config(), store: new MemoryStore(), fetch: standardGoogle().f })
+    expect((await handle(search('x', { origin: 'http://localhost:5173' }))).status).toBe(403)
+    expect((await handle(search('x', { apikey: 'wrong' }))).status).toBe(401)
+  })
+})
+
+describe('lists, shelves and photos', () => {
+  it('lists and shelves use the Pro mask', async () => {
+    const g = standardGoogle()
+    const handle = createHandler({ config: config({ dailyCap: 10 }), store: new MemoryStore(), fetch: g.f })
+    await handle(request('/places/list', { query: 'coffee', center: { latitude: 40, longitude: -73 }, radius: 1000 }))
+    await handle(request('/places/nearby', { latitude: 40, longitude: -73, types: ['cafe'] }))
+    expect(g.calls.map((c) => c.mask)).toEqual([LIST_FIELDS, LIST_FIELDS])
+  })
+
+  it('a photo redirect may be kept by the browser only', async () => {
+    const res = await createHandler({ config: config(), store: new MemoryStore(), fetch: standardGoogle().f })(request('/places/photo?name=places/abc/photos/def&maxWidth=400'))
+    expect(res.status).toBe(302)
+    expect(res.headers.get('Cache-Control')).toBe('private, max-age=86400')
+  })
+})

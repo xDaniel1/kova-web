@@ -28,14 +28,17 @@ These are set as edge function secrets and read when the function starts:
 |---|---|---|
 | `GOOGLE_DISABLED` | off | `1` or `true` makes every Google route return **503**. NYC cameras keep working. This is the kill switch. |
 | `GOOGLE_IP_PER_MINUTE` | 120 | Requests per caller IP per minute. Over it: **429**, `Retry-After: 60`. |
-| `GOOGLE_DAILY_CAP` | 1500 | Billed Google calls per UTC day, across all callers. Over it: **429**. |
+| `GOOGLE_DAILY_CAP` | 1500 | Billed Google calls per UTC day, across all callers. Each call is reserved right before it's made, after the request has been validated. Over the cap: **429**. |
 | `ALLOWED_ORIGINS` | `https://app.kovamaps.com` | Comma-separated. Production has no localhost. For local `supabase functions serve`, set it in that env file only. |
 
-- **Counting:** the counters live in Postgres (`google_counters`, `google_take()`).
+- **Counting:** the counters live in Postgres, in `google_counters`, through `google_take_ip()` and `google_reserve_daily()`.
   - The IP is stored only as a SHA-256 hash, in a bucket that expires after 2 minutes.
-  - A request refused by either limit isn't added to the daily total.
-- **If the database can't be reached,** the function lets the request through and logs `google_take failed`.
-  - Pair this with Google Cloud Console per-method daily quotas as the hard backstop.
+  - The free id-only search, bad requests and refused requests use none of the daily cap.
+- **Fails closed:** if the counters can't be checked (no migration, database down, service-role settings missing), Google routes return **503**.
+- **Caller IP:** `cf-connecting-ip`, then `x-real-ip`, then the first `x-forwarded-for` entry.
+  - A caller who can fake these only gets more per-minute buckets. The daily cap still bounds the spend.
+  - After deploying, check the function logs that two different networks land in different buckets.
+- **Backstop:** keep Google Cloud Console per-method daily quotas in place too.
 
 ## Server cache: only what Google allows
 
@@ -47,7 +50,7 @@ These are set as edge function secrets and read when the function starts:
 - So `google_cache` keeps only the query → place id step of `/places/search`, for 30 days. Every other route's TTL is 0 (`CACHE_TTL_SECONDS` in `policy.ts`).
   - The id lookup is free, so this cache saves latency, not money.
   - The money is saved by the masks, the caps and the client changes below.
-- Browsers still get the short `Cache-Control` headers they had before, which applies per user, as the browser's own HTTP cache.
+- Replies with Google content are `Cache-Control: private` (search 1 h, lists 15 min, shelves 30 min, photo redirect 24 h). Only the user's own browser may keep them, never a shared cache or CDN. Everything else is `no-store`.
 - See `docs/photo-cache.md` for photos.
 
 ## Client side
@@ -70,14 +73,16 @@ These are set as edge function secrets and read when the function starts:
 
 ## Rollout
 
-Apply the migration, then deploy the function. The new function calls `google_take`; without the migration it only logs and lets requests through.
+Apply the migration **before** deploying the function. The new function fails closed: without the migration, every Google route returns 503.
 
 1. `supabase db push`, or run `supabase/migrations/20261128120000_google_proxy_cache_and_limits.sql` in the SQL editor.
-   - Check: `select public.google_take('test', 120, 0, 1500);` returns `ok`.
-   - Then `delete from google_counters where bucket like 'ip:test:%';`.
+   - Check: `select public.google_take_ip('rollout-check', 120);` returns `true`.
+   - Then `delete from google_counters where bucket like 'ip:rollout-check:%';`.
 2. Optional: set the limits, for example `supabase secrets set GOOGLE_DAILY_CAP=1500 GOOGLE_IP_PER_MINUTE=120`. The defaults apply without this.
 3. `supabase functions deploy google --no-verify-jwt`
-4. Check: open a place on https://app.kovamaps.com. Its panel should show a rating.
+4. Check:
+   - Open a place on https://app.kovamaps.com. Its panel should show a rating.
+   - `select bucket, count from google_counters where bucket like 'day:%';` shows the call counted, which proves the deployed function reaches the limiter.
 5. Merge the PR. The first `live-google` job confirms the live path.
 
 **To roll back:** redeploy the previous function. The tables can stay.

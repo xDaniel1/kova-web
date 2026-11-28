@@ -41,9 +41,6 @@ export const CACHE_TTL_SECONDS: Record<Route, number> = {
   transit: 0,
 }
 
-/** Billed Google calls each route makes (the id-only Text Search is free and not counted). */
-export const BILLED_CALLS: Record<Route, number> = { search: 1, list: 1, nearby: 1, photo: 1, transit: 1 }
-
 export interface Limits {
   disabled: boolean
   perIpPerMinute: number
@@ -71,10 +68,17 @@ export function allowedOrigins(value: string | undefined): string[] {
   return list.length ? list : DEFAULT_ORIGINS
 }
 
-/** The caller's IP as Supabase's edge forwards it. Only used hashed, as a rate-limit bucket. */
+/**
+ * The caller's IP, only ever used hashed as a rate-limit bucket. Headers a proxy sets
+ * (overwriting anything the caller sent) come first; the leftmost X-Forwarded-For entry is
+ * caller-controlled if a proxy appends to it, so it is the last resort. A spoofed IP only gets
+ * the caller more per-minute buckets: the daily cap still bounds the total spend.
+ */
 export function clientIp(headers: Headers): string {
-  const forwarded = headers.get('x-forwarded-for')?.split(',')[0]?.trim()
-  return forwarded || headers.get('cf-connecting-ip')?.trim() || headers.get('x-real-ip')?.trim() || 'unknown'
+  return headers.get('cf-connecting-ip')?.trim()
+    || headers.get('x-real-ip')?.trim()
+    || headers.get('x-forwarded-for')?.split(',')[0]?.trim()
+    || 'unknown'
 }
 
 export async function sha256(text: string): Promise<string> {

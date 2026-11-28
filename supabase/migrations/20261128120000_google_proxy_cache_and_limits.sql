@@ -27,49 +27,54 @@ create index if not exists google_counters_expires_idx on public.google_counters
 alter table public.google_counters enable row level security;
 revoke all on public.google_counters from anon, authenticated;
 
--- Counts one request. Returns 'ip' when the caller is over p_ip_limit this minute, 'daily' when
--- the p_billed Google calls would take today's total over p_daily_cap, otherwise 'ok'.
--- A request refused for either reason does not add to the daily total.
-create or replace function public.google_take(p_ip_hash text, p_ip_limit integer, p_billed integer, p_daily_cap integer)
-returns text
+-- Counts one request for an IP hash this minute. False when that takes it over p_limit.
+create or replace function public.google_take_ip(p_ip_hash text, p_limit integer)
+returns boolean
 language plpgsql
 security definer
 set search_path = public
 as $$
 declare
     v_now timestamptz := now();
-    v_minute text := 'ip:' || p_ip_hash || ':' || to_char(v_now at time zone 'utc', 'YYYYMMDDHH24MI');
-    v_day text := 'day:' || to_char(v_now at time zone 'utc', 'YYYYMMDD');
     v_count integer;
 begin
     insert into google_counters as c (bucket, count, expires_at)
-    values (v_minute, 1, v_now + interval '2 minutes')
+    values ('ip:' || p_ip_hash || ':' || to_char(v_now at time zone 'utc', 'YYYYMMDDHH24MI'), 1, v_now + interval '2 minutes')
     on conflict (bucket) do update set count = c.count + 1
     returning c.count into v_count;
-    if v_count > p_ip_limit then
-        return 'ip';
-    end if;
-
-    if p_billed > 0 then
-        insert into google_counters as c (bucket, count, expires_at)
-        values (v_day, 0, date_trunc('day', v_now at time zone 'utc') at time zone 'utc' + interval '2 days')
-        on conflict (bucket) do nothing;
-        update google_counters set count = count + p_billed
-        where bucket = v_day and count + p_billed <= p_daily_cap
-        returning count into v_count;
-        if not found then
-            return 'daily';
-        end if;
-    end if;
 
     -- Light housekeeping: about one request in a hundred clears expired rows.
     if random() < 0.01 then
         delete from google_counters where expires_at < v_now;
         delete from google_cache where expires_at < v_now;
     end if;
-    return 'ok';
+    return v_count <= p_limit;
 end;
 $$;
 
-revoke all on function public.google_take(text, integer, integer, integer) from public, anon, authenticated;
-grant execute on function public.google_take(text, integer, integer, integer) to service_role;
+-- Reserves p_calls billed Google calls from today's (UTC) total. False, and nothing reserved,
+-- when that would take the total over p_cap. The conditional update is atomic per row, so
+-- concurrent callers can't overshoot the cap.
+create or replace function public.google_reserve_daily(p_calls integer, p_cap integer)
+returns boolean
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+    v_now timestamptz := now();
+    v_day text := 'day:' || to_char(v_now at time zone 'utc', 'YYYYMMDD');
+begin
+    insert into google_counters (bucket, count, expires_at)
+    values (v_day, 0, (date_trunc('day', v_now at time zone 'utc') + interval '2 days') at time zone 'utc')
+    on conflict (bucket) do nothing;
+    update google_counters set count = count + p_calls
+    where bucket = v_day and count + p_calls <= p_cap;
+    return found;
+end;
+$$;
+
+revoke all on function public.google_take_ip(text, integer) from public, anon, authenticated;
+revoke all on function public.google_reserve_daily(integer, integer) from public, anon, authenticated;
+grant execute on function public.google_take_ip(text, integer) to service_role;
+grant execute on function public.google_reserve_daily(integer, integer) to service_role;
