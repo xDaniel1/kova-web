@@ -14,9 +14,10 @@
 // Cost controls (docs/google-cost.md):
 //   - /places/search is an id-only Text Search (free) and then one Place Details call.
 //   - Lists and shelves ask for Pro fields only.
-//   - Each caller IP gets GOOGLE_IP_PER_MINUTE requests a minute; all callers together get
-//     GOOGLE_DAILY_CAP billed Google calls a UTC day, reserved right before each call. Over
-//     either: 429. If the limits can't be checked, Google routes return 503 (fail closed).
+//   - Each caller IP gets GOOGLE_IP_PER_MINUTE requests a minute and GOOGLE_IP_DAILY_BUDGET_USD of
+//     Google spend a UTC day; all callers together get GOOGLE_DAILY_BUDGET_USD a day. Spend is
+//     reserved at list price right before each billed call. Over any limit: 429. If the limits
+//     can't be checked, Google routes return 503 (fail closed).
 //   - GOOGLE_DISABLED=1 turns every Google route off (503).
 //   - Results are cached server-side only where Google's terms allow it (policy.ts).
 //
@@ -33,14 +34,18 @@ const SERVICE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? ''
 function postgresStore(): Store | null {
   if (!SUPABASE_URL || !SERVICE_KEY) return null
   const db = createClient(SUPABASE_URL, SERVICE_KEY, { auth: { persistSession: false } })
-  const rpc = async (fn: string, args: Record<string, unknown>): Promise<boolean> => {
+  const rpc = async (fn: string, args: Record<string, unknown>): Promise<unknown> => {
     const { data, error } = await db.rpc(fn, args)
     if (error) throw new Error(`${fn}: ${error.message}`)
-    return data === true
+    return data
   }
   return {
-    takeIp: (ipHash, limit) => rpc('google_take_ip', { p_ip_hash: ipHash, p_limit: limit }),
-    reserveDaily: (n, cap) => rpc('google_reserve_daily', { p_calls: n, p_cap: cap }),
+    takeIp: async (ipHash, limit) => (await rpc('google_take_ip', { p_ip_hash: ipHash, p_limit: limit })) === true,
+    async reserveDaily(ipHash, mills, ipBudget, budget) {
+      const verdict = await rpc('google_reserve_daily', { p_ip_hash: ipHash, p_mills: mills, p_ip_budget: ipBudget, p_budget: budget })
+      if (verdict !== 'ok' && verdict !== 'ip' && verdict !== 'daily') throw new Error(`google_reserve_daily: unexpected ${String(verdict)}`)
+      return verdict
+    },
     async cacheGet(key) {
       const { data, error } = await db.from('google_cache').select('body').eq('key', key).gt('expires_at', new Date().toISOString()).maybeSingle()
       if (error) console.error('google_cache read failed', error.message)

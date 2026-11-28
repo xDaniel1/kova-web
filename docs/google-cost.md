@@ -22,22 +22,44 @@ how to roll changes out.
 
 ## Limits
 
-These are set as edge function secrets and read when the function starts:
+These are edge function secrets:
 
 | Secret | Default | Effect |
 |---|---|---|
 | `GOOGLE_DISABLED` | off | `1` or `true` makes every Google route return **503**. NYC cameras keep working. This is the kill switch. |
+| `GOOGLE_DAILY_BUDGET_USD` | 20 | Google spend per UTC day, across all callers, at list price. Over it: **429** until UTC midnight. |
+| `GOOGLE_IP_DAILY_BUDGET_USD` | 1 | The same, for one caller IP, so one script can't use up the whole day. |
 | `GOOGLE_IP_PER_MINUTE` | 120 | Requests per caller IP per minute. Over it: **429**, `Retry-After: 60`. |
-| `GOOGLE_DAILY_CAP` | 1500 | Billed Google calls per UTC day, across all callers. Each call is reserved right before it's made, after the request has been validated. Over the cap: **429**. |
 | `ALLOWED_ORIGINS` | `https://app.kovamaps.com` | Comma-separated. Production has no localhost. For local `supabase functions serve`, set it in that env file only. |
 
+**Spend is counted in dollars, not calls,** because a Details call costs more than three times as much as a photo. `COST_MILLS` in `policy.ts` lists the price of each billed call: list price per 1,000 calls, above the free tier.
+
+| Call | $ per 1,000 |
+|---|---|
+| Place Details (Enterprise + Atmosphere) | 25 |
+| Place photo | 7 |
+| List (Text Search Pro) | 32 |
+| Shelf (Nearby Search Pro) | 32 |
+| Transit (Compute Routes) | 5 |
+| Id-only search | free, not counted |
+
+- **Before** each billed call, its price is reserved from both the caller's budget and the global one. If either would go over, nothing is reserved and Google isn't called.
+- Bad requests and cached ids use nothing.
+
+**What $20 a day buys:** a place view is one Details call ($0.025) plus the hero and the tiles on screen (about 2 × $0.007), so about $0.04 per view. That's about 500 place views a day.
+- That's enough for current traffic, with plenty of room.
+- It's below the ~2,900 views a day of the 1,000-user model in `docs/photo-cache.md`. At that scale, raise it to about $120 a day.
+- Watch the counter with `select count / 1000.0 as usd from google_counters where bucket like 'day:%' order by bucket desc limit 7;`.
+
 - **Counting:** the counters live in Postgres, in `google_counters`, through `google_take_ip()` and `google_reserve_daily()`.
-  - The IP is stored only as a SHA-256 hash, in a bucket that expires after 2 minutes.
-  - The free id-only search, bad requests and refused requests use none of the daily cap.
+  - IPs are stored only as SHA-256 hashes.
+  - Minute buckets expire after 2 minutes; daily buckets after 2 days.
 - **Fails closed:** if the counters can't be checked (no migration, database down, service-role settings missing), Google routes return **503**.
 - **Caller IP:** `cf-connecting-ip`, then `x-real-ip`, then the first `x-forwarded-for` entry.
-  - A caller who can fake these only gets more per-minute buckets. The daily cap still bounds the spend.
+  - A caller who can fake these gets more per-IP buckets. The global budget still bounds the spend.
   - After deploying, check the function logs that two different networks land in different buckets.
+- **Secrets aren't instant:** changing one, `GOOGLE_DISABLED` included, takes effect as function instances restart, usually within a minute or two. Budgets are read on every request, but only from the instance's environment.
+- **What users see:** when a route is refused (429 or 503), the place panel shows its "limited details" state, and lists show "Couldn't search right now".
 - **Backstop:** keep Google Cloud Console per-method daily quotas in place too.
 
 ## Server cache: only what Google allows
@@ -57,6 +79,8 @@ These are set as edge function secrets and read when the function starts:
 
 - **Results list thumbnails and place panel grid tiles** load only once on screen (`VisiblePhoto`). Chrome's `loading="lazy"` starts 1,250–2,500 px early, which loaded every tile at once.
 - **The photo sorter** classifies only images the page has already shown: the hero and visible tiles. Before, it downloaded every photo of a place, which was about 10 billed photos per panel.
+  - Those images load with CORS so their pixels can be read. If that load fails, the photo is loaded once more without CORS and shown unsorted.
+- **Lists and shelves** leave out places Google marks `CLOSED_PERMANENTLY`. `businessStatus` is a Pro field. Shelves no longer filter by rating count, since ratings are Enterprise, and keep Google's POPULARITY order.
 
 ## CI
 
@@ -69,6 +93,7 @@ These are set as edge function secrets and read when the function starts:
   - Then `live-google` runs the one real Google test (`e2e/live/google.live.spec.ts`).
     - It runs against https://app.kovamaps.com, Chrome only, after a deploy of `main`.
     - It never runs on pull requests and is not retried.
+    - It runs after the deploy, so it reports a broken edge function, key or mask; it doesn't block the release. The function is deployed by hand anyway. A failed run fails the workflow, so GitHub emails the pusher.
     - Each run makes one free id search, one Place Details call and one photo.
 
 ## Rollout
@@ -78,11 +103,11 @@ Apply the migration **before** deploying the function. The new function fails cl
 1. `supabase db push`, or run `supabase/migrations/20261128120000_google_proxy_cache_and_limits.sql` in the SQL editor.
    - Check: `select public.google_take_ip('rollout-check', 120);` returns `true`.
    - Then `delete from google_counters where bucket like 'ip:rollout-check:%';`.
-2. Optional: set the limits, for example `supabase secrets set GOOGLE_DAILY_CAP=1500 GOOGLE_IP_PER_MINUTE=120`. The defaults apply without this.
+2. Optional: set the limits, for example `supabase secrets set GOOGLE_DAILY_BUDGET_USD=20 GOOGLE_IP_DAILY_BUDGET_USD=1`. The defaults apply without this.
 3. `supabase functions deploy google --no-verify-jwt`
 4. Check:
    - Open a place on https://app.kovamaps.com. Its panel should show a rating.
-   - `select bucket, count from google_counters where bucket like 'day:%';` shows the call counted, which proves the deployed function reaches the limiter.
+   - `select bucket, count from google_counters where bucket like 'day:%';` shows the spend counted (25 for one Details call), which proves the deployed function reaches the limiter.
 5. Merge the PR. The first `live-google` job confirms the live path.
 
 **To roll back:** redeploy the previous function. The tables can stay.

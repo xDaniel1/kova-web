@@ -14,7 +14,7 @@ export const DETAIL_FIELDS = [
 export const SEARCH_ID_FIELDS = 'places.id'
 
 // Lists and guide shelves: Pro fields only (no rating, price or hours, which are Enterprise).
-export const LIST_FIELDS = ['id', 'displayName', 'formattedAddress', 'shortFormattedAddress', 'location', 'photos', 'primaryTypeDisplayName']
+export const LIST_FIELDS = ['id', 'displayName', 'formattedAddress', 'shortFormattedAddress', 'location', 'photos', 'primaryTypeDisplayName', 'businessStatus']
   .map((f) => `places.${f}`).join(',')
 
 const ENTERPRISE_OR_ATMOSPHERE = ['rating', 'userRatingCount', 'priceLevel', 'currentOpeningHours', 'regularOpeningHours', 'reviews', 'editorialSummary', 'websiteUri', 'internationalPhoneNumber']
@@ -41,24 +41,48 @@ export const CACHE_TTL_SECONDS: Record<Route, number> = {
   transit: 0,
 }
 
+/**
+ * What one Google call on each route costs, in mills (thousandths of a US dollar), which is the
+ * list price per 1,000 calls above the free tier. Spend limits are counted in these units, so the
+ * daily budget is in dollars rather than a call count that means different money per SKU.
+ */
+export const COST_MILLS = {
+  details: 25, // Place Details Enterprise + Atmosphere (reviews, editorialSummary)
+  photo: 7, // Place Details Photos
+  list: 32, // Text Search Pro
+  nearby: 32, // Nearby Search Pro
+  transit: 5, // Routes: Compute Routes Essentials
+} as const
+export type Sku = keyof typeof COST_MILLS
+
 export interface Limits {
   disabled: boolean
   perIpPerMinute: number
-  dailyCap: number
+  /** All callers together, per UTC day, in mills. */
+  dailyBudgetMills: number
+  /** One caller IP, per UTC day, in mills: so one script can't spend the whole day's budget. */
+  ipDailyBudgetMills: number
 }
 
-function positiveInt(v: string | undefined, fallback: number): number {
+function positive(v: string | undefined, fallback: number): number {
   const n = Number(v)
-  return Number.isInteger(n) && n > 0 ? n : fallback
+  return Number.isFinite(n) && n > 0 ? n : fallback
 }
 
 /** Limits from the environment. GOOGLE_DISABLED=1 (or true) is the kill switch. */
 export function limitsFrom(env: (name: string) => string | undefined): Limits {
   return {
     disabled: /^(1|true|yes|on)$/i.test(env('GOOGLE_DISABLED')?.trim() ?? ''),
-    perIpPerMinute: positiveInt(env('GOOGLE_IP_PER_MINUTE'), 120),
-    dailyCap: positiveInt(env('GOOGLE_DAILY_CAP'), 1500),
+    perIpPerMinute: Math.floor(positive(env('GOOGLE_IP_PER_MINUTE'), 120)),
+    dailyBudgetMills: Math.round(positive(env('GOOGLE_DAILY_BUDGET_USD'), 20) * 1000),
+    ipDailyBudgetMills: Math.round(positive(env('GOOGLE_IP_DAILY_BUDGET_USD'), 1) * 1000),
   }
+}
+
+/** Seconds until the daily budgets reset (UTC midnight), for Retry-After. */
+export function secondsToUtcMidnight(now = new Date()): number {
+  const next = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1)
+  return Math.max(1, Math.ceil((next - now.getTime()) / 1000))
 }
 
 /** Production allows only the web app. Local `supabase functions serve` can set ALLOWED_ORIGINS. */
@@ -72,7 +96,7 @@ export function allowedOrigins(value: string | undefined): string[] {
  * The caller's IP, only ever used hashed as a rate-limit bucket. Headers a proxy sets
  * (overwriting anything the caller sent) come first; the leftmost X-Forwarded-For entry is
  * caller-controlled if a proxy appends to it, so it is the last resort. A spoofed IP only gets
- * the caller more per-minute buckets: the daily cap still bounds the total spend.
+ * the caller more per-IP buckets: the global daily budget still bounds the total spend.
  */
 export function clientIp(headers: Headers): string {
   return headers.get('cf-connecting-ip')?.trim()

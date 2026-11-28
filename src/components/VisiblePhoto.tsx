@@ -4,7 +4,7 @@ interface Props {
   src: string
   alt?: string
   className?: string
-  /** Set when the pixels will be read (the photo sorter); the photo host allows it. */
+  /** Set when the pixels will be read (the photo sorter). */
   crossOrigin?: 'anonymous'
   onLoad?: (e: SyntheticEvent<HTMLImageElement>) => void
 }
@@ -17,6 +17,8 @@ interface Props {
 export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad }: Props) {
   const slot = useRef<HTMLSpanElement>(null)
   const [visible, setVisible] = useState(() => typeof IntersectionObserver === 'undefined')
+  // If the photo host ever answers without CORS headers, show the photo anyway (unsorted).
+  const [cors, setCors] = useState(crossOrigin)
 
   useEffect(() => {
     if (visible || !slot.current) return
@@ -31,5 +33,5 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad }: 
   }, [visible])
 
   if (!visible) return <span ref={slot} className={`${className ?? ''} photo-slot`} aria-hidden="true" />
-  return <img className={className} src={src} alt={alt} crossOrigin={crossOrigin} onLoad={onLoad} />
+  return <img key={cors ?? 'plain'} className={className} src={src} alt={alt} crossOrigin={cors} onLoad={onLoad} onError={cors ? () => setCors(undefined) : undefined} />
 }

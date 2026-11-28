@@ -1,0 +1,88 @@
+import { PIXEL, expect, mockDetails, mockList, test, type Page } from './fixtures'
+
+// Each Google photo is a billed call, so these check that the web app only asks for photos it
+// is about to show, and that list rows hide places closed for good.
+
+const photoRequests = (page: Page) => {
+  const urls: string[] = []
+  page.on('request', (r) => { if (r.url().includes('/functions/v1/google/places/photo')) urls.push(r.url()) })
+  return urls
+}
+
+async function placeWithPhotos(page: Page, count: number) {
+  await page.route('**/functions/v1/google/places/search', (r) => {
+    const { query, near } = r.request().postDataJSON()
+    const place = mockDetails(query, near)
+    place.photos = Array.from({ length: count }, (_, i) => ({ name: `places/${place.id}/photos/p${i}`, widthPx: 800, heightPx: 600, authorAttributions: [] }))
+    return r.fulfill({ json: { places: [place] } })
+  })
+}
+
+test('the photo grid asks for tiles only once they are on screen', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 600 })
+  await placeWithPhotos(page, 9)
+  const photos = photoRequests(page)
+  await page.goto('/?place=40.7484,-73.9857&q=Test%20Cafe')
+  await expect(page.locator('.hero img')).toBeVisible()
+  await page.waitForTimeout(1500)
+  const before = photos.length
+  expect(before).toBeLessThan(10) // not the hero plus all nine tiles
+  await page.locator('.photo-grid').scrollIntoViewIfNeeded()
+  await expect.poll(() => photos.length).toBeGreaterThan(before)
+  expect(new Set(photos).size).toBe(photos.length) // nothing fetched twice
+})
+
+test.describe('photo sorting', () => {
+  test.use({ sortPhotos: true })
+  test('reads only photos already loaded', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 600 })
+    await placeWithPhotos(page, 9)
+    const photos = photoRequests(page)
+    await page.goto('/?place=40.7484,-73.9857&q=Test%20Cafe')
+    await expect(page.locator('.hero img')).toBeVisible()
+    // Leave time for the classifier to load and run on what is shown.
+    await page.waitForTimeout(6000)
+    const shown = await page.locator('.side-panel img[src*="/places/photo"]').count()
+    expect(photos.length).toBe(shown)
+  })
+})
+
+test('result thumbnails keep their size before they load', async ({ page }) => {
+  await page.route('**/functions/v1/google/places/photo?**', () => { /* never answers */ })
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Coffee' }).click()
+  await expect(page.locator('.results .result-thumb')).toHaveCount(3, { timeout: 30_000 })
+  const sizes = await page.locator('.results .result-thumb').evaluateAll((els) => els.map((e) => {
+    const r = e.getBoundingClientRect()
+    return `${e.tagName.toLowerCase()} ${Math.round(r.width)}x${Math.round(r.height)}`
+  }))
+  for (const s of sizes) expect(s).toMatch(/ 84x84$/)
+})
+
+test('places closed for good are left out of results', async ({ page }) => {
+  await page.route('**/functions/v1/google/places/list', (r) => {
+    const rows = mockList('coffee', r.request().postDataJSON().center) as (ReturnType<typeof mockList>[number] & { businessStatus?: string })[]
+    rows[1].businessStatus = 'CLOSED_PERMANENTLY'
+    return r.fulfill({ json: { places: rows } })
+  })
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Coffee' }).click()
+  await expect(page.locator('.results li')).toHaveCount(2, { timeout: 30_000 })
+  await expect(page.locator('.results')).not.toContainText('Coffee 2')
+})
+
+test('a hero that fails in CORS mode is loaded once more without it', async ({ page }) => {
+  await placeWithPhotos(page, 1)
+  const modes: string[] = []
+  await page.route('**/functions/v1/google/places/photo?**', (r) => {
+    // A CORS-mode image request carries an Origin header. Fail those, as a host without CORS
+    // headers would, and serve the plain retry.
+    const cors = !!r.request().headers()['origin']
+    modes.push(cors ? 'cors' : 'plain')
+    return cors ? r.fulfill({ status: 404, body: '' }) : r.fulfill({ contentType: 'image/png', body: PIXEL })
+  })
+  await page.goto('/?place=40.7484,-73.9857&q=Test%20Cafe')
+  await expect.poll(() => page.locator('.hero img').evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0)).toBe(true)
+  expect(modes).toEqual(['cors', 'plain'])
+  await expect(page.locator('.photo-unavailable')).toHaveCount(0)
+})

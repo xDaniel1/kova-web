@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   CACHE_TTL_SECONDS, DEFAULT_ORIGINS, DETAIL_FIELDS, LIST_FIELDS, SEARCH_ID_FIELDS, allowedOrigins, clientIp,
-  hasEnterpriseFields, isPlaceId, limitsFrom, searchCacheKey,
+  hasEnterpriseFields, isPlaceId, limitsFrom, searchCacheKey, secondsToUtcMidnight,
 } from './policy'
 
 describe('field masks', () => {
@@ -11,7 +11,7 @@ describe('field masks', () => {
   it('lists and shelves stay on Pro fields', () => {
     expect(hasEnterpriseFields(LIST_FIELDS)).toBe(false)
     expect(LIST_FIELDS.split(',').sort()).toEqual(
-      ['displayName', 'formattedAddress', 'id', 'location', 'photos', 'primaryTypeDisplayName', 'shortFormattedAddress'].map((f) => `places.${f}`),
+      ['businessStatus', 'displayName', 'formattedAddress', 'id', 'location', 'photos', 'primaryTypeDisplayName', 'shortFormattedAddress'].map((f) => `places.${f}`),
     )
   })
   it('the guard spots Enterprise and Atmosphere fields', () => {
@@ -48,13 +48,18 @@ describe('cache rules follow Google’s terms', () => {
 describe('limits and origins', () => {
   const env = (vars: Record<string, string>) => (n: string) => vars[n]
   it('defaults', () => {
-    expect(limitsFrom(env({}))).toEqual({ disabled: false, perIpPerMinute: 120, dailyCap: 1500 })
+    expect(limitsFrom(env({}))).toEqual({ disabled: false, perIpPerMinute: 120, dailyBudgetMills: 20_000, ipDailyBudgetMills: 1_000 })
   })
   it('kill switch and overrides', () => {
-    expect(limitsFrom(env({ GOOGLE_DISABLED: 'true', GOOGLE_IP_PER_MINUTE: '30', GOOGLE_DAILY_CAP: '200' }))).toEqual({ disabled: true, perIpPerMinute: 30, dailyCap: 200 })
+    expect(limitsFrom(env({ GOOGLE_DISABLED: 'true', GOOGLE_IP_PER_MINUTE: '30', GOOGLE_DAILY_BUDGET_USD: '7.5', GOOGLE_IP_DAILY_BUDGET_USD: '0.25' })))
+      .toEqual({ disabled: true, perIpPerMinute: 30, dailyBudgetMills: 7_500, ipDailyBudgetMills: 250 })
     expect(limitsFrom(env({ GOOGLE_DISABLED: '1' })).disabled).toBe(true)
     expect(limitsFrom(env({ GOOGLE_DISABLED: '0' })).disabled).toBe(false)
-    expect(limitsFrom(env({ GOOGLE_DAILY_CAP: '-5', GOOGLE_IP_PER_MINUTE: 'lots' }))).toMatchObject({ perIpPerMinute: 120, dailyCap: 1500 })
+    expect(limitsFrom(env({ GOOGLE_DAILY_BUDGET_USD: '-5', GOOGLE_IP_PER_MINUTE: 'lots' }))).toMatchObject({ perIpPerMinute: 120, dailyBudgetMills: 20_000 })
+  })
+  it('Retry-After for a daily limit runs to UTC midnight', () => {
+    expect(secondsToUtcMidnight(new Date('2026-11-28T23:00:00Z'))).toBe(3600)
+    expect(secondsToUtcMidnight(new Date('2026-11-28T00:00:00Z'))).toBe(86_400)
   })
   it('production allows only the web app; localhost needs an explicit override', () => {
     expect(allowedOrigins(undefined)).toEqual(DEFAULT_ORIGINS)

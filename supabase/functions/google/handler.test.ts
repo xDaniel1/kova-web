@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { createHandler, type Config, type Store } from './handler'
-import { CACHE_TTL_SECONDS, DETAIL_FIELDS, LIST_FIELDS, SEARCH_ID_FIELDS } from './policy'
+import { CACHE_TTL_SECONDS, COST_MILLS, DETAIL_FIELDS, LIST_FIELDS, SEARCH_ID_FIELDS } from './policy'
 
 // Offline: Google is a fake fetch and Postgres is an in-memory store. Nothing here hits a network.
 
@@ -10,12 +10,13 @@ const PLACE_ID = 'ChIJOwg_06VPwokRYv534QaPC8g'
 const NEW_ID = 'ChIJnewIdAfterGoogleMovedIt'
 
 function config(over: Partial<Config['limits']> = {}): Config {
-  return { googleKey: 'g', anonKey: ANON, bundleId: 'b', origins: [ORIGIN], limits: { disabled: false, perIpPerMinute: 5, dailyCap: 3, ...over } }
+  return { googleKey: 'g', anonKey: ANON, bundleId: 'b', origins: [ORIGIN], limits: { disabled: false, perIpPerMinute: 5, dailyBudgetMills: 1000, ipDailyBudgetMills: 1000, ...over } }
 }
 
 class MemoryStore implements Store {
   ip = new Map<string, number>()
   daily = 0
+  ipDaily = new Map<string, number>()
   cache = new Map<string, unknown>()
   puts: { route: string; body: unknown; ttl: number }[] = []
   failLimits = false
@@ -25,11 +26,14 @@ class MemoryStore implements Store {
     this.ip.set(hash, n)
     return n <= limit
   }
-  async reserveDaily(n: number, cap: number) {
+  async reserveDaily(hash: string, mills: number, ipBudget: number, budget: number) {
     if (this.failLimits) throw new Error('db down')
-    if (this.daily + n > cap) return false
-    this.daily += n
-    return true
+    const ip = this.ipDaily.get(hash) ?? 0
+    if (ip + mills > ipBudget) return 'ip' as const
+    if (this.daily + mills > budget) return 'daily' as const
+    this.ipDaily.set(hash, ip + mills)
+    this.daily += mills
+    return 'ok' as const
   }
   async cacheGet(key: string) { return this.cache.get(key) }
   async cachePut(key: string, route: string, body: unknown, ttl: number) {
@@ -79,7 +83,7 @@ describe('place lookup', () => {
     expect(res.status).toBe(200)
     expect((await res.json()).places[0].id).toBe(PLACE_ID)
     expect(g.calls.map((c) => c.mask)).toEqual([SEARCH_ID_FIELDS, DETAIL_FIELDS])
-    expect(store.daily).toBe(1) // the id search is free, Details is billed
+    expect(store.daily).toBe(COST_MILLS.details) // the id search is free, Details is billed
     expect(store.puts).toEqual([{ route: 'search', body: { id: PLACE_ID }, ttl: CACHE_TTL_SECONDS.search }])
     expect(res.headers.get('Cache-Control')).toBe('private, max-age=3600')
   })
@@ -91,7 +95,7 @@ describe('place lookup', () => {
     await handle(search())
     await handle(search())
     expect(g.calls.filter((c) => c.url.endsWith('places:searchText'))).toHaveLength(1)
-    expect(store.daily).toBe(2)
+    expect(store.daily).toBe(2 * COST_MILLS.details)
   })
 
   it('no match is not cached and bills nothing', async () => {
@@ -134,20 +138,33 @@ describe('place lookup', () => {
 })
 
 describe('limits', () => {
-  it('the daily cap returns 429 and stops calling Google', async () => {
+  it('the daily budget returns 429 until UTC midnight and stops calling Google', async () => {
     const store = new MemoryStore()
     const g = standardGoogle()
-    const handle = createHandler({ config: config({ dailyCap: 2, perIpPerMinute: 100 }), store, fetch: g.f })
-    const statuses = []
-    for (let i = 0; i < 4; i++) statuses.push((await handle(request('/places/nearby', { latitude: 40, longitude: -73, types: ['cafe'] }))).status)
-    expect(statuses).toEqual([200, 200, 429, 429])
+    const handle = createHandler({ config: config({ dailyBudgetMills: 2 * COST_MILLS.nearby, perIpPerMinute: 100 }), store, fetch: g.f })
+    const responses = []
+    for (let i = 0; i < 4; i++) responses.push(await handle(request('/places/nearby', { latitude: 40, longitude: -73, types: ['cafe'] })))
+    expect(responses.map((r) => r.status)).toEqual([200, 200, 429, 429])
+    expect(Number(responses[2].headers.get('Retry-After'))).toBeGreaterThan(0)
+    expect(Number(responses[2].headers.get('Retry-After'))).toBeLessThanOrEqual(86_400)
     expect(g.calls).toHaveLength(2)
+  })
+
+  it('one IP can spend only its daily share; others still get through', async () => {
+    const store = new MemoryStore()
+    const g = standardGoogle()
+    const handle = createHandler({ config: config({ ipDailyBudgetMills: 3 * COST_MILLS.photo, dailyBudgetMills: 1000, perIpPerMinute: 100 }), store, fetch: g.f })
+    const photo = (ip: string) => handle(request('/places/photo?name=places/abc/photos/def', undefined, { 'x-real-ip': ip }))
+    const statuses = []
+    for (let i = 0; i < 4; i++) statuses.push((await photo('203.0.113.50')).status)
+    expect(statuses).toEqual([302, 302, 302, 429])
+    expect((await photo('198.51.100.60')).status).toBe(302)
   })
 
   it('the per-IP limit returns 429; other IPs are unaffected', async () => {
     const store = new MemoryStore()
     const g = standardGoogle()
-    const handle = createHandler({ config: config({ perIpPerMinute: 2, dailyCap: 100 }), store, fetch: g.f })
+    const handle = createHandler({ config: config({ perIpPerMinute: 2 }), store, fetch: g.f })
     const statuses = []
     for (let i = 0; i < 3; i++) statuses.push((await handle(search())).status)
     expect(statuses).toEqual([200, 200, 429])
@@ -181,7 +198,7 @@ describe('limits', () => {
 describe('lists, shelves and photos', () => {
   it('lists and shelves use the Pro mask', async () => {
     const g = standardGoogle()
-    const handle = createHandler({ config: config({ dailyCap: 10 }), store: new MemoryStore(), fetch: g.f })
+    const handle = createHandler({ config: config(), store: new MemoryStore(), fetch: g.f })
     await handle(request('/places/list', { query: 'coffee', center: { latitude: 40, longitude: -73 }, radius: 1000 }))
     await handle(request('/places/nearby', { latitude: 40, longitude: -73, types: ['cafe'] }))
     expect(g.calls.map((c) => c.mask)).toEqual([LIST_FIELDS, LIST_FIELDS])

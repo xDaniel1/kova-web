@@ -2,16 +2,17 @@
 // run it offline (handler.test.ts). index.ts wires it to Deno, Supabase and the real fetch.
 
 import {
-  CACHE_TTL_SECONDS, DETAIL_FIELDS, LIST_FIELDS, SEARCH_ID_FIELDS, clientIp, isPlaceId, searchCacheKey, sha256,
-  type Limits, type Route,
+  CACHE_TTL_SECONDS, COST_MILLS, DETAIL_FIELDS, LIST_FIELDS, SEARCH_ID_FIELDS, clientIp, isPlaceId, searchCacheKey,
+  secondsToUtcMidnight, sha256, type Limits, type Route, type Sku,
 } from './policy.ts'
 
 /** Postgres side: limits and cache. Limit calls throw when the database can't answer. */
 export interface Store {
   /** Counts one request for this IP this minute; false when over `limit`. */
   takeIp(ipHash: string, limit: number): Promise<boolean>
-  /** Reserves `n` billed Google calls from today's total; false when that would pass `cap`. */
-  reserveDaily(n: number, cap: number): Promise<boolean>
+  /** Reserves `mills` of today's spend for this IP and for everyone. Nothing is reserved when
+   *  either budget would be passed: 'ip' or 'daily' says which. */
+  reserveDaily(ipHash: string, mills: number, ipBudget: number, budget: number): Promise<'ok' | 'ip' | 'daily'>
   cacheGet(key: string): Promise<unknown | undefined>
   cachePut(key: string, route: Route, body: unknown, ttlSeconds: number): Promise<void>
   cacheDelete(key: string): Promise<void>
@@ -86,20 +87,25 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
 
     const unavailable = () => json({ error: 'Google features are unavailable right now' }, 503, h, 0, { 'Retry-After': '60' })
 
-    /** Reserves one billed Google call right before it's made. Fails closed. */
-    const reserve = async () => {
-      let ok: boolean
+    let ipHash = ''
+    /** Reserves one billed call's cost right before it's made. Fails closed. */
+    const reserve = async (sku: Sku) => {
+      let verdict: 'ok' | 'ip' | 'daily'
       try {
-        ok = await store!.reserveDaily(1, config.limits.dailyCap)
+        verdict = await store!.reserveDaily(ipHash, COST_MILLS[sku], config.limits.ipDailyBudgetMills, config.limits.dailyBudgetMills)
       } catch (e) {
         console.error('google daily reserve failed', (e as Error).message)
         throw new Refused(unavailable())
       }
-      if (!ok) throw new Refused(json({ error: 'Google features are paused for today' }, 429, h, 0, { 'Retry-After': '3600' }))
+      if (verdict !== 'ok') {
+        const message = verdict === 'ip' ? 'Too many Google requests from this network today' : 'Google features are paused for today'
+        throw new Refused(json({ error: message }, 429, h, 0, { 'Retry-After': String(secondsToUtcMidnight()) }))
+      }
     }
 
-    const google = async (target: string, init: RequestInit & { fieldMask?: string }, billed = true): Promise<Response> => {
-      if (billed) await reserve()
+    /** One Google call. `sku` is what it bills; null for the free id-only search. */
+    const google = async (target: string, init: RequestInit & { fieldMask?: string }, sku: Sku | null): Promise<Response> => {
+      if (sku) await reserve(sku)
       const headers: Record<string, string> = {
         'X-Goog-Api-Key': config.googleKey,
         'X-Ios-Bundle-Identifier': config.bundleId,
@@ -117,7 +123,8 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
         return unavailable()
       }
       try {
-        const allowed = await store.takeIp(await sha256(`kova-google-rate:${clientIp(req.headers)}`), config.limits.perIpPerMinute)
+        ipHash = await sha256(`kova-google-rate:${clientIp(req.headers)}`)
+        const allowed = await store.takeIp(ipHash, config.limits.perIpPerMinute)
         if (!allowed) return json({ error: 'Too many requests. Try again in a minute.' }, 429, h, 0, { 'Retry-After': '60' })
       } catch (e) {
         console.error('google rate limit failed', (e as Error).message)
@@ -138,7 +145,7 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
           if (near && Number.isFinite(near.latitude) && Number.isFinite(near.longitude)) {
             body.locationBias = { circle: { center: { latitude: near.latitude, longitude: near.longitude }, radius: 500 } }
           }
-          const r = await google('https://places.googleapis.com/v1/places:searchText', { method: 'POST', body: JSON.stringify(body), fieldMask: SEARCH_ID_FIELDS }, false)
+          const r = await google('https://places.googleapis.com/v1/places:searchText', { method: 'POST', body: JSON.stringify(body), fieldMask: SEARCH_ID_FIELDS }, null)
           const data = await r.json().catch(() => ({}))
           if (!r.ok) throw new Refused(json(data, r.status, h))
           const id = data.places?.[0]?.id
@@ -148,7 +155,7 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
         }
         // Step 2: details for that one place, fetched fresh (billed).
         const details = (id: string) =>
-          google(`https://places.googleapis.com/v1/places/${encodeURIComponent(id)}?languageCode=en`, { method: 'GET', fieldMask: DETAIL_FIELDS })
+          google(`https://places.googleapis.com/v1/places/${encodeURIComponent(id)}?languageCode=en`, { method: 'GET', fieldMask: DETAIL_FIELDS }, 'details')
 
         const hit = (await store!.cacheGet(key)) as { id?: unknown } | undefined
         const cachedId = isPlaceId(hit?.id) ? hit.id : null
@@ -185,7 +192,7 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
         const name = url.searchParams.get('name') ?? ''
         const maxWidth = Math.min(1600, Math.max(100, Number(url.searchParams.get('maxWidth') ?? 800) || 800))
         if (!/^places\/[^/]+\/photos\/[^/]+$/.test(name)) return json({ error: 'bad photo name' }, 400, h)
-        const r = await google(`https://places.googleapis.com/v1/${name}/media?maxWidthPx=${maxWidth}&skipHttpRedirect=true`, { method: 'GET' })
+        const r = await google(`https://places.googleapis.com/v1/${name}/media?maxWidthPx=${maxWidth}&skipHttpRedirect=true`, { method: 'GET' }, 'photo')
         const data = await r.json().catch(() => ({}))
         if (!r.ok || !data.photoUri) return json(data, r.status === 200 ? 502 : r.status, h)
         return new Response(null, { status: 302, headers: { ...h, Location: data.photoUri, 'Cache-Control': 'private, max-age=86400' } })
@@ -198,7 +205,7 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
         if (center && Number.isFinite(center.latitude) && Number.isFinite(center.longitude)) {
           body.locationBias = { circle: { center: { latitude: center.latitude, longitude: center.longitude }, radius: Math.min(50000, Math.max(200, Number(radius) || 3000)) } }
         }
-        const r = await google('https://places.googleapis.com/v1/places:searchText', { method: 'POST', body: JSON.stringify(body), fieldMask: LIST_FIELDS })
+        const r = await google('https://places.googleapis.com/v1/places:searchText', { method: 'POST', body: JSON.stringify(body), fieldMask: LIST_FIELDS }, 'list')
         return json(await r.json().catch(() => ({})), r.status, h, r.ok ? 900 : 0)
       }
 
@@ -212,7 +219,7 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
           languageCode: 'en',
           locationRestriction: { circle: { center: { latitude, longitude }, radius: Math.min(50000, Math.max(100, Number(radius) || 3000)) } },
         }
-        const r = await google('https://places.googleapis.com/v1/places:searchNearby', { method: 'POST', body: JSON.stringify(body), fieldMask: LIST_FIELDS })
+        const r = await google('https://places.googleapis.com/v1/places:searchNearby', { method: 'POST', body: JSON.stringify(body), fieldMask: LIST_FIELDS }, 'nearby')
         return json(await r.json().catch(() => ({})), r.status, h, r.ok ? 1800 : 0)
       }
 
@@ -228,7 +235,7 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
         }
         if (arrivalTime) body.arrivalTime = arrivalTime
         else if (departureTime) body.departureTime = departureTime
-        const r = await google('https://routes.googleapis.com/directions/v2:computeRoutes', { method: 'POST', body: JSON.stringify(body), fieldMask: TRANSIT_FIELDS })
+        const r = await google('https://routes.googleapis.com/directions/v2:computeRoutes', { method: 'POST', body: JSON.stringify(body), fieldMask: TRANSIT_FIELDS }, 'transit')
         return json(await r.json().catch(() => ({})), r.status, h)
       }
 

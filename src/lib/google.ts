@@ -87,18 +87,22 @@ export interface NearbyPlace {
   location: { latitude: number; longitude: number }
   photos?: PlacePhoto[]
   primaryTypeDisplayName?: { text: string }
+  businessStatus?: string
 }
+
+/** Rows worth showing: placed on the map and not closed for good. */
+const listable = (p: NearbyPlace) => !!p.location && p.businessStatus !== 'CLOSED_PERMANENTLY'
 
 /** Shelf places in Google's POPULARITY order (the request asks for it; ratings aren't fetched). */
 export async function nearbyPlaces(center: { latitude: number; longitude: number }, types: string[], radius = 3000): Promise<NearbyPlace[]> {
   const data = await call<{ places?: NearbyPlace[] }>('/places/nearby', { latitude: center.latitude, longitude: center.longitude, radius, types })
-  return (data.places ?? []).filter((p) => p.location)
+  return (data.places ?? []).filter(listable)
 }
 
 /** Google-ranked list for a text query ("pizza", "Restaurants") around a point. */
 export async function listPlaces(query: string, center: { latitude: number; longitude: number }, radius: number): Promise<NearbyPlace[]> {
   const data = await call<{ places?: NearbyPlace[] }>('/places/list', { query, center, radius })
-  return (data.places ?? []).filter((p) => p.location)
+  return (data.places ?? []).filter(listable)
 }
 
 export function toPlace(p: NearbyPlace | PlaceDetails): Place {

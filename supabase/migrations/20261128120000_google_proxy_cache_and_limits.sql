@@ -32,49 +32,64 @@ create or replace function public.google_take_ip(p_ip_hash text, p_limit integer
 returns boolean
 language plpgsql
 security definer
-set search_path = public
+set search_path = ''
 as $$
 declare
     v_now timestamptz := now();
     v_count integer;
 begin
-    insert into google_counters as c (bucket, count, expires_at)
+    insert into public.google_counters as c (bucket, count, expires_at)
     values ('ip:' || p_ip_hash || ':' || to_char(v_now at time zone 'utc', 'YYYYMMDDHH24MI'), 1, v_now + interval '2 minutes')
     on conflict (bucket) do update set count = c.count + 1
     returning c.count into v_count;
 
     -- Light housekeeping: about one request in a hundred clears expired rows.
     if random() < 0.01 then
-        delete from google_counters where expires_at < v_now;
-        delete from google_cache where expires_at < v_now;
+        delete from public.google_counters where expires_at < v_now;
+        delete from public.google_cache where expires_at < v_now;
     end if;
     return v_count <= p_limit;
 end;
 $$;
 
--- Reserves p_calls billed Google calls from today's (UTC) total. False, and nothing reserved,
--- when that would take the total over p_cap. The conditional update is atomic per row, so
--- concurrent callers can't overshoot the cap.
-create or replace function public.google_reserve_daily(p_calls integer, p_cap integer)
-returns boolean
+-- Reserves p_mills (thousandths of a dollar, Google list price) of today's (UTC) spend, both for
+-- one IP hash (p_ip_budget) and for everyone (p_budget). Returns 'ok', or 'ip' / 'daily' with
+-- nothing reserved when either budget would be passed. Each conditional update is atomic per
+-- row, so concurrent callers can't overshoot; the IP share is given back if the global one fails.
+create or replace function public.google_reserve_daily(p_ip_hash text, p_mills integer, p_ip_budget integer, p_budget integer)
+returns text
 language plpgsql
 security definer
-set search_path = public
+set search_path = ''
 as $$
 declare
     v_now timestamptz := now();
-    v_day text := 'day:' || to_char(v_now at time zone 'utc', 'YYYYMMDD');
+    v_suffix text := to_char(v_now at time zone 'utc', 'YYYYMMDD');
+    v_expires timestamptz := (date_trunc('day', v_now at time zone 'utc') + interval '2 days') at time zone 'utc';
+    v_ip text := 'ipday:' || p_ip_hash || ':' || v_suffix;
+    v_day text := 'day:' || v_suffix;
 begin
-    insert into google_counters (bucket, count, expires_at)
-    values (v_day, 0, (date_trunc('day', v_now at time zone 'utc') + interval '2 days') at time zone 'utc')
+    insert into public.google_counters (bucket, count, expires_at)
+    values (v_ip, 0, v_expires), (v_day, 0, v_expires)
     on conflict (bucket) do nothing;
-    update google_counters set count = count + p_calls
-    where bucket = v_day and count + p_calls <= p_cap;
-    return found;
+
+    update public.google_counters set count = count + p_mills
+    where bucket = v_ip and count + p_mills <= p_ip_budget;
+    if not found then
+        return 'ip';
+    end if;
+
+    update public.google_counters set count = count + p_mills
+    where bucket = v_day and count + p_mills <= p_budget;
+    if not found then
+        update public.google_counters set count = count - p_mills where bucket = v_ip;
+        return 'daily';
+    end if;
+    return 'ok';
 end;
 $$;
 
 revoke all on function public.google_take_ip(text, integer) from public, anon, authenticated;
-revoke all on function public.google_reserve_daily(integer, integer) from public, anon, authenticated;
+revoke all on function public.google_reserve_daily(text, integer, integer, integer) from public, anon, authenticated;
 grant execute on function public.google_take_ip(text, integer) to service_role;
-grant execute on function public.google_reserve_daily(integer, integer) to service_role;
+grant execute on function public.google_reserve_daily(text, integer, integer, integer) to service_role;

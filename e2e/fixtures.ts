@@ -7,7 +7,7 @@ import { test as base, expect, type BrowserContext, type Route } from '@playwrig
 const NYC = { latitude: 40.7484, longitude: -73.9857 }
 
 // 1×1 PNG, served for every photo.
-const PIXEL = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64')
+export const PIXEL = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64')
 const CORS = { 'Access-Control-Allow-Origin': '*' }
 
 const photo = (id: string, n: number) => ({ name: `places/${id}/photos/mock-${n}`, widthPx: 800, heightPx: 600, authorAttributions: [{ displayName: 'Kova test' }] })
@@ -66,22 +66,24 @@ async function fulfill(route: Route) {
 
 /** Answers every Google proxy call in this context from fixtures. Tests can add page.route()s
  *  for the same URLs to override a reply; page routes win over context routes. */
-export async function mockGoogle(context: BrowserContext): Promise<void> {
+export async function mockGoogle(context: BrowserContext, { sortPhotos = false } = {}): Promise<void> {
   await context.route('**/functions/v1/google/**', fulfill)
   // Mocked photos arrive instantly, so the photo sorter's TensorFlow WebGL setup would start in
-  // the same moment as Mapbox's and, on CI's software GPU, delay the map by up to 30 s. Present a
-  // Save-Data connection, which the app already treats as "don't sort" (canSortPhotos).
-  await context.addInitScript(() => Object.defineProperty(navigator, 'connection', { configurable: true, value: { saveData: true } }))
+  // the same moment as Mapbox's and, on CI's software GPU, delay the map by up to 30 s. Unless a
+  // spec opts in with test.use({ sortPhotos: true }), present a Save-Data connection, which the
+  // app already treats as "don't sort" (canSortPhotos).
+  if (!sortPhotos) await context.addInitScript(() => Object.defineProperty(navigator, 'connection', { configurable: true, value: { saveData: true } }))
 }
 
-export const test = base.extend<{ googleMock: void }>({
-  googleMock: [async ({ context, browser }, use) => {
-    await mockGoogle(context)
+export const test = base.extend<{ sortPhotos: boolean; googleMock: void }>({
+  sortPhotos: [false, { option: true }],
+  googleMock: [async ({ context, browser, sortPhotos }, use) => {
+    await mockGoogle(context, { sortPhotos })
     // Contexts a test opens itself (browser.newContext) are mocked too.
     const newContext = browser.newContext
     browser.newContext = async function (this: typeof browser, ...args: Parameters<typeof newContext>) {
       const created = await newContext.apply(this, args)
-      await mockGoogle(created)
+      await mockGoogle(created, { sortPhotos })
       return created
     } as typeof newContext
     try {

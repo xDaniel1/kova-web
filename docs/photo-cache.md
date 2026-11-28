@@ -51,7 +51,7 @@ Headers: `apikey: <publishable key>`. Browsers must come from an allowed origin.
   1. Call Place Details with field mask `photos`.
   2. Call the media endpoint once at the requested width.
   3. Store the image, then serve it.
-  - Only misses count against `GOOGLE_DAILY_CAP` and obey `GOOGLE_DISABLED`.
+  - Only misses count against the daily budgets (`GOOGLE_DAILY_BUDGET_USD`, `GOOGLE_IP_DAILY_BUDGET_USD`) and obey `GOOGLE_DISABLED`.
 - A nightly job deletes rows and objects past `expires_at`.
 - Author attribution must be shown with the photo (Places policies).
 
