@@ -372,6 +372,22 @@ describe('spend Google doesn’t bill is given back', () => {
     const stale = await handle(request('/nyc/cameras'))
     expect(stale.status).toBe(200)
     expect(await stale.json()).toHaveLength(1)
+    // ...and backs off: the next 30 s are served from memory without waiting on NYC DOT.
+    let calls = 0
+    const counting = (async (...a: Parameters<typeof fetch>) => { calls++; return f(...a) }) as typeof fetch
+    const handle2 = createHandler({ config: config(), store: new MemoryStore(), fetch: counting })
+    up = true
+    now.mockReturnValue(2_000_000)
+    await handle2(request('/nyc/cameras'))
+    up = false
+    now.mockReturnValue(2_000_000 + 61_000)
+    await handle2(request('/nyc/cameras')) // refresh fails, last list served
+    now.mockReturnValue(2_000_000 + 61_000 + 20_000)
+    expect((await handle2(request('/nyc/cameras'))).status).toBe(200)
+    expect(calls).toBe(2) // no third fetch within 30 s of the failed one
+    now.mockReturnValue(2_000_000 + 61_000 + 31_000)
+    await handle2(request('/nyc/cameras'))
+    expect(calls).toBe(3)
     now.mockRestore()
   })
 

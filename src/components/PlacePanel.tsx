@@ -70,6 +70,7 @@ export function PlacePanel(p: Props) {
   // The hero's load mode is fixed when that photo is first shown (lib/photoMode), so a later
   // change to the session's mode never reloads a hero already on screen.
   const heroName = photos[photoIndex]?.name
+  // Reads the session's photo mode (module state) during render on purpose, once per hero photo.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const heroStartsWithCors = useMemo(() => photoCrossOrigin() === 'anonymous', [heroName])
   const name = favorite?.customTitle || d?.displayName?.text || place.title

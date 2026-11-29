@@ -257,6 +257,9 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
           // A failed refresh serves the last list this instance had, if any.
           if (body) cameraList = { at: Date.now(), body }
           else if (!cameraList) return json({ error: 'camera list unavailable' }, 502, h)
+          // NYC DOT is down: serve the last list and try again in 30 s, rather than making every
+          // request wait out the 8 s timeout.
+          else cameraList = { ...cameraList, at: Date.now() - 30_000 }
         }
         return new Response(cameraList.body, { status: 200, headers: camerasHeaders })
       }

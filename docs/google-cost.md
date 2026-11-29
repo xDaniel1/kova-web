@@ -98,7 +98,7 @@ These are edge function secrets:
 - **The photo sorter** classifies only images the page has already shown: the hero and visible tiles. Before, it downloaded every photo of a place, which was about 10 billed photos per panel.
   - Those images load with CORS so their pixels can be read. How a failed CORS load is handled is decided once per session (`src/lib/photoMode.ts`):
     - Once a photo has loaded with CORS, a failure is treated as real and not retried, since a retry is another billed call.
-    - If a photo fails with CORS but loads without it, the photo host has stopped sending CORS headers. From then on, every photo loads without CORS straight away: one call each, unsorted.
+    - If a photo fails with CORS but loads without it, the photo host seems to have stopped sending CORS headers. For the next 10 minutes every photo loads without CORS straight away: one call each, unsorted. Then CORS is tried again, so a passing 503 or 429 turns sorting off for at most 10 minutes.
     - So a CORS outage costs a second call only for photos that were already loading when it was found.
     - The live check fails if the hero needed the retry, so the outage gets noticed.
 - **Lists and shelves** leave out places Google marks `CLOSED_PERMANENTLY`. `businessStatus` is a Pro field. Shelves no longer filter by rating count, since ratings are Enterprise, and keep Google's POPULARITY order.
