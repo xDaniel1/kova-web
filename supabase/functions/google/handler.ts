@@ -3,7 +3,7 @@
 
 import {
   CACHE_TTL_SECONDS, COST_MILLS, DETAIL_FIELDS, LIST_FIELDS, SEARCH_ID_FIELDS, asObject, clientIp, isLatLng, isPlaceId,
-  isPlaceTypes, isQuery, isTimestamp, photoMediaUrl, searchCacheKey, secondsToUtcMidnight, sha256, type Limits, type Route, type Sku,
+  isPlaceTypes, isQuery, isTimestamp, photoMediaUrl, searchCacheKey, secondsToUtcMidnight, hmacHex, type Limits, type Route, type Sku,
 } from './policy.ts'
 
 /** Postgres side: limits and cache. Limit calls throw when the database can't answer. */
@@ -34,6 +34,8 @@ export interface Config {
   limits: Limits
   /** The one header that carries the caller's IP, when pinned (GOOGLE_IP_HEADER). */
   ipHeader?: string
+  /** Secret key for the caller-IP buckets (the service-role key in production). */
+  ipKey: string
 }
 
 export interface Deps {
@@ -77,6 +79,7 @@ class Refused extends Error {
 
 export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: Request) => Promise<Response> {
   let loggedIpSource = false
+  let cameraList: { at: number; body: string } | null = null
   const cors = (origin: string | null): HeadersInit => ({
     'Access-Control-Allow-Origin': origin && config.origins.includes(origin) ? origin : config.origins[0],
     'Access-Control-Allow-Headers': 'apikey, authorization, content-type',
@@ -149,7 +152,7 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
     if (route) {
       if (config.limits.disabled) return json({ error: 'Google features are paused' }, 503, h, 0, { 'Retry-After': '3600' })
       if (!config.googleKey) return json({ error: 'GOOGLE_API_KEY not configured' }, 500, h)
-      if (!store) {
+      if (!store || !config.ipKey) {
         console.error('google limits unavailable: SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY missing')
         return unavailable()
       }
@@ -168,7 +171,7 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
           return unavailable()
         }
         if (ip === 'unknown') console.warn('google: no caller IP header; this request shares the "unknown" bucket')
-        ipHash = await sha256(`kova-google-rate:${ip}`)
+        ipHash = await hmacHex(config.ipKey, `kova-google-rate:${ip}`)
         // For the rollout check (scripts/check-ip-header.sh): every reply says which header set the
         // caller's bucket, and gives a short one-way tag of that bucket. Neither reveals an address.
         Object.assign(h, { 'X-Kova-Ip-Source': source, 'X-Kova-Ip-Bucket': ipHash.slice(0, 12) })
@@ -231,6 +234,9 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
       // NYC DOT's traffic cameras (public, keyless). Proxied because the list has no CORS headers;
       // nothing about the caller is sent on. Online cameras with an https picture only.
       if (req.method === 'GET' && path === '/nyc/cameras') {
+        // Kept in memory for a minute, so repeated calls don't each fetch the list from NYC DOT.
+        const camerasHeaders = { ...h, 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=3600' }
+        if (cameraList && Date.now() - cameraList.at < 60_000) return new Response(cameraList.body, { status: 200, headers: camerasHeaders })
         const r = await fetchImpl('https://webcams.nyctmc.org/api/cameras', { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(8000) }).catch(() => null)
         if (!r || !r.ok) return json({ error: 'camera list unavailable' }, 502, h)
         const list = await r.json().catch(() => null)
@@ -239,7 +245,8 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
           .filter((c) => c && String(c.isOnline).toLowerCase() === 'true' && typeof c.imageUrl === 'string' && c.imageUrl.startsWith('https://')
             && Number.isFinite(c.latitude) && Number.isFinite(c.longitude) && typeof c.id === 'string')
           .map((c) => ({ id: c.id, name: typeof c.name === 'string' ? c.name : undefined, latitude: c.latitude, longitude: c.longitude, isOnline: 'true', imageUrl: c.imageUrl }))
-        return new Response(JSON.stringify(cameras), { status: 200, headers: { ...h, 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=3600' } })
+        cameraList = { at: Date.now(), body: JSON.stringify(cameras) }
+        return new Response(cameraList.body, { status: 200, headers: camerasHeaders })
       }
 
       if (route === 'photo') {

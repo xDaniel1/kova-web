@@ -122,6 +122,14 @@ export function ipBucket(ip: string): string {
   return `${groups.slice(0, 4).map((g) => (parseInt(g || '0', 16) || 0).toString(16)).join(':')}::/64`
 }
 
+/** HMAC-SHA256 as hex. Caller IPs are bucketed with a secret key, so a stored bucket (or the
+ *  X-Kova-Ip-Bucket tag) can't be turned back into an address by hashing every IPv4 address. */
+export async function hmacHex(key: string, text: string): Promise<string> {
+  const k = await crypto.subtle.importKey('raw', new TextEncoder().encode(key), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+  const bytes = new Uint8Array(await crypto.subtle.sign('HMAC', k, new TextEncoder().encode(text)))
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+}
+
 export async function sha256(text: string): Promise<string> {
   const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)))
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')

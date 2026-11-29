@@ -76,6 +76,8 @@ Deno.serve(createHandler({
     origins: allowedOrigins(Deno.env.get('ALLOWED_ORIGINS')),
     limits: limitsFrom((n) => Deno.env.get(n)),
     ipHeader: Deno.env.get('GOOGLE_IP_HEADER')?.trim().toLowerCase() || undefined,
+    // Keys the caller-IP buckets. Always set where the store is (no store: Google routes refuse).
+    ipKey: SERVICE_KEY,
   },
   store: postgresStore(),
   fetch,

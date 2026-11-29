@@ -56,7 +56,7 @@ These are edge function secrets:
 - Watch the counter with `select count / 1000.0 as usd from google_counters where bucket like 'day:%' order by bucket desc limit 7;`.
 
 - **Counting:** the counters live in Postgres, in `google_counters`, through `google_take_ip()` and `google_reserve_daily()`.
-  - IPs are stored only as SHA-256 hashes.
+  - IPs are stored only as HMAC-SHA256 values keyed with the service-role key. Without that secret, a bucket (or the `X-Kova-Ip-Bucket` tag) can't be matched to an address by hashing every IPv4 address.
   - Minute buckets expire after 2 minutes; daily buckets after 2 days.
 - **Fails closed:** if the counters can't be checked (no migration, database down, service-role settings missing), Google routes return **503**.
 - **Caller IP:** the first `x-forwarded-for` entry is never used, because a caller can write it. They can only prepend; the last entry is the one the nearest proxy added.
@@ -89,7 +89,7 @@ These are edge function secrets:
 
 - **Results list thumbnails and place panel grid tiles** load only once on screen (`VisiblePhoto`). Chrome's `loading="lazy"` starts 1,250–2,500 px early, which loaded every tile at once.
 - **The photo sorter** classifies only images the page has already shown: the hero and visible tiles. Before, it downloaded every photo of a place, which was about 10 billed photos per panel.
-  - Those images load with CORS so their pixels can be read. If that load fails, the photo is loaded once more without CORS and shown unsorted.
+  - Those images load with CORS so their pixels can be read. If that load fails before any photo has loaded with CORS this session, the photo is loaded once more without CORS and shown unsorted. Once one has loaded with CORS, a failure is treated as real and not retried, since a retry is another billed call. The live check fails if the hero needed that retry.
 - **Lists and shelves** leave out places Google marks `CLOSED_PERMANENTLY`. `businessStatus` is a Pro field. Shelves no longer filter by rating count, since ratings are Enterprise, and keep Google's POPULARITY order.
 
 ## CI
@@ -110,6 +110,7 @@ These are edge function secrets:
 
 - `npm test`: unit tests, including the edge function's handler (`handler.test.ts`), with Google and Postgres faked.
 - `npm run e2e`: browser tests, with every Google route mocked.
+- CI (`browsers.yml`, every pull request) runs the SQL script below on a throwaway Postgres.
 - `npm test` also checks e2e test discovery: the live Google spec is never in `npm run e2e` or `npm run e2e:all`.
 - `bash scripts/test-google-limits-sql.sh`: applies the migration to a throwaway local Postgres. It checks the limits, the once-a-day alert, refunds across UTC midnight, concurrent reservations and refunds, and the grants (roles as on Supabase, with no default privileges).
 
@@ -127,7 +128,7 @@ Apply the migration **before** deploying the function. The new function fails cl
    - `select bucket, count from google_counters where bucket like 'day:%';` shows the spend counted (one place view is 25 for Details plus 7 per photo, so 32 or more), which proves the deployed function reaches the limiter.
 5. **Required:** pin the caller-IP header. Until this passes, don't count on the per-IP limits; only the global budget is reliable.
    - Run `bash scripts/check-ip-header.sh <publishable key>`. It costs nothing: each probe asks for a bad photo name, which is refused (400) before any spend.
-     - For each of `cf-connecting-ip`, `x-real-ip` and `x-forwarded-for`, it sends two made-up values. It then compares the `X-Kova-Ip-Bucket` tags the function returns. The tag is a one-way hash prefix with no address in it.
+     - For each of `cf-connecting-ip`, `x-real-ip` and `x-forwarded-for`, it sends two made-up values. It then compares the `X-Kova-Ip-Bucket` tags the function returns. The tag is a prefix of a keyed hash (HMAC), so it can't be turned back into an address. Probes use IPv4 (`IP_FAMILY=6` for IPv6), so a dual-stack network can't cause a false alarm.
      - **PASS:** it prints the `supabase secrets set GOOGLE_IP_HEADER=…` line to run.
      - **FAIL:** it names the headers a caller can forge, or reports that no IP header reaches the function at all. Pin one it didn't list, then run it again.
      - **ERROR:** a probe didn't get the expected tagged 400. Wrong key, old deploy, or a pinned header that is missing (503).

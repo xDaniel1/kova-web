@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type SyntheticEvent } from 'react'
+import { corsPhotoLoaded, retryPhotoWithoutCors } from '../lib/photoMode'
 
 interface Props {
   src: string
@@ -19,6 +20,10 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad }: 
   const [visible, setVisible] = useState(() => typeof IntersectionObserver === 'undefined')
   // If the photo host ever answers without CORS headers, show the photo anyway (unsorted).
   const [cors, setCors] = useState(crossOrigin)
+  const loaded = (e: SyntheticEvent<HTMLImageElement>) => {
+    if (cors) corsPhotoLoaded()
+    onLoad?.(e)
+  }
 
   useEffect(() => {
     if (visible || !slot.current) return
@@ -33,5 +38,5 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad }: 
   }, [visible])
 
   if (!visible) return <span ref={slot} className={`${className ?? ''} photo-slot`} aria-hidden="true" />
-  return <img key={cors ?? 'plain'} className={className} src={src} alt={alt} crossOrigin={cors} onLoad={onLoad} onError={cors ? () => setCors(undefined) : undefined} />
+  return <img key={cors ?? 'plain'} className={className} src={src} alt={alt} crossOrigin={cors} onLoad={loaded} onError={cors ? () => { if (retryPhotoWithoutCors()) setCors(undefined) } : undefined} />
 }

@@ -11,12 +11,16 @@
 #
 # Run it from two different networks too (home Wi-Fi, a phone hotspot): the baseline bucket tags
 # must differ. If they're the same, the header in use is the platform's own address.
+#
+# Every probe uses IPv4 (curl -4), so a dual-stack network can't change the address between
+# probes and look like a forged header. IP_FAMILY=6 runs the same check over IPv6.
 set -euo pipefail
 KEY="${1:?usage: check-ip-header.sh <publishable key>}"
 URL="${GOOGLE_PROXY_URL:-https://fbumdslhguoytlhlrkyr.supabase.co/functions/v1/google}/places/photo?name=rollout-check"
 
+FAMILY="-${IP_FAMILY:-4}"
 probe() { # extra curl args → "<status> <source> <bucket>"
-  curl -s -o /dev/null -D - "$URL" -H "apikey: $KEY" "$@" | tr -d '\r' | awk '
+  curl "$FAMILY" -s -o /dev/null -D - "$URL" -H "apikey: $KEY" "$@" | tr -d '\r' | awk '
     /^HTTP/ { status = $2 }
     tolower($1) == "x-kova-ip-source:" { $1 = ""; source = substr($0, 2) }
     tolower($1) == "x-kova-ip-bucket:" { bucket = $2 }

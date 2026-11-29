@@ -2,9 +2,12 @@ import { expect, test } from '@playwright/test'
 
 // The one test that calls the real Google proxy (billed): after each deploy of main, against the
 // live site, Chrome only (deploy.yml → npm run e2e:live). Budget per run, enforced as requests are
-// made: one place lookup (a free id-only Text Search plus one Place Details) and the hero photo,
-// which may take two Place Photo calls if the photo host refuses the CORS load and the app
-// retries without it. Every other Google request is answered here with a 404 and never sent.
+// made: one place lookup (a free id-only Text Search plus one Place Details) and the hero photo.
+// Every other Google request is answered here with a 404 and never sent.
+//
+// The hero must load in one call, in CORS mode. If the photo host stopped sending CORS headers,
+// the app would still show it by retrying without CORS (one more call is let through so the page
+// works), but this check fails: that would make every first photo of a session cost two calls.
 //
 // Belt and braces: playwright.config.ts already leaves e2e/live/ out of every other run, and this
 // file also refuses to run unless npm run e2e:live set E2E_LIVE and a deployed E2E_BASE_URL.
@@ -14,6 +17,7 @@ test.describe.configure({ retries: 0 })
 test('a place opens with live Google details and one photo', async ({ page }) => {
   const sent: string[] = []
   const refused: string[] = []
+  const photoModes: string[] = []
   await page.route('**/functions/v1/google/**', (route) => {
     const url = new URL(route.request().url())
     const path = url.pathname.replace(/^.*\/functions\/v1\/google/, '')
@@ -22,6 +26,7 @@ test('a place opens with live Google details and one photo', async ({ page }) =>
     const hero = path === '/places/photo' && url.searchParams.get('maxWidth') === '800' && sent.filter((p) => p === path).length < 2
     if (firstSearch || hero) {
       sent.push(path)
+      if (path === '/places/photo') photoModes.push(route.request().headers()['origin'] ? 'cors' : 'plain')
       return route.continue()
     }
     refused.push(`${path}${url.search}`)
@@ -33,5 +38,5 @@ test('a place opens with live Google details and one photo', async ({ page }) =>
   await expect(page.locator('.rating-line')).toBeVisible({ timeout: 20_000 })
   await expect.poll(() => page.locator('.hero img').evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0), { timeout: 20_000 }).toBe(true)
   expect(sent.filter((p) => p === '/places/search')).toHaveLength(1)
-  expect(sent.filter((p) => p === '/places/photo').length).toBeGreaterThanOrEqual(1)
+  expect(photoModes, 'the hero should load once, with CORS; a plain retry means the photo host dropped CORS headers').toEqual(['cors'])
 })

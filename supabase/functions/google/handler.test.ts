@@ -10,7 +10,7 @@ const PLACE_ID = 'ChIJOwg_06VPwokRYv534QaPC8g'
 const NEW_ID = 'ChIJnewIdAfterGoogleMovedIt'
 
 function config(over: Partial<Config['limits']> = {}): Config {
-  return { googleKey: 'g', anonKey: ANON, bundleId: 'b', origins: [ORIGIN], limits: { disabled: false, perIpPerMinute: 5, dailyBudgetMills: 1000, ipDailyBudgetMills: 1000, ...over } }
+  return { googleKey: 'g', anonKey: ANON, bundleId: 'b', origins: [ORIGIN], ipKey: 'test-secret', limits: { disabled: false, perIpPerMinute: 5, dailyBudgetMills: 1000, ipDailyBudgetMills: 1000, ...over } }
 }
 
 class MemoryStore implements Store {
@@ -312,6 +312,21 @@ describe('spend Google doesn’t bill is given back', () => {
     const handle = createHandler({ config: { ...config(), ipHeader: 'cf-connecting-ip' }, store: new MemoryStore(), fetch: g.f })
     expect((await handle(search('x', { 'x-real-ip': '192.0.2.1' }))).status).toBe(503)
     expect(g.calls).toHaveLength(0)
+  })
+
+  it('caller buckets are keyed with the secret, so they can’t be recomputed from an address', async () => {
+    const tag = async (ipKey: string) => (await createHandler({ config: { ...config(), ipKey }, store: new MemoryStore(), fetch: standardGoogle().f })(search('x', { 'x-real-ip': '192.0.2.1' }))).headers.get('X-Kova-Ip-Bucket')
+    const { sha256 } = await import('./policy')
+    expect(await tag('one')).not.toBe(await tag('two'))
+    expect(await tag('one')).not.toBe((await sha256('kova-google-rate:192.0.2.1')).slice(0, 12))
+    expect((await createHandler({ config: { ...config(), ipKey: '' }, store: new MemoryStore(), fetch: standardGoogle().f })(search())).status).toBe(503)
+  })
+
+  it('the NYC camera list is fetched at most once a minute', async () => {
+    const g = fakeGoogle(() => ({ body: [] }))
+    const handle = createHandler({ config: config(), store: new MemoryStore(), fetch: g.f })
+    for (let i = 0; i < 3; i++) expect((await handle(request('/nyc/cameras'))).status).toBe(200)
+    expect(g.calls).toHaveLength(1)
   })
 
   it('every Google call has a timeout', async () => {
