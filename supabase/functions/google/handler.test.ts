@@ -155,6 +155,14 @@ describe('place lookup', () => {
     expect(store.cache.size).toBe(0) // the dead id isn't put back
   })
 
+  it('an unreadable Details reply is a 502 and caches nothing', async () => {
+    const store = new MemoryStore()
+    const g = fakeGoogle((url) => (url.endsWith('places:searchText') ? { body: { places: [{ id: PLACE_ID }] } } : { body: 'not a place' }))
+    const res = await createHandler({ config: config(), store, fetch: g.f })(search())
+    expect(res.status).toBe(502)
+    expect(store.cache.size).toBe(0)
+  })
+
   it('an id is cached only once Details accepts it', async () => {
     const store = new MemoryStore()
     const g = fakeGoogle((url) => (url.endsWith('places:searchText') ? { body: { places: [{ id: PLACE_ID }] } } : { status: 404, body: {} }))
@@ -277,6 +285,24 @@ describe('spend Google doesn’t bill is given back', () => {
     expect((await nearby()).status).toBe(500)
     expect(store.daily).toBe(COST_MILLS.nearby) // outcome unknown: Google may have billed it
     expect(store.releases).toHaveLength(1)
+  })
+
+  it('a pinned IP header that is missing refuses (503) rather than pooling every caller', async () => {
+    const g = standardGoogle()
+    const handle = createHandler({ config: { ...config(), ipHeader: 'cf-connecting-ip' }, store: new MemoryStore(), fetch: g.f })
+    expect((await handle(search('x', { 'x-real-ip': '192.0.2.1' }))).status).toBe(503)
+    expect(g.calls).toHaveLength(0)
+  })
+
+  it('every Google call has a timeout', async () => {
+    const signals: (AbortSignal | null | undefined)[] = []
+    const f = (async (_u: RequestInfo | URL, init?: RequestInit) => {
+      signals.push(init?.signal)
+      return new Response(JSON.stringify({ places: [] }))
+    }) as typeof fetch
+    await createHandler({ config: config(), store: new MemoryStore(), fetch: f })(request('/places/nearby', { latitude: 40, longitude: -73, types: ['cafe'] }))
+    expect(signals).toHaveLength(1)
+    expect(signals[0]).toBeInstanceOf(AbortSignal)
   })
 
   it('tags each reply with the header and bucket used for the caller (no address)', async () => {

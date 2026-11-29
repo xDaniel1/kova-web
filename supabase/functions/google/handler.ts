@@ -129,7 +129,9 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
       // Google bills successful calls only, so a reply that is an error gives its reservation back,
       // to the day it was taken from. A call that never answers keeps it: Google may have billed
       // it before the connection dropped.
-      const res = await fetchImpl(target, { ...init, headers })
+      // A Google call that hangs is given up after 10 s; like any call without an answer, it keeps
+      // its reservation.
+      const res = await fetchImpl(target, { ...init, headers, signal: AbortSignal.timeout(10_000) })
       if (sku && day && !res.ok) await store!.releaseDaily(ipHash, COST_MILLS[sku], day)
       return res
     }
@@ -148,6 +150,12 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
         if (!loggedIpSource) {
           loggedIpSource = true
           console.log(`google: caller IP from ${source}`)
+        }
+        if (ip === 'unknown' && config.ipHeader) {
+          // The pinned header is missing: the platform changed. Refuse rather than put every caller
+          // in one bucket (which would make the whole site share one caller's limits).
+          console.error(`google: pinned caller IP header ${config.ipHeader} is missing`)
+          return unavailable()
         }
         if (ip === 'unknown') console.warn('google: no caller IP header; this request shares the "unknown" bucket')
         ipHash = await sha256(`kova-google-rate:${ip}`)
@@ -202,8 +210,9 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
           id = fresh
           r = await details(id)
         }
-        const place = await r.json().catch(() => ({}))
-        if (!r.ok) return json(place, r.status, h)
+        const place = await r.json().catch(() => null)
+        if (!r.ok) return json(place ?? {}, r.status, h)
+        if (!isPlaceId(asObject(place)?.id)) return json({ error: 'unreadable place details' }, 502, h)
         // Ids are exempt from Google's caching limits; keep one only once Details has accepted it.
         if (id !== cachedId) await store!.cachePut(key, 'search', { id }, CACHE_TTL_SECONDS.search)
         return json({ places: [place] }, 200, h, 3600)

@@ -31,7 +31,7 @@ export function ResultsPanel({ title, results, hovered, onHover, onPick, onDirec
                     <strong>{r.displayName?.text}</strong>
                     <span className="muted">{[r.primaryTypeDisplayName?.text, r.shortFormattedAddress].filter(Boolean).join(' · ')}</span>
                   </div>
-                  {r.photos?.[0] && <VisiblePhoto className="result-thumb" src={photoURL(r.photos[0], 160)} />}
+                  {r.photos?.[0] && <VisiblePhoto className="result-thumb" src={photoURL(r.photos[0], 160)} crossOrigin="anonymous" />}
                 </button>
                 <button className="result-dir" onClick={() => onDirections(r)} aria-label={`Directions to ${r.displayName?.text}`} title="Directions">
                   <Icon name="directions" />
