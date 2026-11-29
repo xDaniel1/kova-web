@@ -86,3 +86,24 @@ test('a hero that fails in CORS mode is loaded once more without it', async ({ p
   expect(modes).toEqual(['cors', 'plain'])
   await expect(page.locator('.photo-unavailable')).toHaveCount(0)
 })
+
+test('during a photo-host CORS outage, photos shown later load once, without CORS', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 600 })
+  await placeWithPhotos(page, 9)
+  const modes: { cors: boolean; at: number }[] = []
+  await page.route('**/functions/v1/google/places/photo?**', (r) => {
+    const cors = !!r.request().headers()['origin']
+    modes.push({ cors, at: Date.now() })
+    // The host has stopped sending CORS headers: CORS loads fail, plain loads work.
+    return cors ? r.fulfill({ status: 404, body: '' }) : r.fulfill({ contentType: 'image/png', body: PIXEL })
+  })
+  await page.goto('/?place=40.7484,-73.9857&q=Test%20Cafe')
+  await expect.poll(() => page.locator('.hero img').evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0), { timeout: 20_000 }).toBe(true)
+  const found = Date.now()
+  await page.locator('.photo-grid').scrollIntoViewIfNeeded()
+  await expect.poll(() => page.locator('.photo-grid img').count(), { timeout: 20_000 }).toBeGreaterThan(0)
+  await page.waitForTimeout(1000)
+  const later = modes.filter((m) => m.at > found)
+  expect(later.length).toBeGreaterThan(0)
+  expect(later.filter((m) => m.cors)).toHaveLength(0) // no CORS attempt (and second call) once the outage is known
+})

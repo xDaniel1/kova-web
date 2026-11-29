@@ -6,7 +6,7 @@ import { defineConfig, devices } from '@playwright/test'
 const all = !!process.env.E2E_ALL
 // `npm run e2e:live` runs only e2e/live/ (real Google, billed) against E2E_BASE_URL, Chrome only.
 // It runs once per deploy of main (deploy.yml), never on pull requests. Every other run mocks Google.
-const live = !!process.env.E2E_LIVE
+const live = process.env.E2E_LIVE === '1'
 const baseURL = process.env.E2E_BASE_URL ?? 'http://localhost:4173'
 
 export default defineConfig({

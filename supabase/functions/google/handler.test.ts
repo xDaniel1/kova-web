@@ -163,6 +163,35 @@ describe('place lookup', () => {
     expect(store.cache.size).toBe(0)
   })
 
+  it('a 200 with the wrong shape is a no-store 502, not a cacheable empty result', async () => {
+    const cases: [string, unknown, Request][] = [
+      ['search: places not a list', { places: null }, search()],
+      ['list: places not a list', { places: { id: 'x' } }, request('/places/list', { query: 'cafe' })],
+      ['nearby: places not a list', { places: 'none' }, request('/places/nearby', { latitude: 40, longitude: -73, types: ['cafe'] })],
+      ['photo: bare https://', { photoUri: 'https://' }, request('/places/photo?name=places/abc/photos/def')],
+      ['photo: not https', { photoUri: 'http://lh3.googleusercontent.com/p' }, request('/places/photo?name=places/abc/photos/def')],
+      ['photo: credentials in URL', { photoUri: 'https://user:pw@evil.example/p' }, request('/places/photo?name=places/abc/photos/def')],
+      ['transit: routes not a list', { routes: {} }, request('/transit', { origin: { latitude: 40, longitude: -73 }, destination: { latitude: 41, longitude: -73 } })],
+    ]
+    for (const [name, body, req] of cases) {
+      const store = new MemoryStore()
+      const f = (async () => new Response(JSON.stringify(body))) as typeof fetch
+      const res = await createHandler({ config: config(), store, fetch: f })(req)
+      expect(res.status, name).toBe(502)
+      expect(res.headers.get('Cache-Control'), name).toBe('no-store')
+      expect(store.cache.size, name).toBe(0)
+    }
+  })
+
+  it('no results (Google leaves the list out) is still an ordinary empty result', async () => {
+    const f = (async () => new Response('{}')) as typeof fetch
+    const handle = createHandler({ config: config(), store: new MemoryStore(), fetch: f })
+    const list = await handle(request('/places/list', { query: 'cafe' }))
+    expect(list.status).toBe(200)
+    expect(await list.json()).toEqual({})
+    expect(await (await handle(search())).json()).toEqual({ places: [] })
+  })
+
   it('a 200 whose body can’t be read is a 502 nothing caches, and keeps its reservation', async () => {
     for (const route of ['search', 'list', 'nearby', 'photo'] as const) {
       const store = new MemoryStore()
@@ -322,11 +351,23 @@ describe('spend Google doesn’t bill is given back', () => {
     expect((await createHandler({ config: { ...config(), ipKey: '' }, store: new MemoryStore(), fetch: standardGoogle().f })(search())).status).toBe(503)
   })
 
-  it('the NYC camera list is fetched at most once a minute', async () => {
+  it('the NYC camera list is fetched at most once a minute, once for requests that arrive together', async () => {
     const g = fakeGoogle(() => ({ body: [] }))
     const handle = createHandler({ config: config(), store: new MemoryStore(), fetch: g.f })
-    for (let i = 0; i < 3; i++) expect((await handle(request('/nyc/cameras'))).status).toBe(200)
+    const together = await Promise.all([1, 2, 3].map(() => handle(request('/nyc/cameras'))))
+    expect(together.map((r) => r.status)).toEqual([200, 200, 200])
+    expect((await handle(request('/nyc/cameras'))).status).toBe(200)
     expect(g.calls).toHaveLength(1)
+  })
+
+  it('a camera list that isn’t a list is a 502 and isn’t kept', async () => {
+    const g = fakeGoogle(() => ({ body: { cameras: [] } }))
+    const handle = createHandler({ config: config(), store: new MemoryStore(), fetch: g.f })
+    const res = await handle(request('/nyc/cameras'))
+    expect(res.status).toBe(502)
+    expect(res.headers.get('Cache-Control')).toBe('no-store')
+    await handle(request('/nyc/cameras'))
+    expect(g.calls).toHaveLength(2)
   })
 
   it('every Google call has a timeout', async () => {

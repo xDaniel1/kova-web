@@ -11,7 +11,7 @@ import { expect, test } from '@playwright/test'
 //
 // Belt and braces: playwright.config.ts already leaves e2e/live/ out of every other run, and this
 // file also refuses to run unless npm run e2e:live set E2E_LIVE and a deployed E2E_BASE_URL.
-test.skip(!process.env.E2E_LIVE || !process.env.E2E_BASE_URL, 'live Google check: only via npm run e2e:live with E2E_BASE_URL')
+test.skip(process.env.E2E_LIVE !== '1' || !process.env.E2E_BASE_URL, 'live Google check: only via npm run e2e:live with E2E_BASE_URL')
 test.describe.configure({ retries: 0 })
 
 test('a place opens with live Google details and one photo', async ({ page }) => {

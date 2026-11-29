@@ -45,13 +45,21 @@ if [ "$source" = none ]; then
   exit 1
 fi
 
+# The usual candidates, plus whatever header the function is actually using (a custom pinned one).
+active="${source%% *}"
+candidates=(cf-connecting-ip x-real-ip x-forwarded-for)
+[[ " ${candidates[*]} " == *" $active "* ]] || candidates+=("$active")
+
 spoofable=()
-for header in cf-connecting-ip x-real-ip x-forwarded-for; do
+for header in "${candidates[@]}"; do
   IFS='|' read -r st1 s1 b1 <<<"$(probe -H "$header: 192.0.2.1")"
   IFS='|' read -r st2 s2 b2 <<<"$(probe -H "$header: 192.0.2.2")"
   valid "$st1" "$s1" "$b1" "forged $header"
   valid "$st2" "$s2" "$b2" "forged $header"
-  if [ "$b1" != "$b2" ] || [ "$b1" != "$bucket" ]; then
+  if [ "$s1" != "$source" ] || [ "$s2" != "$source" ]; then
+    echo "SPOOFABLE: a made-up $header changed which header sets the bucket ($source → $s1 / $s2)"
+    spoofable+=("$header")
+  elif [ "$b1" != "$b2" ] || [ "$b1" != "$bucket" ]; then
     echo "SPOOFABLE: a made-up $header moved the bucket (set by: $s1 / $s2)"
     spoofable+=("$header")
   else

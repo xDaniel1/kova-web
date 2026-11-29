@@ -1,12 +1,12 @@
 import { roleLabel, type FavoritePatch } from '../lib/favorites'
-import { useEffect, useState, type SyntheticEvent } from 'react'
+import { useEffect, useMemo, useState, type SyntheticEvent } from 'react'
 import { lookupPlace, photoURL, type PlaceDetails } from '../lib/google'
 import { CATEGORY_LABELS, CATEGORY_ORDER, knownCategories, sortLoadedPhoto, type PhotoCategory } from '../lib/photoSorter'
 import type { FavoritePlace, Place } from '../lib/types'
 import { Icon } from './Icon'
 import { PRICE, Stars, openLine } from './Stars'
 import { VisiblePhoto } from './VisiblePhoto'
-import { corsPhotoLoaded, retryPhotoWithoutCors } from '../lib/photoMode'
+import { corsPhotoLoaded, photoCrossOrigin, plainRetryLoaded, retryPhotoWithoutCors } from '../lib/photoMode'
 
 interface Props {
   place: Place
@@ -67,6 +67,11 @@ export function PlacePanel(p: Props) {
 
   const d = details === 'loading' ? null : details
   const photos = d?.photos ?? []
+  // The hero's load mode is fixed when that photo is first shown (lib/photoMode), so a later
+  // change to the session's mode never reloads a hero already on screen.
+  const heroName = photos[photoIndex]?.name
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const heroStartsWithCors = useMemo(() => photoCrossOrigin() === 'anonymous', [heroName])
   const name = favorite?.customTitle || d?.displayName?.text || place.title
   const address = d?.formattedAddress || place.subtitle
   const hours = d?.currentOpeningHours
@@ -133,10 +138,10 @@ export function PlacePanel(p: Props) {
         <div className="hero">
           {(() => {
             const hero = photos[photoIndex]
-            const cors = !plainHeroes.has(hero.name)
+            const cors = heroStartsWithCors && !plainHeroes.has(hero.name)
             return (
               <img key={`${hero.name}:${cors ? 'cors' : 'plain'}`} src={photoURL(hero, 800)} alt={name} crossOrigin={cors ? 'anonymous' : undefined}
-                onLoad={cors ? (e) => { corsPhotoLoaded(); sortWhenLoaded(hero.name)(e) } : undefined}
+                onLoad={cors ? (e) => { corsPhotoLoaded(); sortWhenLoaded(hero.name)(e) } : plainHeroes.has(hero.name) ? plainRetryLoaded : undefined}
                 onError={() => (cors && retryPhotoWithoutCors() ? setPlainHeroes((s) => new Set(s).add(hero.name)) : setPhotoFailed(true))} style={photoFailed ? { display: 'none' } : undefined} />
             )
           })()}

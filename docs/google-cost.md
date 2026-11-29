@@ -63,6 +63,10 @@ These are edge function secrets:
   - If the ingress lets a caller set the header that's used, that caller gets more per-IP buckets. The global budget still bounds the spend.
   - If no header is present, callers share one "unknown" bucket and the function logs a warning.
   - Rollout step 5 (`scripts/check-ip-header.sh`) finds the header to pin.
+- **Replies that don't look right are errors:** a Google reply that can't be read, or has the wrong shape, returns a 502 that nothing caches.
+  - Examples: `places` present but not a list, or a photo URI that isn't a full `https` URL.
+  - Its reservation is kept, because Google answered 200 and billed the call.
+  - A reply with no `places` at all is Google's empty result and stays an ordinary empty result.
 - **Bad input costs nothing:** request bodies, coordinates, place types, times and photo names are checked before any spend is reserved.
   - Photo URLs sent to Google are built from validated path segments.
 - **A pinned header that goes missing:** if `GOOGLE_IP_HEADER` is set but a request arrives without that header, Google routes return **503** and log `pinned caller IP header … is missing`. Putting every caller in one bucket would give the whole site one caller's limits. Re-run step 5 if this appears.
@@ -89,7 +93,11 @@ These are edge function secrets:
 
 - **Results list thumbnails and place panel grid tiles** load only once on screen (`VisiblePhoto`). Chrome's `loading="lazy"` starts 1,250–2,500 px early, which loaded every tile at once.
 - **The photo sorter** classifies only images the page has already shown: the hero and visible tiles. Before, it downloaded every photo of a place, which was about 10 billed photos per panel.
-  - Those images load with CORS so their pixels can be read. If that load fails before any photo has loaded with CORS this session, the photo is loaded once more without CORS and shown unsorted. Once one has loaded with CORS, a failure is treated as real and not retried, since a retry is another billed call. The live check fails if the hero needed that retry.
+  - Those images load with CORS so their pixels can be read. How a failed CORS load is handled is decided once per session (`src/lib/photoMode.ts`):
+    - Once a photo has loaded with CORS, a failure is treated as real and not retried, since a retry is another billed call.
+    - If a photo fails with CORS but loads without it, the photo host has stopped sending CORS headers. From then on, every photo loads without CORS straight away: one call each, unsorted.
+    - So a CORS outage costs a second call only for photos that were already loading when it was found.
+    - The live check fails if the hero needed the retry, so the outage gets noticed.
 - **Lists and shelves** leave out places Google marks `CLOSED_PERMANENTLY`. `businessStatus` is a Pro field. Shelves no longer filter by rating count, since ratings are Enterprise, and keep Google's POPULARITY order.
 
 ## CI
@@ -128,7 +136,7 @@ Apply the migration **before** deploying the function. The new function fails cl
    - `select bucket, count from google_counters where bucket like 'day:%';` shows the spend counted (one place view is 25 for Details plus 7 per photo, so 32 or more), which proves the deployed function reaches the limiter.
 5. **Required:** pin the caller-IP header. Until this passes, don't count on the per-IP limits; only the global budget is reliable.
    - Run `bash scripts/check-ip-header.sh <publishable key>`. It costs nothing: each probe asks for a bad photo name, which is refused (400) before any spend.
-     - For each of `cf-connecting-ip`, `x-real-ip` and `x-forwarded-for`, it sends two made-up values. It then compares the `X-Kova-Ip-Bucket` tags the function returns. The tag is a prefix of a keyed hash (HMAC), so it can't be turned back into an address. Probes use IPv4 (`IP_FAMILY=6` for IPv6), so a dual-stack network can't cause a false alarm.
+     - For each of `cf-connecting-ip`, `x-real-ip`, `x-forwarded-for`, and the header the function says it is using (a custom pinned one, for example), it sends two made-up values. A forged value must not change which header is used, or the bucket. It then compares the `X-Kova-Ip-Bucket` tags the function returns. The tag is a prefix of a keyed hash (HMAC), so it can't be turned back into an address. Probes use IPv4 (`IP_FAMILY=6` for IPv6), so a dual-stack network can't cause a false alarm.
      - **PASS:** it prints the `supabase secrets set GOOGLE_IP_HEADER=…` line to run.
      - **FAIL:** it names the headers a caller can forge, or reports that no IP header reaches the function at all. Pin one it didn't list, then run it again.
      - **ERROR:** a probe didn't get the expected tagged 400. Wrong key, old deploy, or a pinned header that is missing (503).

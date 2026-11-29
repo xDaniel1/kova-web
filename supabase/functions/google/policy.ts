@@ -174,6 +174,17 @@ export function photoMediaUrl(name: string, maxWidth: number): string | null {
   return `https://places.googleapis.com/v1/places/${encodeURIComponent(m[1])}/photos/${encodeURIComponent(m[2])}/media?${query}`
 }
 
+/** An absolute https URL with a host (a photo redirect target). */
+export function isHttpsUrl(u: unknown): u is string {
+  if (typeof u !== 'string') return false
+  try {
+    const url = new URL(u)
+    return url.protocol === 'https:' && url.hostname.length > 0 && !url.username && !url.password
+  } catch {
+    return false
+  }
+}
+
 /** An RFC 3339 timestamp with a time and zone, as Routes requires ("2026-11-28T09:00:00Z"),
  *  naming a real calendar date and time (no 30 February, no 25:00). */
 export function isTimestamp(t: unknown): t is string {

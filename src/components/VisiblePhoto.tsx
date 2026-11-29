@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type SyntheticEvent } from 'react'
-import { corsPhotoLoaded, retryPhotoWithoutCors } from '../lib/photoMode'
+import { corsPhotoLoaded, photoCrossOrigin, plainRetryLoaded, retryPhotoWithoutCors } from '../lib/photoMode'
 
 interface Props {
   src: string
@@ -18,25 +18,37 @@ interface Props {
 export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad }: Props) {
   const slot = useRef<HTMLSpanElement>(null)
   const [visible, setVisible] = useState(() => typeof IntersectionObserver === 'undefined')
-  // If the photo host ever answers without CORS headers, show the photo anyway (unsorted).
-  const [cors, setCors] = useState(crossOrigin)
-  const loaded = (e: SyntheticEvent<HTMLImageElement>) => {
-    if (cors) corsPhotoLoaded()
-    onLoad?.(e)
-  }
+  // The load mode is decided when the photo first shows, from the session's photo mode
+  // (lib/photoMode): plain straight away once the photo host is known to refuse CORS.
+  const [cors, setCors] = useState<'anonymous' | undefined>(() => (crossOrigin ? photoCrossOrigin() : undefined))
+  const [retried, setRetried] = useState(false)
 
   useEffect(() => {
     if (visible || !slot.current) return
     const observer = new IntersectionObserver((entries) => {
       if (entries.some((e) => e.isIntersecting)) {
+        setCors(crossOrigin ? photoCrossOrigin() : undefined)
         setVisible(true)
         observer.disconnect()
       }
     }, { rootMargin: '64px' })
     observer.observe(slot.current)
     return () => observer.disconnect()
-  }, [visible])
+  }, [visible, crossOrigin])
+
+  const loaded = (e: SyntheticEvent<HTMLImageElement>) => {
+    if (cors) corsPhotoLoaded()
+    else if (retried) plainRetryLoaded()
+    onLoad?.(e)
+  }
+  const failed = () => {
+    // A CORS load that fails is tried once more without CORS, unless CORS is known to work.
+    if (cors && retryPhotoWithoutCors()) {
+      setRetried(true)
+      setCors(undefined)
+    }
+  }
 
   if (!visible) return <span ref={slot} className={`${className ?? ''} photo-slot`} aria-hidden="true" />
-  return <img key={cors ?? 'plain'} className={className} src={src} alt={alt} crossOrigin={cors} onLoad={loaded} onError={cors ? () => { if (retryPhotoWithoutCors()) setCors(undefined) } : undefined} />
+  return <img key={cors ?? 'plain'} className={className} src={src} alt={alt} crossOrigin={cors} onLoad={loaded} onError={failed} />
 }

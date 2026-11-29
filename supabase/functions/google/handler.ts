@@ -3,7 +3,7 @@
 
 import {
   CACHE_TTL_SECONDS, COST_MILLS, DETAIL_FIELDS, LIST_FIELDS, SEARCH_ID_FIELDS, asObject, clientIp, isLatLng, isPlaceId,
-  isPlaceTypes, isQuery, isTimestamp, photoMediaUrl, searchCacheKey, secondsToUtcMidnight, hmacHex, type Limits, type Route, type Sku,
+  isHttpsUrl, isPlaceTypes, isQuery, isTimestamp, photoMediaUrl, searchCacheKey, secondsToUtcMidnight, hmacHex, type Limits, type Route, type Sku,
 } from './policy.ts'
 
 /** Postgres side: limits and cache. Limit calls throw when the database can't answer. */
@@ -80,6 +80,19 @@ class Refused extends Error {
 export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: Request) => Promise<Response> {
   let loggedIpSource = false
   let cameraList: { at: number; body: string } | null = null
+  let cameraRefresh: Promise<string | null> | null = null
+  /** NYC DOT's online cameras with an https still, as JSON; null if the list can't be had. */
+  const fetchCameras = async (): Promise<string | null> => {
+    const r = await fetchImpl('https://webcams.nyctmc.org/api/cameras', { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(8000) }).catch(() => null)
+    if (!r || !r.ok) return null
+    const list = await r.json().catch(() => null)
+    if (!Array.isArray(list)) return null
+    const cameras = list
+      .filter((c) => c && String(c.isOnline).toLowerCase() === 'true' && typeof c.imageUrl === 'string' && c.imageUrl.startsWith('https://')
+        && Number.isFinite(c.latitude) && Number.isFinite(c.longitude) && typeof c.id === 'string')
+      .map((c) => ({ id: c.id, name: typeof c.name === 'string' ? c.name : undefined, latitude: c.latitude, longitude: c.longitude, isOnline: 'true', imageUrl: c.imageUrl }))
+    return JSON.stringify(cameras)
+  }
   const cors = (origin: string | null): HeadersInit => ({
     'Access-Control-Allow-Origin': origin && config.origins.includes(origin) ? origin : config.origins[0],
     'Access-Control-Allow-Headers': 'apikey, authorization, content-type',
@@ -123,11 +136,12 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
     /** A Google reply's JSON object. An error reply passes its body through; a successful reply
      *  whose body can't be read (cut off, timed out, not JSON) is a 502 that nothing caches. The
      *  call keeps its reservation then, since Google answered 200 and billed it. */
-    const replyBody = async (r: Response): Promise<Record<string, unknown>> => {
+    const replyBody = async (r: Response, list?: 'places' | 'routes'): Promise<Record<string, unknown>> => {
       const data = asObject(await r.json().catch(() => undefined))
-      if (data) return data
-      if (r.ok) throw new Refused(json({ error: 'unreadable Google reply' }, 502, h))
-      return {}
+      // Google leaves the list out when there are no results; when present it must be an array.
+      const shapeOk = !!data && (!list || data[list] === undefined || Array.isArray(data[list]))
+      if (r.ok && !shapeOk) throw new Refused(json({ error: 'unreadable Google reply' }, 502, h))
+      return data ?? {}
     }
 
     /** One Google call. `sku` is what it bills; null for the free id-only search. */
@@ -200,7 +214,7 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
           const search: Record<string, unknown> = { textQuery: query, pageSize: 1, languageCode: 'en' }
           if (isLatLng(near)) search.locationBias = { circle: { center: { latitude: near.latitude, longitude: near.longitude }, radius: 500 } }
           const r = await google('https://places.googleapis.com/v1/places:searchText', { method: 'POST', body: JSON.stringify(search), fieldMask: SEARCH_ID_FIELDS }, null)
-          const data = await replyBody(r)
+          const data = await replyBody(r, 'places')
           if (!r.ok) throw new Refused(json(data, r.status, h))
           const id = asObject((data.places as unknown[] | undefined)?.[0])?.id
           return isPlaceId(id) ? id : null
@@ -236,16 +250,13 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
       if (req.method === 'GET' && path === '/nyc/cameras') {
         // Kept in memory for a minute, so repeated calls don't each fetch the list from NYC DOT.
         const camerasHeaders = { ...h, 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=3600' }
-        if (cameraList && Date.now() - cameraList.at < 60_000) return new Response(cameraList.body, { status: 200, headers: camerasHeaders })
-        const r = await fetchImpl('https://webcams.nyctmc.org/api/cameras', { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(8000) }).catch(() => null)
-        if (!r || !r.ok) return json({ error: 'camera list unavailable' }, 502, h)
-        const list = await r.json().catch(() => null)
-        if (!list) return json({ error: 'camera list unavailable' }, 502, h)
-        const cameras = (Array.isArray(list) ? list : [])
-          .filter((c) => c && String(c.isOnline).toLowerCase() === 'true' && typeof c.imageUrl === 'string' && c.imageUrl.startsWith('https://')
-            && Number.isFinite(c.latitude) && Number.isFinite(c.longitude) && typeof c.id === 'string')
-          .map((c) => ({ id: c.id, name: typeof c.name === 'string' ? c.name : undefined, latitude: c.latitude, longitude: c.longitude, isOnline: 'true', imageUrl: c.imageUrl }))
-        cameraList = { at: Date.now(), body: JSON.stringify(cameras) }
+        if (!cameraList || Date.now() - cameraList.at >= 60_000) {
+          // Requests that arrive together share one refresh.
+          cameraRefresh ??= fetchCameras().finally(() => { cameraRefresh = null })
+          const body = await cameraRefresh
+          if (!body) return json({ error: 'camera list unavailable' }, 502, h)
+          cameraList = { at: Date.now(), body }
+        }
         return new Response(cameraList.body, { status: 200, headers: camerasHeaders })
       }
 
@@ -256,7 +267,7 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
         const r = await google(media, { method: 'GET' }, 'photo')
         const data = await replyBody(r)
         if (!r.ok) return json(data, r.status, h)
-        if (typeof data.photoUri !== 'string' || !data.photoUri.startsWith('https://')) return json({ error: 'unreadable Google reply' }, 502, h)
+        if (!isHttpsUrl(data.photoUri)) return json({ error: 'unreadable Google reply' }, 502, h)
         return new Response(null, { status: 302, headers: { ...h, Location: data.photoUri, 'Cache-Control': 'private, max-age=86400' } })
       }
 
@@ -269,7 +280,7 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
           list.locationBias = { circle: { center: { latitude: center.latitude, longitude: center.longitude }, radius: Math.min(50000, Math.max(200, Number(radius) || 3000)) } }
         }
         const r = await google('https://places.googleapis.com/v1/places:searchText', { method: 'POST', body: JSON.stringify(list), fieldMask: LIST_FIELDS }, 'list')
-        return json(await replyBody(r), r.status, h, r.ok ? 900 : 0)
+        return json(await replyBody(r, 'places'), r.status, h, r.ok ? 900 : 0)
       }
 
       if (route === 'nearby') {
@@ -283,7 +294,7 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
           locationRestriction: { circle: { center: { latitude, longitude }, radius: Math.min(50000, Math.max(100, Number(radius) || 3000)) } },
         }
         const r = await google('https://places.googleapis.com/v1/places:searchNearby', { method: 'POST', body: JSON.stringify(nearby), fieldMask: LIST_FIELDS }, 'nearby')
-        return json(await replyBody(r), r.status, h, r.ok ? 1800 : 0)
+        return json(await replyBody(r, 'places'), r.status, h, r.ok ? 1800 : 0)
       }
 
       if (route === 'transit') {
@@ -301,7 +312,7 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
         if (arrivalTime) transit.arrivalTime = arrivalTime
         else if (departureTime) transit.departureTime = departureTime
         const r = await google('https://routes.googleapis.com/directions/v2:computeRoutes', { method: 'POST', body: JSON.stringify(transit), fieldMask: TRANSIT_FIELDS }, 'transit')
-        return json(await replyBody(r), r.status, h)
+        return json(await replyBody(r, 'routes'), r.status, h)
       }
 
       return json({ error: 'not found' }, 404, h)
