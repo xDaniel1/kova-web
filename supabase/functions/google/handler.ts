@@ -2,8 +2,8 @@
 // run it offline (handler.test.ts). index.ts wires it to Deno, Supabase and the real fetch.
 
 import {
-  CACHE_TTL_SECONDS, COST_MILLS, DETAIL_FIELDS, LIST_FIELDS, SEARCH_ID_FIELDS, clientIp, isPlaceId, searchCacheKey,
-  secondsToUtcMidnight, sha256, type Limits, type Route, type Sku,
+  CACHE_TTL_SECONDS, COST_MILLS, DETAIL_FIELDS, LIST_FIELDS, SEARCH_ID_FIELDS, asObject, clientIp, isLatLng, isPlaceId,
+  isPlaceTypes, isQuery, photoMediaUrl, searchCacheKey, secondsToUtcMidnight, sha256, type Limits, type Route, type Sku,
 } from './policy.ts'
 
 /** Postgres side: limits and cache. Limit calls throw when the database can't answer. */
@@ -24,6 +24,8 @@ export interface Config {
   bundleId: string
   origins: string[]
   limits: Limits
+  /** The one header that carries the caller's IP, when pinned (GOOGLE_IP_HEADER). */
+  ipHeader?: string
 }
 
 export interface Deps {
@@ -123,7 +125,9 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
         return unavailable()
       }
       try {
-        ipHash = await sha256(`kova-google-rate:${clientIp(req.headers)}`)
+        const ip = clientIp(req.headers, config.ipHeader)
+        if (ip === 'unknown') console.warn('google: no caller IP header; this request shares the "unknown" bucket')
+        ipHash = await sha256(`kova-google-rate:${ip}`)
         const allowed = await store.takeIp(ipHash, config.limits.perIpPerMinute)
         if (!allowed) return json({ error: 'Too many requests. Try again in a minute.' }, 429, h, 0, { 'Retry-After': '60' })
       } catch (e) {
@@ -132,45 +136,50 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
       }
     }
 
+    // Every body is checked before any spend is reserved.
+    const body = req.method === 'POST' ? asObject(await req.json().catch(() => null)) : null
+    if (route && req.method === 'POST' && !body) return json({ error: 'JSON object body required' }, 400, h)
+    const b = body ?? {}
+
     try {
       if (route === 'search') {
-        const { query, near } = await req.json().catch(() => ({}))
-        if (typeof query !== 'string' || !query.trim()) return json({ error: 'query required' }, 400, h)
-        const key = await searchCacheKey(query, near)
+        const { query, near } = b
+        if (!isQuery(query)) return json({ error: 'query required' }, 400, h)
+        if (near !== undefined && near !== null && !isLatLng(near)) return json({ error: 'near must be a latitude/longitude' }, 400, h)
+        const key = await searchCacheKey(query, isLatLng(near) ? near : null)
 
-        // Step 1: query → place id, with the free id-only Text Search. Ids are exempt from
-        // Google's caching limits, so a found id is kept (a miss is cheap to repeat).
+        // Step 1: query → place id, with the free id-only Text Search.
         const findId = async (): Promise<string | null> => {
-          const body: Record<string, unknown> = { textQuery: query, pageSize: 1, languageCode: 'en' }
-          if (near && Number.isFinite(near.latitude) && Number.isFinite(near.longitude)) {
-            body.locationBias = { circle: { center: { latitude: near.latitude, longitude: near.longitude }, radius: 500 } }
-          }
-          const r = await google('https://places.googleapis.com/v1/places:searchText', { method: 'POST', body: JSON.stringify(body), fieldMask: SEARCH_ID_FIELDS }, null)
+          const search: Record<string, unknown> = { textQuery: query, pageSize: 1, languageCode: 'en' }
+          if (isLatLng(near)) search.locationBias = { circle: { center: { latitude: near.latitude, longitude: near.longitude }, radius: 500 } }
+          const r = await google('https://places.googleapis.com/v1/places:searchText', { method: 'POST', body: JSON.stringify(search), fieldMask: SEARCH_ID_FIELDS }, null)
           const data = await r.json().catch(() => ({}))
           if (!r.ok) throw new Refused(json(data, r.status, h))
           const id = data.places?.[0]?.id
-          if (!isPlaceId(id)) return null
-          await store!.cachePut(key, 'search', { id }, CACHE_TTL_SECONDS.search)
-          return id
+          return isPlaceId(id) ? id : null
         }
         // Step 2: details for that one place, fetched fresh (billed).
         const details = (id: string) =>
           google(`https://places.googleapis.com/v1/places/${encodeURIComponent(id)}?languageCode=en`, { method: 'GET', fieldMask: DETAIL_FIELDS }, 'details')
 
-        const hit = (await store!.cacheGet(key)) as { id?: unknown } | undefined
+        const hit = asObject(await store!.cacheGet(key))
         const cachedId = isPlaceId(hit?.id) ? hit.id : null
         let id = cachedId ?? (await findId())
         if (!id) return json({ places: [] }, 200, h, 3600)
         let r = await details(id)
         if (r.status === 404 && cachedId) {
-          // Google retired or moved the cached id: forget it and look the place up again once.
+          // Google retired or moved the cached id: forget it and look the place up again once,
+          // unless the search still points at the same dead id.
           await store!.cacheDelete(key)
-          id = await findId()
-          if (!id) return json({ places: [] }, 200, h, 3600)
+          const fresh = await findId()
+          if (!fresh || fresh === cachedId) return json({ places: [] }, 200, h, 3600)
+          id = fresh
           r = await details(id)
         }
         const place = await r.json().catch(() => ({}))
         if (!r.ok) return json(place, r.status, h)
+        // Ids are exempt from Google's caching limits; keep one only once Details has accepted it.
+        if (id !== cachedId) await store!.cachePut(key, 'search', { id }, CACHE_TTL_SECONDS.search)
         return json({ places: [place] }, 200, h, 3600)
       }
 
@@ -189,53 +198,56 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
       }
 
       if (route === 'photo') {
-        const name = url.searchParams.get('name') ?? ''
-        const maxWidth = Math.min(1600, Math.max(100, Number(url.searchParams.get('maxWidth') ?? 800) || 800))
-        if (!/^places\/[^/]+\/photos\/[^/]+$/.test(name)) return json({ error: 'bad photo name' }, 400, h)
-        const r = await google(`https://places.googleapis.com/v1/${name}/media?maxWidthPx=${maxWidth}&skipHttpRedirect=true`, { method: 'GET' }, 'photo')
+        const maxWidth = Math.round(Math.min(1600, Math.max(100, Number(url.searchParams.get('maxWidth') ?? 800) || 800)))
+        const media = photoMediaUrl(url.searchParams.get('name') ?? '', maxWidth)
+        if (!media) return json({ error: 'bad photo name' }, 400, h)
+        const r = await google(media, { method: 'GET' }, 'photo')
         const data = await r.json().catch(() => ({}))
         if (!r.ok || !data.photoUri) return json(data, r.status === 200 ? 502 : r.status, h)
         return new Response(null, { status: 302, headers: { ...h, Location: data.photoUri, 'Cache-Control': 'private, max-age=86400' } })
       }
 
       if (route === 'list') {
-        const { query, center, radius } = await req.json().catch(() => ({}))
-        if (typeof query !== 'string' || !query.trim()) return json({ error: 'query required' }, 400, h)
-        const body: Record<string, unknown> = { textQuery: query, pageSize: 20, languageCode: 'en' }
-        if (center && Number.isFinite(center.latitude) && Number.isFinite(center.longitude)) {
-          body.locationBias = { circle: { center: { latitude: center.latitude, longitude: center.longitude }, radius: Math.min(50000, Math.max(200, Number(radius) || 3000)) } }
+        const { query, center, radius } = b
+        if (!isQuery(query)) return json({ error: 'query required' }, 400, h)
+        if (center !== undefined && center !== null && !isLatLng(center)) return json({ error: 'center must be a latitude/longitude' }, 400, h)
+        const list: Record<string, unknown> = { textQuery: query, pageSize: 20, languageCode: 'en' }
+        if (isLatLng(center)) {
+          list.locationBias = { circle: { center: { latitude: center.latitude, longitude: center.longitude }, radius: Math.min(50000, Math.max(200, Number(radius) || 3000)) } }
         }
-        const r = await google('https://places.googleapis.com/v1/places:searchText', { method: 'POST', body: JSON.stringify(body), fieldMask: LIST_FIELDS }, 'list')
+        const r = await google('https://places.googleapis.com/v1/places:searchText', { method: 'POST', body: JSON.stringify(list), fieldMask: LIST_FIELDS }, 'list')
         return json(await r.json().catch(() => ({})), r.status, h, r.ok ? 900 : 0)
       }
 
       if (route === 'nearby') {
-        const { latitude, longitude, radius, types } = await req.json().catch(() => ({}))
-        if (!Number.isFinite(latitude) || !Number.isFinite(longitude) || !Array.isArray(types)) return json({ error: 'latitude, longitude, types required' }, 400, h)
-        const body = {
-          includedPrimaryTypes: types.slice(0, 10),
+        const { latitude, longitude, radius, types } = b
+        if (!isLatLng({ latitude, longitude }) || !isPlaceTypes(types)) return json({ error: 'latitude, longitude and 1–10 place types required' }, 400, h)
+        const nearby = {
+          includedPrimaryTypes: types,
           maxResultCount: 12,
           rankPreference: 'POPULARITY',
           languageCode: 'en',
           locationRestriction: { circle: { center: { latitude, longitude }, radius: Math.min(50000, Math.max(100, Number(radius) || 3000)) } },
         }
-        const r = await google('https://places.googleapis.com/v1/places:searchNearby', { method: 'POST', body: JSON.stringify(body), fieldMask: LIST_FIELDS }, 'nearby')
+        const r = await google('https://places.googleapis.com/v1/places:searchNearby', { method: 'POST', body: JSON.stringify(nearby), fieldMask: LIST_FIELDS }, 'nearby')
         return json(await r.json().catch(() => ({})), r.status, h, r.ok ? 1800 : 0)
       }
 
       if (route === 'transit') {
-        const { origin: o, destination: d, departureTime, arrivalTime } = await req.json().catch(() => ({}))
-        for (const p of [o, d]) if (!p || !Number.isFinite(p.latitude) || !Number.isFinite(p.longitude)) return json({ error: 'origin and destination required' }, 400, h)
-        const body: Record<string, unknown> = {
+        const { origin: o, destination: d, departureTime, arrivalTime } = b
+        if (!isLatLng(o) || !isLatLng(d)) return json({ error: 'origin and destination required' }, 400, h)
+        const time = (t: unknown) => t === undefined || t === null || (typeof t === 'string' && !Number.isNaN(Date.parse(t)))
+        if (!time(departureTime) || !time(arrivalTime)) return json({ error: 'times must be ISO 8601' }, 400, h)
+        const transit: Record<string, unknown> = {
           origin: { location: { latLng: { latitude: o.latitude, longitude: o.longitude } } },
           destination: { location: { latLng: { latitude: d.latitude, longitude: d.longitude } } },
           travelMode: 'TRANSIT',
           computeAlternativeRoutes: true,
           languageCode: 'en-US',
         }
-        if (arrivalTime) body.arrivalTime = arrivalTime
-        else if (departureTime) body.departureTime = departureTime
-        const r = await google('https://routes.googleapis.com/directions/v2:computeRoutes', { method: 'POST', body: JSON.stringify(body), fieldMask: TRANSIT_FIELDS }, 'transit')
+        if (arrivalTime) transit.arrivalTime = arrivalTime
+        else if (departureTime) transit.departureTime = departureTime
+        const r = await google('https://routes.googleapis.com/directions/v2:computeRoutes', { method: 'POST', body: JSON.stringify(transit), fieldMask: TRANSIT_FIELDS }, 'transit')
         return json(await r.json().catch(() => ({})), r.status, h)
       }
 

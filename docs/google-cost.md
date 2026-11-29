@@ -30,6 +30,7 @@ These are edge function secrets:
 | `GOOGLE_DAILY_BUDGET_USD` | 20 | Google spend per UTC day, across all callers, at list price. Over it: **429** until UTC midnight. |
 | `GOOGLE_IP_DAILY_BUDGET_USD` | 1 | The same, for one caller IP, so one script can't use up the whole day. |
 | `GOOGLE_IP_PER_MINUTE` | 120 | Requests per caller IP per minute. Over it: **429**, `Retry-After: 60`. |
+| `GOOGLE_IP_HEADER` | unset | The one header that carries the caller's IP, once confirmed (see Rollout). Unset: `cf-connecting-ip`, then `x-real-ip`, then the **last** `x-forwarded-for` entry. |
 | `ALLOWED_ORIGINS` | `https://app.kovamaps.com` | Comma-separated. Production has no localhost. For local `supabase functions serve`, set it in that env file only. |
 
 **Spend is counted in dollars, not calls,** because a Details call costs more than three times as much as a photo. `COST_MILLS` in `policy.ts` lists the price of each billed call: list price per 1,000 calls, above the free tier.
@@ -55,9 +56,12 @@ These are edge function secrets:
   - IPs are stored only as SHA-256 hashes.
   - Minute buckets expire after 2 minutes; daily buckets after 2 days.
 - **Fails closed:** if the counters can't be checked (no migration, database down, service-role settings missing), Google routes return **503**.
-- **Caller IP:** `cf-connecting-ip`, then `x-real-ip`, then the first `x-forwarded-for` entry.
-  - A caller who can fake these gets more per-IP buckets. The global budget still bounds the spend.
-  - After deploying, check the function logs that two different networks land in different buckets.
+- **Caller IP:** the first `x-forwarded-for` entry is never used, because a caller can write it. They can only prepend; the last entry is the one the nearest proxy added.
+  - If the ingress lets a caller set the header that's used, that caller gets more per-IP buckets. The global budget still bounds the spend.
+  - If no header is present, callers share one "unknown" bucket and the function logs a warning.
+  - Rollout step 5 confirms which header to pin.
+- **Bad input costs nothing:** request bodies, coordinates, place types, times and photo names are checked before any spend is reserved.
+  - Photo URLs sent to Google are built from validated path segments.
 - **Secrets aren't instant:** changing one, `GOOGLE_DISABLED` included, takes effect as function instances restart, usually within a minute or two. Budgets are read on every request, but only from the instance's environment.
 - **What users see:** when a route is refused (429 or 503), the place panel shows its "limited details" state, and lists show "Couldn't search right now".
 - **Backstop:** keep Google Cloud Console per-method daily quotas in place too.
@@ -94,7 +98,13 @@ These are edge function secrets:
     - It runs against https://app.kovamaps.com, Chrome only, after a deploy of `main`.
     - It never runs on pull requests and is not retried.
     - It runs after the deploy, so it reports a broken edge function, key or mask; it doesn't block the release. The function is deployed by hand anyway. A failed run fails the workflow, so GitHub emails the pusher.
-    - Each run makes one free id search, one Place Details call and one photo.
+    - Each run makes one free id search, one Place Details call and the hero photo. The hero is two photo calls at most, if the app has to retry it without CORS.
+
+## Testing without Google
+
+- `npm test`: unit tests, including the edge function's handler (`handler.test.ts`), with Google and Postgres faked.
+- `npm run e2e`: browser tests, with every Google route mocked.
+- `bash scripts/test-google-limits-sql.sh`: applies the migration to a throwaway local Postgres. It checks the limits, concurrent reservations and the grants.
 
 ## Rollout
 
@@ -108,7 +118,11 @@ Apply the migration **before** deploying the function. The new function fails cl
 4. Check:
    - Open a place on https://app.kovamaps.com. Its panel should show a rating.
    - `select bucket, count from google_counters where bucket like 'day:%';` shows the spend counted (25 for one Details call), which proves the deployed function reaches the limiter.
-5. Merge the PR. The first `live-google` job confirms the live path.
+5. Confirm the caller-IP header:
+   - Open a place from two different networks, for example home Wi-Fi and a phone on cellular.
+   - `select bucket from google_counters where bucket like 'ipday:%';` should then show two rows.
+   - One row means the header in use is the proxy's own address. In that case log `req.headers` once from the function, pick the header that carries the client address, and `supabase secrets set GOOGLE_IP_HEADER=<name>`.
+6. Merge the PR. The first `live-google` job confirms the live path.
 
 **To roll back:** redeploy the previous function. The tables can stay.
 **Emergency stop:** `supabase secrets set GOOGLE_DISABLED=1`. Unset it to resume.

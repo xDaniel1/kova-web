@@ -70,6 +70,7 @@ Deno.serve(createHandler({
     bundleId: Deno.env.get('IOS_BUNDLE_ID') ?? 'com.danielguzman.waypoint',
     origins: allowedOrigins(Deno.env.get('ALLOWED_ORIGINS')),
     limits: limitsFrom((n) => Deno.env.get(n)),
+    ipHeader: Deno.env.get('GOOGLE_IP_HEADER')?.trim().toLowerCase() || undefined,
   },
   store: postgresStore(),
   fetch,

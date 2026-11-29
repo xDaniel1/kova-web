@@ -124,16 +124,64 @@ describe('place lookup', () => {
     expect([...store.cache.values()]).toEqual([{ id: NEW_ID }])
   })
 
-  it('a bad request is refused before any budget is used', async () => {
+  it('a search that still returns the dead id gives up after one Details call', async () => {
+    const store = new MemoryStore()
+    let dead = false
+    const g = fakeGoogle((url) => {
+      if (url.endsWith('places:searchText')) return { body: { places: [{ id: PLACE_ID }] } }
+      if (url.includes(`/places/${PLACE_ID}`)) return dead ? { status: 404, body: {} } : { body: details(PLACE_ID) }
+      return { status: 404, body: {} }
+    })
+    const handle = createHandler({ config: config(), store, fetch: g.f })
+    await handle(search())
+    dead = true
+    const spent = store.daily
+    const res = await handle(search())
+    expect(await res.json()).toEqual({ places: [] })
+    expect(store.daily - spent).toBe(COST_MILLS.details) // one Details call, not two
+    expect(store.cache.size).toBe(0) // the dead id isn't put back
+  })
+
+  it('an id is cached only once Details accepts it', async () => {
+    const store = new MemoryStore()
+    const g = fakeGoogle((url) => (url.endsWith('places:searchText') ? { body: { places: [{ id: PLACE_ID }] } } : { status: 404, body: {} }))
+    await createHandler({ config: config(), store, fetch: g.f })(search())
+    expect(store.cache.size).toBe(0)
+  })
+
+  it('bad requests are refused before any spend is reserved', async () => {
     const store = new MemoryStore()
     const g = standardGoogle()
-    const handle = createHandler({ config: config(), store, fetch: g.f })
-    expect((await handle(request('/places/search', { query: '  ' }))).status).toBe(400)
-    expect((await handle(request('/places/search', 'not json'))).status).toBe(400)
-    expect((await handle(request('/places/photo?name=../../etc'))).status).toBe(400)
-    expect((await handle(request('/places/nearby', { latitude: 'x' }))).status).toBe(400)
+    const handle = createHandler({ config: config({ perIpPerMinute: 100 }), store, fetch: g.f })
+    const bad = [
+      request('/places/search', { query: '  ' }),
+      request('/places/search', 'not json'),
+      request('/places/search', 'null'),
+      request('/places/search', '[1,2]'),
+      request('/places/search', { query: 'x'.repeat(301) }),
+      request('/places/search', { query: 'cafe', near: { latitude: 999, longitude: 0 } }),
+      request('/places/list', { query: 'cafe', center: { latitude: 'x', longitude: 0 } }),
+      request('/places/nearby', { latitude: 'x' }),
+      request('/places/nearby', { latitude: 91, longitude: 0, types: ['cafe'] }),
+      request('/places/nearby', { latitude: 40, longitude: -73, types: [] }),
+      request('/places/nearby', { latitude: 40, longitude: -73, types: [1] }),
+      request('/places/nearby', { latitude: 40, longitude: -73, types: Array(11).fill('cafe') }),
+      request('/transit', { origin: { latitude: 40, longitude: -73 }, destination: null }),
+      request('/transit', { origin: { latitude: 40, longitude: -73 }, destination: { latitude: 41, longitude: -73 }, departureTime: 'soon' }),
+      request('/places/photo?name=../../etc'),
+      request('/places/photo?name=places/abc/photos/def/media%3FmaxWidthPx%3D4800'),
+      request('/places/photo?name=places/abc/photos/def%26key%3Dx'),
+      request('/places/photo?name=places/abc:searchText/photos/def'),
+    ]
+    for (const r of bad) expect((await handle(r)).status, r.url).toBe(400)
     expect(store.daily).toBe(0)
     expect(g.calls).toHaveLength(0)
+  })
+
+  it('photo URLs are built from validated segments', async () => {
+    const g = standardGoogle()
+    await createHandler({ config: config(), store: new MemoryStore(), fetch: g.f })(request('/places/photo?name=places/ChIJabc_-1/photos/AUc7t-xyz_9&maxWidth=400.7'))
+    expect(g.calls[0].url).toBe('https://places.googleapis.com/v1/places/ChIJabc_-1/photos/AUc7t-xyz_9/media?maxWidthPx=401&skipHttpRedirect=true')
   })
 })
 

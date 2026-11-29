@@ -93,15 +93,17 @@ export function allowedOrigins(value: string | undefined): string[] {
 }
 
 /**
- * The caller's IP, only ever used hashed as a rate-limit bucket. Headers a proxy sets
- * (overwriting anything the caller sent) come first; the leftmost X-Forwarded-For entry is
- * caller-controlled if a proxy appends to it, so it is the last resort. A spoofed IP only gets
- * the caller more per-IP buckets: the global daily budget still bounds the total spend.
+ * The caller's IP, only ever used hashed as a rate-limit bucket. With GOOGLE_IP_HEADER set, only
+ * that header is used (pin it to the one the deployed ingress overwrites; see docs). Otherwise:
+ * cf-connecting-ip, then x-real-ip, then the LAST x-forwarded-for entry, the one the nearest
+ * proxy appended (a caller can only prepend entries, so the first one is never trusted).
  */
-export function clientIp(headers: Headers): string {
+export function clientIp(headers: Headers, trusted?: string): string {
+  const last = (v: string | null) => v?.split(',').map((s) => s.trim()).filter(Boolean).pop()
+  if (trusted) return last(headers.get(trusted)) || 'unknown'
   return headers.get('cf-connecting-ip')?.trim()
     || headers.get('x-real-ip')?.trim()
-    || headers.get('x-forwarded-for')?.split(',')[0]?.trim()
+    || last(headers.get('x-forwarded-for'))
     || 'unknown'
 }
 
@@ -116,6 +118,37 @@ export function searchCacheKey(query: string, near?: { latitude: number; longitu
     ? [Number(near.latitude.toFixed(4)), Number(near.longitude.toFixed(4))]
     : null
   return sha256(JSON.stringify(['search', query.trim().replace(/\s+/g, ' ').toLowerCase(), point]))
+}
+
+/** A JSON request body that is an object (not null, an array or a primitive). */
+export function asObject(v: unknown): Record<string, unknown> | null {
+  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null
+}
+
+export interface LatLng { latitude: number; longitude: number }
+export function isLatLng(p: unknown): p is LatLng {
+  const o = asObject(p)
+  return !!o && typeof o.latitude === 'number' && typeof o.longitude === 'number'
+    && Math.abs(o.latitude) <= 90 && Math.abs(o.longitude) <= 180
+}
+
+/** A text query worth sending: non-empty, at most 300 characters. */
+export function isQuery(q: unknown): q is string {
+  return typeof q === 'string' && q.trim().length > 0 && q.length <= 300
+}
+
+/** Google place types (e.g. "cafe", "tourist_attraction"): 1–10 of them. */
+export function isPlaceTypes(t: unknown): t is string[] {
+  return Array.isArray(t) && t.length > 0 && t.length <= 10 && t.every((x) => typeof x === 'string' && /^[a-z_]{1,64}$/.test(x))
+}
+
+/** The media URL for a photo resource name `places/{place}/photos/{photo}`, built from
+ *  validated path segments so a name can't change the path or query sent to Google. */
+export function photoMediaUrl(name: string, maxWidth: number): string | null {
+  const m = /^places\/([A-Za-z0-9_-]{1,300})\/photos\/([A-Za-z0-9_-]{1,2000})$/.exec(name)
+  if (!m) return null
+  const query = new URLSearchParams({ maxWidthPx: String(maxWidth), skipHttpRedirect: 'true' })
+  return `https://places.googleapis.com/v1/places/${encodeURIComponent(m[1])}/photos/${encodeURIComponent(m[2])}/media?${query}`
 }
 
 /** A Google place id as returned by Text Search; anything else is not used in a URL. */

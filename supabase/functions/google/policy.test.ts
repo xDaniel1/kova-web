@@ -67,8 +67,11 @@ describe('limits and origins', () => {
     expect(allowedOrigins('http://localhost:5173, https://app.kovamaps.com')).toEqual(['http://localhost:5173', 'https://app.kovamaps.com'])
     expect(allowedOrigins('not a url')).toEqual(DEFAULT_ORIGINS)
   })
-  it('prefers proxy-set IP headers over a caller-supplied forwarded chain', () => {
-    expect(clientIp(new Headers({ 'x-forwarded-for': '203.0.113.9, 10.0.0.1' }))).toBe('203.0.113.9')
+  it('prefers proxy-set IP headers, and never trusts the caller-supplied start of a forwarded chain', () => {
+    // A caller can only prepend to X-Forwarded-For; the last entry is the nearest proxy's.
+    expect(clientIp(new Headers({ 'x-forwarded-for': 'spoofed, 203.0.113.9' }))).toBe('203.0.113.9')
+    expect(clientIp(new Headers({ 'x-forwarded-for': 'spoofed, 203.0.113.9', 'x-real-ip': '198.51.100.4' }), 'x-forwarded-for')).toBe('203.0.113.9')
+    expect(clientIp(new Headers({ 'cf-connecting-ip': '198.51.100.2' }), 'x-real-ip')).toBe('unknown') // pinned: nothing else counts
     expect(clientIp(new Headers({ 'cf-connecting-ip': '198.51.100.2', 'x-forwarded-for': '1.2.3.4' }))).toBe('198.51.100.2')
     expect(clientIp(new Headers({ 'x-real-ip': '198.51.100.3', 'x-forwarded-for': '1.2.3.4' }))).toBe('198.51.100.3')
     expect(clientIp(new Headers())).toBe('unknown')
