@@ -21,15 +21,22 @@ echo "ok - migration applies twice"
 check "per-minute IP limit" "$(P -c "select string_agg(google_take_ip('a', 2)::text, ',') from generate_series(1,3);")" "true,true,false"
 check "IP and global budgets" \
   "$(P -c "select concat_ws(',', google_reserve_daily('x',25,50,100), google_reserve_daily('x',25,50,100), google_reserve_daily('x',25,50,100), google_reserve_daily('y',25,50,100), google_reserve_daily('y',25,50,100), google_reserve_daily('z',25,50,100));")" \
-  "ok,ok,ip,ok,ok,daily"
+  "ok,half,ip,ok,ok,daily"
 check "a refused reservation gives the IP share back" "$(P -c "select count from google_counters where bucket like 'ipday:z:%';")" "0"
 
 P -c "delete from google_counters;"
+check "the reservation crossing half the budget says so" "$(P -c "select concat_ws(',', google_reserve_daily('h',30,1000,100), google_reserve_daily('h',30,1000,100), google_reserve_daily('h',30,1000,100));")" "ok,half,ok"
+P -c "select google_release_daily('h', 30);" >/dev/null
+check "a release gives spend back to the IP and the day" "$(P -c "select string_agg(count::text, ',' order by bucket) from google_counters where bucket like '%day%';")" "60,60"
+P -c "select google_release_daily('h', 500);" >/dev/null
+check "a release never goes below zero" "$(P -c "select string_agg(count::text, ',' order by bucket) from google_counters where bucket like '%day%';")" "0,0"
+P -c "delete from google_counters;"
 for i in $(seq 1 40); do P -c "select google_reserve_daily('ip$((i % 8))', 7, 1000, 175);" & done > "$DIR/concurrent"; wait
-check "40 concurrent reservations against a 25-call budget" "$(sort "$DIR/concurrent" | uniq -c | awk '{print $2"="$1}' | sort | paste -sd, -)" "daily=15,ok=25"
+check "40 concurrent reservations against a 25-call budget" "$(sed "s/half/ok/" "$DIR/concurrent" | sort | uniq -c | awk '{print $2"="$1}' | sort | paste -sd, -)" "daily=15,ok=25"
 check "IP shares match the global total" "$(P -c "select (select sum(count) from google_counters where bucket like 'ipday:%') = (select count from google_counters where bucket like 'day:%');")" "t"
 
 P -c "set role anon; select google_reserve_daily('a',1,1,1);" >/dev/null 2>&1 && fail "anon can call google_reserve_daily"
+P -c "set role anon; select google_release_daily('a',1);" >/dev/null 2>&1 && fail "anon can call google_release_daily"
 P -c "set role anon; select * from google_cache;" >/dev/null 2>&1 && fail "anon can read google_cache"
 P -c "set role authenticated; select * from google_counters;" >/dev/null 2>&1 && fail "authenticated can read google_counters"
 echo "ok - anon and authenticated are refused"

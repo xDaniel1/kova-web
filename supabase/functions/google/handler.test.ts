@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { createHandler, type Config, type Store } from './handler'
 import { CACHE_TTL_SECONDS, COST_MILLS, DETAIL_FIELDS, LIST_FIELDS, SEARCH_ID_FIELDS } from './policy'
 
@@ -33,7 +33,11 @@ class MemoryStore implements Store {
     if (this.daily + mills > budget) return 'daily' as const
     this.ipDaily.set(hash, ip + mills)
     this.daily += mills
-    return 'ok' as const
+    return this.daily * 2 >= budget && (this.daily - mills) * 2 < budget ? ('half' as const) : ('ok' as const)
+  }
+  async releaseDaily(hash: string, mills: number) {
+    this.ipDaily.set(hash, Math.max(0, (this.ipDaily.get(hash) ?? 0) - mills))
+    this.daily = Math.max(0, this.daily - mills)
   }
   async cacheGet(key: string) { return this.cache.get(key) }
   async cachePut(key: string, route: string, body: unknown, ttl: number) {
@@ -138,7 +142,8 @@ describe('place lookup', () => {
     const spent = store.daily
     const res = await handle(search())
     expect(await res.json()).toEqual({ places: [] })
-    expect(store.daily - spent).toBe(COST_MILLS.details) // one Details call, not two
+    expect(store.daily - spent).toBe(0) // one Details call, not two, and Google doesn't bill the 404
+    expect(g.calls.filter((c) => c.mask === DETAIL_FIELDS)).toHaveLength(2) // first view, then the 404 only
     expect(store.cache.size).toBe(0) // the dead id isn't put back
   })
 
@@ -240,6 +245,35 @@ describe('limits', () => {
     const handle = createHandler({ config: config(), store: new MemoryStore(), fetch: standardGoogle().f })
     expect((await handle(search('x', { origin: 'http://localhost:5173' }))).status).toBe(403)
     expect((await handle(search('x', { apikey: 'wrong' }))).status).toBe(401)
+  })
+})
+
+describe('spend Google doesn’t bill is given back', () => {
+  it('on an error reply or no reply', async () => {
+    const store = new MemoryStore()
+    let mode: 'error' | 'throw' | 'ok' = 'error'
+    const f = (async () => {
+      if (mode === 'throw') throw new Error('network down')
+      return new Response(JSON.stringify(mode === 'ok' ? { places: [] } : { error: {} }), { status: mode === 'ok' ? 200 : 500 })
+    }) as typeof fetch
+    const handle = createHandler({ config: config({ perIpPerMinute: 100 }), store, fetch: f })
+    const nearby = () => handle(request('/places/nearby', { latitude: 40, longitude: -73, types: ['cafe'] }))
+    expect((await nearby()).status).toBe(500)
+    mode = 'throw'
+    expect((await nearby()).status).toBe(500)
+    expect(store.daily).toBe(0)
+    expect([...store.ipDaily.values()]).toEqual([0])
+    mode = 'ok'
+    await nearby()
+    expect(store.daily).toBe(COST_MILLS.nearby)
+  })
+
+  it('crossing half the daily budget logs an alert once', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const handle = createHandler({ config: config({ dailyBudgetMills: 4 * COST_MILLS.photo, perIpPerMinute: 100 }), store: new MemoryStore(), fetch: standardGoogle().f })
+    for (let i = 0; i < 4; i++) await handle(request('/places/photo?name=places/abc/photos/def'))
+    expect(warn.mock.calls.filter(([m]) => String(m).startsWith('GOOGLE_SPEND_ALERT'))).toHaveLength(1)
+    warn.mockRestore()
   })
 })
 

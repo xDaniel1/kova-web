@@ -14,7 +14,7 @@ how to roll changes out.
 | `GET /places/photo` | Place Photo media | Place Details Photos |
 | `POST /transit` | Routes `computeRoutes` | Routes |
 
-- **The Pro mask** for lists and shelves is: id, displayName, formattedAddress, shortFormattedAddress, location, photos and primaryTypeDisplayName.
+- **The Pro mask** for lists and shelves is: id, displayName, formattedAddress, shortFormattedAddress, location, photos, primaryTypeDisplayName and businessStatus.
   - Ratings, price and hours are Enterprise fields. The place panel shows them from its own Details call.
   - Lists keep Google's ranking: POPULARITY for shelves, relevance for lists.
 - **Never** add a field to the search mask (`SEARCH_ID_FIELDS`). Any other field turns a free lookup into a paid one.
@@ -28,7 +28,7 @@ These are edge function secrets:
 |---|---|---|
 | `GOOGLE_DISABLED` | off | `1` or `true` makes every Google route return **503**. NYC cameras keep working. This is the kill switch. |
 | `GOOGLE_DAILY_BUDGET_USD` | 20 | Google spend per UTC day, across all callers, at list price. Over it: **429** until UTC midnight. |
-| `GOOGLE_IP_DAILY_BUDGET_USD` | 1 | The same, for one caller IP, so one script can't use up the whole day. |
+| `GOOGLE_IP_DAILY_BUDGET_USD` | 3 | The same, for one caller IP (IPv6: one /64), so one script can't use up the whole day. |
 | `GOOGLE_IP_PER_MINUTE` | 120 | Requests per caller IP per minute. Over it: **429**, `Retry-After: 60`. |
 | `GOOGLE_IP_HEADER` | unset | The one header that carries the caller's IP, once confirmed (see Rollout). Unset: `cf-connecting-ip`, then `x-real-ip`, then the **last** `x-forwarded-for` entry. |
 | `ALLOWED_ORIGINS` | `https://app.kovamaps.com` | Comma-separated. Production has no localhost. For local `supabase functions serve`, set it in that env file only. |
@@ -45,11 +45,13 @@ These are edge function secrets:
 | Id-only search | free, not counted |
 
 - **Before** each billed call, its price is reserved from both the caller's budget and the global one. If either would go over, nothing is reserved and Google isn't called.
-- Bad requests and cached ids use nothing.
+- Bad requests use nothing. A cached place id saves only the free id search; the Details call is still paid.
+- **Unbilled calls are given back:** Google bills only successful calls. When Google answers with an error, or doesn't answer, the reservation is released (`google_release_daily`).
 
 **What $20 a day buys:** a place view is one Details call ($0.025) plus the hero and the tiles on screen (about 2 × $0.007), so about $0.04 per view. That's about 500 place views a day.
 - That's enough for current traffic, with plenty of room.
 - It's below the ~2,900 views a day of the 1,000-user model in `docs/photo-cache.md`. At that scale, raise it to about $120 a day.
+- **What $3 per IP buys:** about 75 quick place views, or about 30 places opened and scrolled through (hero plus 9 tiles is about $0.09). A phone carrier or office that puts many users behind one address shares that, so raise it if 429s show up from shared networks.
 - Watch the counter with `select count / 1000.0 as usd from google_counters where bucket like 'day:%' order by bucket desc limit 7;`.
 
 - **Counting:** the counters live in Postgres, in `google_counters`, through `google_take_ip()` and `google_reserve_daily()`.
@@ -64,7 +66,8 @@ These are edge function secrets:
   - Photo URLs sent to Google are built from validated path segments.
 - **Secrets aren't instant:** changing one, `GOOGLE_DISABLED` included, takes effect as function instances restart, usually within a minute or two. Budgets are read on every request, but only from the instance's environment.
 - **What users see:** when a route is refused (429 or 503), the place panel shows its "limited details" state, and lists show "Couldn't search right now".
-- **Backstop:** keep Google Cloud Console per-method daily quotas in place too.
+- **Alert:** the call that takes the day past half the global budget logs one line starting `GOOGLE_SPEND_ALERT`. Point a log alert at it (Supabase → Logs → Edge Functions, or a log drain).
+- **Backstop:** keep Google Cloud Console per-method daily quotas in place too, plus budget alerts at $25, $50 and $100 a month.
 
 ## Server cache: only what Google allows
 
@@ -118,10 +121,19 @@ Apply the migration **before** deploying the function. The new function fails cl
 4. Check:
    - Open a place on https://app.kovamaps.com. Its panel should show a rating.
    - `select bucket, count from google_counters where bucket like 'day:%';` shows the spend counted (25 for one Details call), which proves the deployed function reaches the limiter.
-5. Confirm the caller-IP header:
-   - Open a place from two different networks, for example home Wi-Fi and a phone on cellular.
-   - `select bucket from google_counters where bucket like 'ipday:%';` should then show two rows.
-   - One row means the header in use is the proxy's own address. In that case log `req.headers` once from the function, pick the header that carries the client address, and `supabase secrets set GOOGLE_IP_HEADER=<name>`.
+5. Confirm the caller-IP header can't be forged. The function logs once per instance which header supplied the caller's IP (`google: caller IP from …`), never the IP itself.
+   - Send two requests from the same machine with made-up headers. A bad name is refused (400) before any spend, so these cost nothing:
+     ```sh
+     for fake in 192.0.2.1 192.0.2.2; do
+       curl -s -o /dev/null -w '%{http_code}\n' "https://fbumdslhguoytlhlrkyr.supabase.co/functions/v1/google/places/photo?name=bad" \
+         -H "apikey: <publishable key>" -H "cf-connecting-ip: $fake" -H "x-real-ip: $fake" -H "x-forwarded-for: $fake"
+     done
+     ```
+   - Then run `select bucket from google_counters where bucket like 'ip:%' order by bucket desc limit 5;`.
+     - **One new minute bucket:** the faked headers were ignored. Good.
+     - **Two:** the header in use can be set by the caller. Find the header the platform overwrites: compare the log line with a request sent without the fake headers. Then `supabase secrets set GOOGLE_IP_HEADER=<that header>` and repeat this check.
+   - Open a place from two different networks, for example home Wi-Fi and a phone on cellular. `select bucket from google_counters where bucket like 'ipday:%';` should show two rows.
+     - **One row:** the header is the proxy's own address. Pin the right one the same way.
 6. Merge the PR. The first `live-google` job confirms the live path.
 
 **To roll back:** redeploy the previous function. The tables can stay.

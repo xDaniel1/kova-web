@@ -43,8 +43,12 @@ function postgresStore(): Store | null {
     takeIp: async (ipHash, limit) => (await rpc('google_take_ip', { p_ip_hash: ipHash, p_limit: limit })) === true,
     async reserveDaily(ipHash, mills, ipBudget, budget) {
       const verdict = await rpc('google_reserve_daily', { p_ip_hash: ipHash, p_mills: mills, p_ip_budget: ipBudget, p_budget: budget })
-      if (verdict !== 'ok' && verdict !== 'ip' && verdict !== 'daily') throw new Error(`google_reserve_daily: unexpected ${String(verdict)}`)
+      if (verdict !== 'ok' && verdict !== 'half' && verdict !== 'ip' && verdict !== 'daily') throw new Error(`google_reserve_daily: unexpected ${String(verdict)}`)
       return verdict
+    },
+    async releaseDaily(ipHash, mills) {
+      const { error } = await db.rpc('google_release_daily', { p_ip_hash: ipHash, p_mills: mills })
+      if (error) console.error('google_release_daily failed', error.message)
     },
     async cacheGet(key) {
       const { data, error } = await db.from('google_cache').select('body').eq('key', key).gt('expires_at', new Date().toISOString()).maybeSingle()

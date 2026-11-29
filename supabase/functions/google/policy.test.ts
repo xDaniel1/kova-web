@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   CACHE_TTL_SECONDS, DEFAULT_ORIGINS, DETAIL_FIELDS, LIST_FIELDS, SEARCH_ID_FIELDS, allowedOrigins, clientIp,
-  hasEnterpriseFields, isPlaceId, limitsFrom, searchCacheKey, secondsToUtcMidnight,
+  hasEnterpriseFields, ipBucket, isPlaceId, limitsFrom, searchCacheKey, secondsToUtcMidnight,
 } from './policy'
 
 describe('field masks', () => {
@@ -48,7 +48,7 @@ describe('cache rules follow Google’s terms', () => {
 describe('limits and origins', () => {
   const env = (vars: Record<string, string>) => (n: string) => vars[n]
   it('defaults', () => {
-    expect(limitsFrom(env({}))).toEqual({ disabled: false, perIpPerMinute: 120, dailyBudgetMills: 20_000, ipDailyBudgetMills: 1_000 })
+    expect(limitsFrom(env({}))).toEqual({ disabled: false, perIpPerMinute: 120, dailyBudgetMills: 20_000, ipDailyBudgetMills: 3_000 })
   })
   it('kill switch and overrides', () => {
     expect(limitsFrom(env({ GOOGLE_DISABLED: 'true', GOOGLE_IP_PER_MINUTE: '30', GOOGLE_DAILY_BUDGET_USD: '7.5', GOOGLE_IP_DAILY_BUDGET_USD: '0.25' })))
@@ -69,12 +69,21 @@ describe('limits and origins', () => {
   })
   it('prefers proxy-set IP headers, and never trusts the caller-supplied start of a forwarded chain', () => {
     // A caller can only prepend to X-Forwarded-For; the last entry is the nearest proxy's.
-    expect(clientIp(new Headers({ 'x-forwarded-for': 'spoofed, 203.0.113.9' }))).toBe('203.0.113.9')
-    expect(clientIp(new Headers({ 'x-forwarded-for': 'spoofed, 203.0.113.9', 'x-real-ip': '198.51.100.4' }), 'x-forwarded-for')).toBe('203.0.113.9')
-    expect(clientIp(new Headers({ 'cf-connecting-ip': '198.51.100.2' }), 'x-real-ip')).toBe('unknown') // pinned: nothing else counts
-    expect(clientIp(new Headers({ 'cf-connecting-ip': '198.51.100.2', 'x-forwarded-for': '1.2.3.4' }))).toBe('198.51.100.2')
-    expect(clientIp(new Headers({ 'x-real-ip': '198.51.100.3', 'x-forwarded-for': '1.2.3.4' }))).toBe('198.51.100.3')
-    expect(clientIp(new Headers())).toBe('unknown')
+    expect(clientIp(new Headers({ 'x-forwarded-for': 'spoofed, 203.0.113.9' }))).toEqual({ ip: '203.0.113.9', source: 'x-forwarded-for (last)' })
+    expect(clientIp(new Headers({ 'x-forwarded-for': 'spoofed, 203.0.113.9', 'x-real-ip': '198.51.100.4' }), 'x-forwarded-for').ip).toBe('203.0.113.9')
+    expect(clientIp(new Headers({ 'cf-connecting-ip': '198.51.100.2' }), 'x-real-ip')).toEqual({ ip: 'unknown', source: 'none' }) // pinned: nothing else counts
+    expect(clientIp(new Headers({ 'cf-connecting-ip': '198.51.100.2', 'x-forwarded-for': '1.2.3.4' })).ip).toBe('198.51.100.2')
+    expect(clientIp(new Headers({ 'x-real-ip': '198.51.100.3', 'x-forwarded-for': '1.2.3.4' })).ip).toBe('198.51.100.3')
+    expect(clientIp(new Headers()).ip).toBe('unknown')
+  })
+  it('buckets IPv6 by /64, IPv4 by address', () => {
+    expect(ipBucket('203.0.113.9')).toBe('203.0.113.9')
+    expect(ipBucket('2001:db8:85a3:12:aaaa:bbbb:cccc:1')).toBe('2001:db8:85a3:12::/64')
+    expect(ipBucket('2001:DB8:85A3:0012:ffff::2')).toBe('2001:db8:85a3:12::/64')
+    expect(ipBucket('2001:db8::1')).toBe('2001:db8:0:0::/64')
+    expect(ipBucket('[2001:db8:1:2::9]')).toBe('2001:db8:1:2::/64')
+    expect(ipBucket('::ffff:198.51.100.7')).toBe('198.51.100.7')
+    expect(clientIp(new Headers({ 'x-real-ip': '2001:db8:1:2:3:4:5:6' })).ip).toBe('2001:db8:1:2::/64')
   })
   it('accepts only real-looking place ids in URLs', () => {
     expect(isPlaceId('ChIJOwg_06VPwokRYv534QaPC8g')).toBe(true)

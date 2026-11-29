@@ -30,9 +30,10 @@ export function PlacePanel(p: Props) {
   const [editing, setEditing] = useState(false)
   const [photoIndex, setPhotoIndex] = useState(0)
   const [photoFailed, setPhotoFailed] = useState(false)
-  // The hero is loaded with CORS so the sorter can read it; if the photo host ever refuses that,
-  // it is loaded once more without, and just isn't sorted.
-  const [heroCors, setHeroCors] = useState(true)
+  // The hero is loaded with CORS so the sorter can read it; if that load fails, that photo is
+  // loaded once more without, and just isn't sorted. Kept per photo, so moving to the next photo
+  // never loads it in the wrong mode first.
+  const [plainHeroes, setPlainHeroes] = useState<ReadonlySet<string>>(new Set())
   const [photoCats, setPhotoCats] = useState<Map<string, PhotoCategory | null>>(new Map())
   const [photoTab, setPhotoTab] = useState<PhotoCategory | null>(null)
 
@@ -44,7 +45,7 @@ export function PlacePanel(p: Props) {
     setEditing(false)
     setShowHours(false)
     setPhotoFailed(false)
-    setHeroCors(true)
+    setPlainHeroes(new Set())
     setPhotoCats(new Map())
     setPhotoTab(null)
     if (place.title === 'Dropped pin') {
@@ -61,10 +62,7 @@ export function PlacePanel(p: Props) {
     }
   }, [place])
 
-  useEffect(() => {
-    setPhotoFailed(false)
-    setHeroCors(true)
-  }, [photoIndex])
+  useEffect(() => setPhotoFailed(false), [photoIndex])
 
   const d = details === 'loading' ? null : details
   const photos = d?.photos ?? []
@@ -132,9 +130,15 @@ export function PlacePanel(p: Props) {
         <div className="hero skeleton" />
       ) : photos.length > 0 ? (
         <div className="hero">
-          <img key={heroCors ? 'cors' : 'plain'} src={photoURL(photos[photoIndex], 800)} alt={name} crossOrigin={heroCors ? 'anonymous' : undefined}
-            onLoad={heroCors ? sortWhenLoaded(photos[photoIndex].name) : undefined}
-            onError={() => (heroCors ? setHeroCors(false) : setPhotoFailed(true))} style={photoFailed ? { display: 'none' } : undefined} />
+          {(() => {
+            const hero = photos[photoIndex]
+            const cors = !plainHeroes.has(hero.name)
+            return (
+              <img key={`${hero.name}:${cors ? 'cors' : 'plain'}`} src={photoURL(hero, 800)} alt={name} crossOrigin={cors ? 'anonymous' : undefined}
+                onLoad={cors ? sortWhenLoaded(hero.name) : undefined}
+                onError={() => (cors ? setPlainHeroes((s) => new Set(s).add(hero.name)) : setPhotoFailed(true))} style={photoFailed ? { display: 'none' } : undefined} />
+            )
+          })()}
           {photoFailed && <div className="photo-unavailable"><Icon name="location_on" />Photo unavailable</div>}
           {photos.length > 1 && (
             <div className="hero-nav">
@@ -252,7 +256,7 @@ export function PlacePanel(p: Props) {
               <div className="menu-shelf">
                 {menus.map((ph, i) => (
                   <button key={ph.name} aria-label={`Menu photo ${i + 1}`} onClick={() => showPhoto(ph)}>
-                    <VisiblePhoto src={photoURL(ph, 400)} crossOrigin="anonymous" />
+                    <VisiblePhoto src={photoURL(ph, 200)} crossOrigin="anonymous" />
                   </button>
                 ))}
               </div>

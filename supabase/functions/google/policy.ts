@@ -75,7 +75,7 @@ export function limitsFrom(env: (name: string) => string | undefined): Limits {
     disabled: /^(1|true|yes|on)$/i.test(env('GOOGLE_DISABLED')?.trim() ?? ''),
     perIpPerMinute: Math.floor(positive(env('GOOGLE_IP_PER_MINUTE'), 120)),
     dailyBudgetMills: Math.round(positive(env('GOOGLE_DAILY_BUDGET_USD'), 20) * 1000),
-    ipDailyBudgetMills: Math.round(positive(env('GOOGLE_IP_DAILY_BUDGET_USD'), 1) * 1000),
+    ipDailyBudgetMills: Math.round(positive(env('GOOGLE_IP_DAILY_BUDGET_USD'), 3) * 1000),
   }
 }
 
@@ -98,13 +98,28 @@ export function allowedOrigins(value: string | undefined): string[] {
  * cf-connecting-ip, then x-real-ip, then the LAST x-forwarded-for entry, the one the nearest
  * proxy appended (a caller can only prepend entries, so the first one is never trusted).
  */
-export function clientIp(headers: Headers, trusted?: string): string {
+export function clientIp(headers: Headers, trusted?: string): { ip: string; source: string } {
   const last = (v: string | null) => v?.split(',').map((s) => s.trim()).filter(Boolean).pop()
-  if (trusted) return last(headers.get(trusted)) || 'unknown'
-  return headers.get('cf-connecting-ip')?.trim()
-    || headers.get('x-real-ip')?.trim()
-    || last(headers.get('x-forwarded-for'))
-    || 'unknown'
+  const sources: [string, string | undefined][] = trusted
+    ? [[trusted, last(headers.get(trusted))]]
+    : [['cf-connecting-ip', headers.get('cf-connecting-ip')?.trim()], ['x-real-ip', headers.get('x-real-ip')?.trim()], ['x-forwarded-for (last)', last(headers.get('x-forwarded-for'))]]
+  for (const [source, ip] of sources) if (ip) return { ip: ipBucket(ip), source }
+  return { ip: 'unknown', source: 'none' }
+}
+
+/**
+ * The rate-limit bucket for an address. An IPv6 client normally owns a whole /64 and can pick a
+ * new address per request, so IPv6 is bucketed by its /64 prefix; IPv4 by the address.
+ */
+export function ipBucket(ip: string): string {
+  if (!ip.includes(':')) return ip
+  const plain = ip.replace(/^\[|\]$/g, '').split('%')[0].toLowerCase()
+  if (/^::ffff:\d+\.\d+\.\d+\.\d+$/.test(plain)) return plain.slice(7) // IPv4-mapped
+  const [head, tail = ''] = plain.split('::')
+  const left = head ? head.split(':') : []
+  const right = plain.includes('::') ? (tail ? tail.split(':') : []) : []
+  const groups = plain.includes('::') ? [...left, ...Array(Math.max(0, 8 - left.length - right.length)).fill('0'), ...right] : left
+  return `${groups.slice(0, 4).map((g) => (parseInt(g || '0', 16) || 0).toString(16)).join(':')}::/64`
 }
 
 export async function sha256(text: string): Promise<string> {

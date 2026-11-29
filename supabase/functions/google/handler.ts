@@ -12,7 +12,9 @@ export interface Store {
   takeIp(ipHash: string, limit: number): Promise<boolean>
   /** Reserves `mills` of today's spend for this IP and for everyone. Nothing is reserved when
    *  either budget would be passed: 'ip' or 'daily' says which. */
-  reserveDaily(ipHash: string, mills: number, ipBudget: number, budget: number): Promise<'ok' | 'ip' | 'daily'>
+  reserveDaily(ipHash: string, mills: number, ipBudget: number, budget: number): Promise<'ok' | 'half' | 'ip' | 'daily'>
+  /** Gives back a reservation Google didn't bill (an error or no answer). Never throws. */
+  releaseDaily(ipHash: string, mills: number): Promise<void>
   cacheGet(key: string): Promise<unknown | undefined>
   cachePut(key: string, route: Route, body: unknown, ttlSeconds: number): Promise<void>
   cacheDelete(key: string): Promise<void>
@@ -66,6 +68,7 @@ class Refused extends Error {
 }
 
 export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: Request) => Promise<Response> {
+  let loggedIpSource = false
   const cors = (origin: string | null): HeadersInit => ({
     'Access-Control-Allow-Origin': origin && config.origins.includes(origin) ? origin : config.origins[0],
     'Access-Control-Allow-Headers': 'apikey, authorization, content-type',
@@ -92,14 +95,16 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
     let ipHash = ''
     /** Reserves one billed call's cost right before it's made. Fails closed. */
     const reserve = async (sku: Sku) => {
-      let verdict: 'ok' | 'ip' | 'daily'
+      let verdict: 'ok' | 'half' | 'ip' | 'daily'
       try {
         verdict = await store!.reserveDaily(ipHash, COST_MILLS[sku], config.limits.ipDailyBudgetMills, config.limits.dailyBudgetMills)
       } catch (e) {
         console.error('google daily reserve failed', (e as Error).message)
         throw new Refused(unavailable())
       }
-      if (verdict !== 'ok') {
+      // Logged once a day, by the call that crosses half the budget: hook a log alert to it.
+      if (verdict === 'half') console.warn(`GOOGLE_SPEND_ALERT: today's Google spend passed 50% of $${config.limits.dailyBudgetMills / 1000}`)
+      else if (verdict !== 'ok') {
         const message = verdict === 'ip' ? 'Too many Google requests from this network today' : 'Google features are paused for today'
         throw new Refused(json({ error: message }, 429, h, 0, { 'Retry-After': String(secondsToUtcMidnight()) }))
       }
@@ -114,7 +119,16 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
         'Content-Type': 'application/json',
       }
       if (init.fieldMask) headers['X-Goog-FieldMask'] = init.fieldMask
-      return fetchImpl(target, { ...init, headers })
+      // Google bills successful calls only, so a failed one gives its reservation back.
+      let res: Response
+      try {
+        res = await fetchImpl(target, { ...init, headers })
+      } catch (e) {
+        if (sku) await store!.releaseDaily(ipHash, COST_MILLS[sku])
+        throw e
+      }
+      if (sku && !res.ok) await store!.releaseDaily(ipHash, COST_MILLS[sku])
+      return res
     }
 
     if (route) {
@@ -125,7 +139,13 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
         return unavailable()
       }
       try {
-        const ip = clientIp(req.headers, config.ipHeader)
+        const { ip, source } = clientIp(req.headers, config.ipHeader)
+        // Which header supplied the caller's IP (never the IP itself), once per instance: the
+        // rollout check uses it to confirm the header can't be set by the caller.
+        if (!loggedIpSource) {
+          loggedIpSource = true
+          console.log(`google: caller IP from ${source}`)
+        }
         if (ip === 'unknown') console.warn('google: no caller IP header; this request shares the "unknown" bucket')
         ipHash = await sha256(`kova-google-rate:${ip}`)
         const allowed = await store.takeIp(ipHash, config.limits.perIpPerMinute)

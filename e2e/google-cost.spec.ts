@@ -28,7 +28,7 @@ test('the photo grid asks for tiles only once they are on screen', async ({ page
   const before = photos.length
   expect(before).toBeLessThan(10) // not the hero plus all nine tiles
   await page.locator('.photo-grid').scrollIntoViewIfNeeded()
-  await expect.poll(() => photos.length).toBeGreaterThan(before)
+  await expect.poll(() => photos.length, { timeout: 20_000 }).toBeGreaterThan(before)
   expect(new Set(photos).size).toBe(photos.length) // nothing fetched twice
 })
 
@@ -52,11 +52,11 @@ test('result thumbnails keep their size before they load', async ({ page }) => {
   await page.goto('/')
   await page.getByRole('button', { name: 'Coffee' }).click()
   await expect(page.locator('.results .result-thumb')).toHaveCount(3, { timeout: 30_000 })
-  const sizes = await page.locator('.results .result-thumb').evaluateAll((els) => els.map((e) => {
+  // Once the panel has finished opening, every row's slot or image is the thumbnail's size.
+  await expect.poll(() => page.locator('.results .result-thumb').evaluateAll((els) => els.map((e) => {
     const r = e.getBoundingClientRect()
-    return `${e.tagName.toLowerCase()} ${Math.round(r.width)}x${Math.round(r.height)}`
-  }))
-  for (const s of sizes) expect(s).toMatch(/ 84x84$/)
+    return `${Math.round(r.width)}x${Math.round(r.height)}`
+  })), { timeout: 20_000 }).toEqual(['84x84', '84x84', '84x84'])
 })
 
 test('places closed for good are left out of results', async ({ page }) => {

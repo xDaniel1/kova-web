@@ -12,7 +12,7 @@ test('a place opens with live Google details and one photo', async ({ page }) =>
     const url = new URL(route.request().url())
     const path = url.pathname.replace(/^.*\/functions\/v1\/google/, '')
     const firstSearch = path === '/places/search' && !sent.includes(path)
-    // The hero is the 800 px photo on desktop Chrome; grid tiles ask for 400.
+    // The hero is the 800 px photo on desktop Chrome; tiles and thumbnails round up to 400 (photoWidth).
     const hero = path === '/places/photo' && url.searchParams.get('maxWidth') === '800' && sent.filter((p) => p === path).length < 2
     if (firstSearch || hero) {
       sent.push(path)

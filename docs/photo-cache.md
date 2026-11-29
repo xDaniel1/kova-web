@@ -25,6 +25,7 @@ So the allowed storage time for a Places photo is **zero**. That rules out a ser
   - Show one photo per card.
   - Load a place's full gallery only when the user opens it.
 - **Round widths to a few sizes** (400, 800, 1600), so the device's own HTTP cache reuses them.
+  - The web already does this: `photoWidth` rounds every request up to 400, 800 or 1600, so thumbnails, grid tiles and the menu shelf all share the 400 px copy.
   - This is the same user's device keeping what it fetched, like Google's own SDKs do with `NSURLCache`.
 - **Never prefetch photos** for places the user hasn't seen.
 
