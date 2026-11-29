@@ -16,6 +16,9 @@ create table if not exists public.google_cache (
 create index if not exists google_cache_expires_idx on public.google_cache (expires_at);
 alter table public.google_cache enable row level security;
 revoke all on public.google_cache from anon, authenticated;
+-- The edge function reads and writes the cache directly (not through a function): grant that
+-- explicitly rather than relying on the project's default privileges.
+grant select, insert, update, delete on public.google_cache to service_role;
 
 -- Counters: one row per (IP hash, minute) and one per UTC day for billed Google calls.
 create table if not exists public.google_counters (

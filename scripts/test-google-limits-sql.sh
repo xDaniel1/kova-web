@@ -16,7 +16,8 @@ check() { [ "$2" = "$3" ] || fail "$1: expected '$3', got '$2'"; echo "ok - $1";
 R() { echo "split_part(google_reserve_daily($1), ':', 1)"; }
 counts() { P -c "select string_agg(count::text, ',' order by bucket) from google_counters where bucket like '$1';"; }
 
-P -c "create role anon; create role authenticated; create role service_role; grant usage on schema public to service_role;"
+# Roles as on Supabase: service_role bypasses row-level security; no default table grants.
+P -c "create role anon; create role authenticated; create role service_role bypassrls; grant usage on schema public to service_role, anon, authenticated;"
 P -f "$MIGRATION" >/dev/null
 P -f "$MIGRATION" >/dev/null 2>&1 || fail "migration is not re-runnable"
 echo "ok - migration applies twice"
@@ -59,8 +60,11 @@ for i in $(seq 1 30); do
   P -c "select google_reserve_daily('m', 5, 100000, 100000);" >/dev/null 2>>"$DIR/mixed.err" & pids+=($!)
   P -c "select google_release_daily('m', 5, '$TODAY');" >/dev/null 2>>"$DIR/mixed.err" & pids+=($!)
 done
-for p in "${pids[@]}"; do wait "$p" || true; done
-[ -s "$DIR/mixed.err" ] && { cat "$DIR/mixed.err"; fail "concurrent reserve/release raised errors (deadlock?)"; }
+failed=0
+for p in "${pids[@]}"; do wait "$p" || failed=$((failed + 1)); done
+[ -s "$DIR/mixed.err" ] && cat "$DIR/mixed.err"
+[ "$failed" -eq 0 ] || fail "$failed concurrent reserve/release calls failed (deadlock?)"
+grep -q "deadlock detected" "$DIR/log" && fail "Postgres logged a deadlock"
 check "60 concurrent reserves and releases leave both rows equal and unchanged" "$(counts '%day%')" "500,500"
 
 P -c "set role anon; select google_reserve_daily('a',1,1,1);" >/dev/null 2>&1 && fail "anon can call google_reserve_daily"
@@ -69,4 +73,9 @@ P -c "set role anon; select * from google_cache;" >/dev/null 2>&1 && fail "anon 
 P -c "set role authenticated; select * from google_counters;" >/dev/null 2>&1 && fail "authenticated can read google_counters"
 echo "ok - anon and authenticated are refused"
 check "service_role can call the limits" "$(P -c "set role service_role; select google_take_ip('s', 5);")" "t"
+# The edge function uses the cache table directly, as service_role, with no default privileges.
+P -c "set role service_role; insert into google_cache (key, route, body, expires_at) values (repeat('a', 64), 'search', '{\"id\": \"x\"}', now() + interval '1 day');
+      update google_cache set body = '{\"id\": \"y\"}' where key = repeat('a', 64);" >/dev/null || fail "service_role can't write google_cache"
+check "service_role can read the cache" "$(P -c "set role service_role; select body->>'id' from google_cache where key = repeat('a', 64) and expires_at > now();")" "y"
+P -c "set role service_role; delete from google_cache where key = repeat('a', 64);" >/dev/null || fail "service_role can't delete from google_cache"
 echo "all checks passed"

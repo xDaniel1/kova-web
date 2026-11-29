@@ -11,7 +11,7 @@ const baseURL = process.env.E2E_BASE_URL ?? 'http://localhost:4173'
 
 export default defineConfig({
   testDir: live ? 'e2e/live' : 'e2e',
-  testIgnore: live ? [] : ['live/**'],
+  testIgnore: live ? [] : ['**/live/**'],
   timeout: 60_000,
   // A live failure is not retried: a retry is another billed Google call.
   retries: live ? 0 : process.env.CI || all ? 1 : 0,

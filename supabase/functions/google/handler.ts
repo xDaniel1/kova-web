@@ -3,7 +3,7 @@
 
 import {
   CACHE_TTL_SECONDS, COST_MILLS, DETAIL_FIELDS, LIST_FIELDS, SEARCH_ID_FIELDS, asObject, clientIp, isLatLng, isPlaceId,
-  isPlaceTypes, isQuery, photoMediaUrl, searchCacheKey, secondsToUtcMidnight, sha256, type Limits, type Route, type Sku,
+  isPlaceTypes, isQuery, isTimestamp, photoMediaUrl, searchCacheKey, secondsToUtcMidnight, sha256, type Limits, type Route, type Sku,
 } from './policy.ts'
 
 /** Postgres side: limits and cache. Limit calls throw when the database can't answer. */
@@ -117,6 +117,16 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
       throw new Refused(json({ error: message }, 429, h, 0, { 'Retry-After': String(secondsToUtcMidnight()) }))
     }
 
+    /** A Google reply's JSON object. An error reply passes its body through; a successful reply
+     *  whose body can't be read (cut off, timed out, not JSON) is a 502 that nothing caches. The
+     *  call keeps its reservation then, since Google answered 200 and billed it. */
+    const replyBody = async (r: Response): Promise<Record<string, unknown>> => {
+      const data = asObject(await r.json().catch(() => undefined))
+      if (data) return data
+      if (r.ok) throw new Refused(json({ error: 'unreadable Google reply' }, 502, h))
+      return {}
+    }
+
     /** One Google call. `sku` is what it bills; null for the free id-only search. */
     const google = async (target: string, init: RequestInit & { fieldMask?: string }, sku: Sku | null): Promise<Response> => {
       const day = sku ? await reserve(sku) : null
@@ -187,9 +197,9 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
           const search: Record<string, unknown> = { textQuery: query, pageSize: 1, languageCode: 'en' }
           if (isLatLng(near)) search.locationBias = { circle: { center: { latitude: near.latitude, longitude: near.longitude }, radius: 500 } }
           const r = await google('https://places.googleapis.com/v1/places:searchText', { method: 'POST', body: JSON.stringify(search), fieldMask: SEARCH_ID_FIELDS }, null)
-          const data = await r.json().catch(() => ({}))
+          const data = await replyBody(r)
           if (!r.ok) throw new Refused(json(data, r.status, h))
-          const id = data.places?.[0]?.id
+          const id = asObject((data.places as unknown[] | undefined)?.[0])?.id
           return isPlaceId(id) ? id : null
         }
         // Step 2: details for that one place, fetched fresh (billed).
@@ -210,9 +220,9 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
           id = fresh
           r = await details(id)
         }
-        const place = await r.json().catch(() => null)
-        if (!r.ok) return json(place ?? {}, r.status, h)
-        if (!isPlaceId(asObject(place)?.id)) return json({ error: 'unreadable place details' }, 502, h)
+        const place = await replyBody(r)
+        if (!r.ok) return json(place, r.status, h)
+        if (!isPlaceId(place.id)) return json({ error: 'unreadable place details' }, 502, h)
         // Ids are exempt from Google's caching limits; keep one only once Details has accepted it.
         if (id !== cachedId) await store!.cachePut(key, 'search', { id }, CACHE_TTL_SECONDS.search)
         return json({ places: [place] }, 200, h, 3600)
@@ -237,8 +247,9 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
         const media = photoMediaUrl(url.searchParams.get('name') ?? '', maxWidth)
         if (!media) return json({ error: 'bad photo name' }, 400, h)
         const r = await google(media, { method: 'GET' }, 'photo')
-        const data = await r.json().catch(() => ({}))
-        if (!r.ok || !data.photoUri) return json(data, r.status === 200 ? 502 : r.status, h)
+        const data = await replyBody(r)
+        if (!r.ok) return json(data, r.status, h)
+        if (typeof data.photoUri !== 'string' || !data.photoUri.startsWith('https://')) return json({ error: 'unreadable Google reply' }, 502, h)
         return new Response(null, { status: 302, headers: { ...h, Location: data.photoUri, 'Cache-Control': 'private, max-age=86400' } })
       }
 
@@ -251,7 +262,7 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
           list.locationBias = { circle: { center: { latitude: center.latitude, longitude: center.longitude }, radius: Math.min(50000, Math.max(200, Number(radius) || 3000)) } }
         }
         const r = await google('https://places.googleapis.com/v1/places:searchText', { method: 'POST', body: JSON.stringify(list), fieldMask: LIST_FIELDS }, 'list')
-        return json(await r.json().catch(() => ({})), r.status, h, r.ok ? 900 : 0)
+        return json(await replyBody(r), r.status, h, r.ok ? 900 : 0)
       }
 
       if (route === 'nearby') {
@@ -265,15 +276,13 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
           locationRestriction: { circle: { center: { latitude, longitude }, radius: Math.min(50000, Math.max(100, Number(radius) || 3000)) } },
         }
         const r = await google('https://places.googleapis.com/v1/places:searchNearby', { method: 'POST', body: JSON.stringify(nearby), fieldMask: LIST_FIELDS }, 'nearby')
-        return json(await r.json().catch(() => ({})), r.status, h, r.ok ? 1800 : 0)
+        return json(await replyBody(r), r.status, h, r.ok ? 1800 : 0)
       }
 
       if (route === 'transit') {
         const { origin: o, destination: d, departureTime, arrivalTime } = b
         if (!isLatLng(o) || !isLatLng(d)) return json({ error: 'origin and destination required' }, 400, h)
-        // RFC 3339 with a time and zone, as Routes requires ("2026-11-28T09:00:00Z").
-        const time = (t: unknown) => t === undefined || t === null
-          || (typeof t === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/.test(t) && !Number.isNaN(Date.parse(t)))
+        const time = (t: unknown) => t === undefined || t === null || isTimestamp(t)
         if (!time(departureTime) || !time(arrivalTime)) return json({ error: 'times must be RFC 3339 timestamps' }, 400, h)
         const transit: Record<string, unknown> = {
           origin: { location: { latLng: { latitude: o.latitude, longitude: o.longitude } } },
@@ -285,7 +294,7 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
         if (arrivalTime) transit.arrivalTime = arrivalTime
         else if (departureTime) transit.departureTime = departureTime
         const r = await google('https://routes.googleapis.com/directions/v2:computeRoutes', { method: 'POST', body: JSON.stringify(transit), fieldMask: TRANSIT_FIELDS }, 'transit')
-        return json(await r.json().catch(() => ({})), r.status, h)
+        return json(await replyBody(r), r.status, h)
       }
 
       return json({ error: 'not found' }, 404, h)

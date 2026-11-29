@@ -5,6 +5,12 @@ import { expect, test } from '@playwright/test'
 // made: one place lookup (a free id-only Text Search plus one Place Details) and the hero photo,
 // which may take two Place Photo calls if the photo host refuses the CORS load and the app
 // retries without it. Every other Google request is answered here with a 404 and never sent.
+//
+// Belt and braces: playwright.config.ts already leaves e2e/live/ out of every other run, and this
+// file also refuses to run unless npm run e2e:live set E2E_LIVE and a deployed E2E_BASE_URL.
+test.skip(!process.env.E2E_LIVE || !process.env.E2E_BASE_URL, 'live Google check: only via npm run e2e:live with E2E_BASE_URL')
+test.describe.configure({ retries: 0 })
+
 test('a place opens with live Google details and one photo', async ({ page }) => {
   const sent: string[] = []
   const refused: string[] = []

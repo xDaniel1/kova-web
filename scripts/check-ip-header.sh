@@ -23,15 +23,30 @@ probe() { # extra curl args → "<status> <source> <bucket>"
     END { printf "%s|%s|%s\n", status, source, bucket }'
 }
 
+# Every probe must be the refused-before-spend 400, tagged with a known source and a 12-hex bucket.
+valid() { # status source bucket label
+  [ "$1" = 400 ] || { echo "ERROR ($4): status ${1:-none}, want 400. Is the function deployed, and is this the publishable key?"; exit 2; }
+  [[ "$3" =~ ^[0-9a-f]{12}$ ]] || { echo "ERROR ($4): no X-Kova-Ip-Bucket tag. Is this deploy older than the rollout check?"; exit 2; }
+  [ -n "$2" ] || { echo "ERROR ($4): no X-Kova-Ip-Source header"; exit 2; }
+}
+
 IFS='|' read -r status source bucket <<<"$(probe)"
-[ "$status" = 400 ] || { echo "Unexpected status $status (want 400). Is the function deployed with this key?"; exit 1; }
+valid "$status" "$source" "$bucket" baseline
 echo "Baseline: bucket $bucket, set by: $source"
-[ "$source" = none ] && echo "WARNING: no IP header reached the function; every caller shares one bucket."
+if [ "$source" = none ]; then
+  echo
+  echo "FAIL: no caller IP header reaches the function, so every caller shares one bucket and the"
+  echo "      per-IP limits can't work. Log req.headers from the function once to find the header"
+  echo "      the platform sets, then supabase secrets set GOOGLE_IP_HEADER=<header> and run this again."
+  exit 1
+fi
 
 spoofable=()
 for header in cf-connecting-ip x-real-ip x-forwarded-for; do
-  IFS='|' read -r _ s1 b1 <<<"$(probe -H "$header: 192.0.2.1")"
-  IFS='|' read -r _ s2 b2 <<<"$(probe -H "$header: 192.0.2.2")"
+  IFS='|' read -r st1 s1 b1 <<<"$(probe -H "$header: 192.0.2.1")"
+  IFS='|' read -r st2 s2 b2 <<<"$(probe -H "$header: 192.0.2.2")"
+  valid "$st1" "$s1" "$b1" "forged $header"
+  valid "$st2" "$s2" "$b2" "forged $header"
   if [ "$b1" != "$b2" ] || [ "$b1" != "$bucket" ]; then
     echo "SPOOFABLE: a made-up $header moved the bucket (set by: $s1 / $s2)"
     spoofable+=("$header")
@@ -43,6 +58,7 @@ done
 if [ ${#spoofable[@]} -eq 0 ]; then
   echo
   echo "PASS: callers can't pick their bucket. Pin the header in use: supabase secrets set GOOGLE_IP_HEADER=${source%% *}"
+  echo "      Then run this from a second network: its baseline bucket must differ from $bucket."
 else
   echo
   echo "FAIL: pin a header the platform overwrites (one not listed above as SPOOFABLE) with"

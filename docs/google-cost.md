@@ -110,7 +110,8 @@ These are edge function secrets:
 
 - `npm test`: unit tests, including the edge function's handler (`handler.test.ts`), with Google and Postgres faked.
 - `npm run e2e`: browser tests, with every Google route mocked.
-- `bash scripts/test-google-limits-sql.sh`: applies the migration to a throwaway local Postgres. It checks the limits, the once-a-day alert, refunds across UTC midnight, concurrent reservations and refunds, and the grants.
+- `npm test` also checks e2e test discovery: the live Google spec is never in `npm run e2e` or `npm run e2e:all`.
+- `bash scripts/test-google-limits-sql.sh`: applies the migration to a throwaway local Postgres. It checks the limits, the once-a-day alert, refunds across UTC midnight, concurrent reservations and refunds, and the grants (roles as on Supabase, with no default privileges).
 
 ## Rollout
 
@@ -128,7 +129,8 @@ Apply the migration **before** deploying the function. The new function fails cl
    - Run `bash scripts/check-ip-header.sh <publishable key>`. It costs nothing: each probe asks for a bad photo name, which is refused (400) before any spend.
      - For each of `cf-connecting-ip`, `x-real-ip` and `x-forwarded-for`, it sends two made-up values. It then compares the `X-Kova-Ip-Bucket` tags the function returns. The tag is a one-way hash prefix with no address in it.
      - **PASS:** it prints the `supabase secrets set GOOGLE_IP_HEADER=…` line to run.
-     - **FAIL:** it names the headers a caller can forge. Pin one it didn't list, then run it again.
+     - **FAIL:** it names the headers a caller can forge, or reports that no IP header reaches the function at all. Pin one it didn't list, then run it again.
+     - **ERROR:** a probe didn't get the expected tagged 400. Wrong key, old deploy, or a pinned header that is missing (503).
    - Run it again from a second network, for example a phone hotspot. The two baseline bucket tags must differ.
      - If they're the same, the pinned header holds the platform's own address. Pin a different one.
    - The script was checked against a local server running the real handler. With an ingress that overwrites only `x-real-ip`, it flags `cf-connecting-ip` as forgeable when nothing is pinned, and passes once `GOOGLE_IP_HEADER=x-real-ip` is set.

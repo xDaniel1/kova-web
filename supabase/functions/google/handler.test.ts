@@ -163,6 +163,26 @@ describe('place lookup', () => {
     expect(store.cache.size).toBe(0)
   })
 
+  it('a 200 whose body can’t be read is a 502 nothing caches, and keeps its reservation', async () => {
+    for (const route of ['search', 'list', 'nearby', 'photo'] as const) {
+      const store = new MemoryStore()
+      const f = (async (url: RequestInfo | URL) => (String(url).endsWith('places:searchText') && route === 'search'
+        ? new Response(JSON.stringify({ places: [{ id: PLACE_ID }] }))
+        : new Response('{"places": [', { status: 200 }))) as typeof fetch
+      const handle = createHandler({ config: config(), store, fetch: f })
+      const res = await handle(
+        route === 'search' ? search()
+          : route === 'list' ? request('/places/list', { query: 'cafe' })
+            : route === 'nearby' ? request('/places/nearby', { latitude: 40, longitude: -73, types: ['cafe'] })
+              : request('/places/photo?name=places/abc/photos/def'),
+      )
+      expect(res.status, route).toBe(502)
+      expect(res.headers.get('Cache-Control'), route).toBe('no-store')
+      expect(store.cache.size, route).toBe(0)
+      expect(store.daily, route).toBeGreaterThan(0)
+    }
+  })
+
   it('an id is cached only once Details accepts it', async () => {
     const store = new MemoryStore()
     const g = fakeGoogle((url) => (url.endsWith('places:searchText') ? { body: { places: [{ id: PLACE_ID }] } } : { status: 404, body: {} }))

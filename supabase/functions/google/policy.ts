@@ -166,6 +166,18 @@ export function photoMediaUrl(name: string, maxWidth: number): string | null {
   return `https://places.googleapis.com/v1/places/${encodeURIComponent(m[1])}/photos/${encodeURIComponent(m[2])}/media?${query}`
 }
 
+/** An RFC 3339 timestamp with a time and zone, as Routes requires ("2026-11-28T09:00:00Z"),
+ *  naming a real calendar date and time (no 30 February, no 25:00). */
+export function isTimestamp(t: unknown): t is string {
+  if (typeof t !== 'string') return false
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d{1,9})?(Z|([+-])(\d{2}):(\d{2}))$/.exec(t)
+  if (!m) return false
+  const [y, mo, d, hh, mm, ss] = m.slice(1, 7).map(Number)
+  const daysInMonth = new Date(Date.UTC(y, mo, 0)).getUTCDate() // day 0 of the next month
+  if (mo < 1 || mo > 12 || d < 1 || d > daysInMonth || hh > 23 || mm > 59 || ss > 59) return false
+  return m[10] === undefined || (Number(m[10]) <= 23 && Number(m[11]) <= 59)
+}
+
 /** A Google place id as returned by Text Search; anything else is not used in a URL. */
 export function isPlaceId(id: unknown): id is string {
   return typeof id === 'string' && /^[A-Za-z0-9_-]{10,300}$/.test(id)

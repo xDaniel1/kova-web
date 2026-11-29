@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   CACHE_TTL_SECONDS, DEFAULT_ORIGINS, DETAIL_FIELDS, LIST_FIELDS, SEARCH_ID_FIELDS, allowedOrigins, clientIp,
-  hasEnterpriseFields, ipBucket, isPlaceId, limitsFrom, searchCacheKey, secondsToUtcMidnight,
+  hasEnterpriseFields, ipBucket, isPlaceId, isTimestamp, limitsFrom, searchCacheKey, secondsToUtcMidnight,
 } from './policy'
 
 describe('field masks', () => {
@@ -84,6 +84,11 @@ describe('limits and origins', () => {
     expect(ipBucket('[2001:db8:1:2::9]')).toBe('2001:db8:1:2::/64')
     expect(ipBucket('::ffff:198.51.100.7')).toBe('198.51.100.7')
     expect(clientIp(new Headers({ 'x-real-ip': '2001:db8:1:2:3:4:5:6' })).ip).toBe('2001:db8:1:2::/64')
+  })
+  it('transit times are real RFC 3339 timestamps', () => {
+    for (const ok of ['2026-11-28T09:00:00Z', '2026-11-28T09:00:00.000Z', '2028-02-29T23:59:59-05:00', '2026-12-31T00:00:00+14:00']) expect(isTimestamp(ok), ok).toBe(true)
+    for (const bad of ['2026-02-30T09:00:00Z', '2027-02-29T09:00:00Z', '2026-13-01T09:00:00Z', '2026-11-28T24:00:00Z', '2026-11-28T09:60:00Z',
+      '2026-11-28', '2026-11-28T09:00:00', '2026-11-28T09:00:00+25:00', 'soon', 1764320400000]) expect(isTimestamp(bad), String(bad)).toBe(false)
   })
   it('accepts only real-looking place ids in URLs', () => {
     expect(isPlaceId('ChIJOwg_06VPwokRYv534QaPC8g')).toBe(true)
