@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { PLAIN_FOR_MS, corsPhotoLoaded, photoCrossOrigin, plainRetryLoaded, resetPhotoMode, retryPhotoWithoutCors } from './photoMode'
+import { CORS_FAILURES_BEFORE_RECHECK, PLAIN_FOR_MS, corsPhotoFailed, corsPhotoLoaded, photoCrossOrigin, plainRetryLoaded, resetPhotoMode, retryPhotoWithoutCors } from './photoMode'
 
 describe('session photo mode', () => {
   beforeEach(() => {
@@ -25,6 +25,17 @@ describe('session photo mode', () => {
     expect(photoCrossOrigin()).toBeUndefined()
     corsPhotoLoaded() // a CORS load already in flight doesn't flip it back
     expect(photoCrossOrigin()).toBeUndefined()
+  })
+
+  it('in a long-open tab, CORS failures in a row go back to allowing a plain retry', () => {
+    corsPhotoLoaded()
+    for (let i = 1; i < CORS_FAILURES_BEFORE_RECHECK; i++) corsPhotoFailed()
+    expect(retryPhotoWithoutCors()).toBe(false) // a couple of real failures (404s) aren't retried
+    corsPhotoLoaded() // a success in between resets the count
+    for (let i = 1; i < CORS_FAILURES_BEFORE_RECHECK; i++) corsPhotoFailed()
+    expect(retryPhotoWithoutCors()).toBe(false)
+    corsPhotoFailed()
+    expect(retryPhotoWithoutCors()).toBe(true) // the host may have dropped CORS: retry plain again
   })
 
   it('a single passing failure turns CORS (and sorting) off for 10 minutes, not for good', () => {

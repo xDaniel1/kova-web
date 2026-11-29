@@ -81,6 +81,7 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
   let loggedIpSource = false
   let cameraList: { at: number; body: string } | null = null
   let cameraRefresh: Promise<string | null> | null = null
+  let cameraFailedAt = -Infinity
   /** NYC DOT's online cameras with an https still, as JSON; null if the list can't be had. */
   const fetchCameras = async (): Promise<string | null> => {
     const r = await fetchImpl('https://webcams.nyctmc.org/api/cameras', { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(8000) }).catch(() => null)
@@ -250,13 +251,18 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
       if (req.method === 'GET' && path === '/nyc/cameras') {
         // Kept in memory for a minute, so repeated calls don't each fetch the list from NYC DOT.
         const camerasHeaders = { ...h, 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=3600' }
+        // With no list yet and NYC DOT just failed, answer at once for 30 s instead of waiting 8 s.
+        if (!cameraList && Date.now() - cameraFailedAt < 30_000) return json({ error: 'camera list unavailable' }, 502, h)
         if (!cameraList || Date.now() - cameraList.at >= 60_000) {
           // Requests that arrive together share one refresh.
           cameraRefresh ??= fetchCameras().finally(() => { cameraRefresh = null })
           const body = await cameraRefresh
           // A failed refresh serves the last list this instance had, if any.
           if (body) cameraList = { at: Date.now(), body }
-          else if (!cameraList) return json({ error: 'camera list unavailable' }, 502, h)
+          else if (!cameraList) {
+            cameraFailedAt = Date.now()
+            return json({ error: 'camera list unavailable' }, 502, h)
+          }
           // NYC DOT is down: serve the last list and try again in 30 s, rather than making every
           // request wait out the 8 s timeout.
           else cameraList = { ...cameraList, at: Date.now() - 30_000 }
@@ -273,8 +279,9 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
         if (!r.ok) return json(data, r.status, h)
         if (!isHttpsUrl(data.photoUri)) return json({ error: 'unreadable Google reply' }, 502, h)
         // The same redirect for every caller (no credentials; the key is already in the URL), so it
-        // is not varied by Origin: a page's CORS load and a plain retry share one cached redirect,
-        // and a retry doesn't call Google again.
+        // is not varied by Origin: a page's CORS load and a plain retry may then share one cached
+        // redirect (the browser may still separate them by credentials mode; the client doesn't
+        // rely on it).
         const { Vary: _vary, ...redirectHeaders } = h as Record<string, string>
         return new Response(null, { status: 302, headers: { ...redirectHeaders, 'Access-Control-Allow-Origin': '*', Location: data.photoUri, 'Cache-Control': 'private, max-age=86400' } })
       }

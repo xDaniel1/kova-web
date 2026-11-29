@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type SyntheticEvent } from 'react'
-import { corsPhotoLoaded, photoCrossOrigin, plainRetryLoaded, retryPhotoWithoutCors } from '../lib/photoMode'
+import { corsPhotoFailed, corsPhotoLoaded, photoCrossOrigin, plainRetryLoaded, retryPhotoWithoutCors } from '../lib/photoMode'
 
 interface Props {
   src: string
@@ -44,6 +44,7 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad }: 
   }
   const failed = () => {
     // A CORS load that fails is tried once more without CORS, unless CORS is known to work.
+    if (cors) corsPhotoFailed()
     if (cors && retryPhotoWithoutCors()) {
       setRetried(true)
       setCors(undefined)

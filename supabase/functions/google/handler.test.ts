@@ -1,8 +1,11 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createHandler, type Config, type Reservation, type Store } from './handler'
 import { CACHE_TTL_SECONDS, COST_MILLS, DETAIL_FIELDS, LIST_FIELDS, SEARCH_ID_FIELDS } from './policy'
 
 // Offline: Google is a fake fetch and Postgres is an in-memory store. Nothing here hits a network.
+
+// A mocked clock or console never leaks into the next test, even when an assertion fails.
+afterEach(() => vi.restoreAllMocks())
 
 const ANON = 'sb_publishable_test'
 const ORIGIN = 'https://app.kovamaps.com'
@@ -391,14 +394,28 @@ describe('spend Google doesn’t bill is given back', () => {
     now.mockRestore()
   })
 
+  it('with no list yet and NYC DOT down, camera requests get a 502 at once for 30 s', async () => {
+    let calls = 0
+    const f = (async () => { calls++; return new Response('', { status: 503 }) }) as typeof fetch
+    const now = vi.spyOn(Date, 'now').mockReturnValue(5_000_000)
+    const handle = createHandler({ config: config(), store: new MemoryStore(), fetch: f })
+    expect((await handle(request('/nyc/cameras'))).status).toBe(502)
+    now.mockReturnValue(5_000_000 + 20_000)
+    expect((await handle(request('/nyc/cameras'))).status).toBe(502)
+    expect(calls).toBe(1) // answered without trying NYC DOT again
+    now.mockReturnValue(5_000_000 + 31_000)
+    await handle(request('/nyc/cameras'))
+    expect(calls).toBe(2)
+  })
+
   it('a camera list that isn’t a list is a 502 and isn’t kept', async () => {
     const g = fakeGoogle(() => ({ body: { cameras: [] } }))
     const handle = createHandler({ config: config(), store: new MemoryStore(), fetch: g.f })
     const res = await handle(request('/nyc/cameras'))
     expect(res.status).toBe(502)
     expect(res.headers.get('Cache-Control')).toBe('no-store')
-    await handle(request('/nyc/cameras'))
-    expect(g.calls).toHaveLength(2)
+    expect((await handle(request('/nyc/cameras'))).status).toBe(502)
+    expect(g.calls).toHaveLength(1) // not kept, and the next try waits 30 s (see the test above)
   })
 
   it('every Google call has a timeout', async () => {

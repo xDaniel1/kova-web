@@ -6,7 +6,7 @@ import type { FavoritePlace, Place } from '../lib/types'
 import { Icon } from './Icon'
 import { PRICE, Stars, openLine } from './Stars'
 import { VisiblePhoto } from './VisiblePhoto'
-import { corsPhotoLoaded, photoCrossOrigin, plainRetryLoaded, retryPhotoWithoutCors } from '../lib/photoMode'
+import { corsPhotoFailed, corsPhotoLoaded, photoCrossOrigin, plainRetryLoaded, retryPhotoWithoutCors } from '../lib/photoMode'
 
 interface Props {
   place: Place
@@ -143,7 +143,11 @@ export function PlacePanel(p: Props) {
             return (
               <img key={`${hero.name}:${cors ? 'cors' : 'plain'}`} src={photoURL(hero, 800)} alt={name} crossOrigin={cors ? 'anonymous' : undefined}
                 onLoad={cors ? (e) => { corsPhotoLoaded(); sortWhenLoaded(hero.name)(e) } : plainHeroes.has(hero.name) ? plainRetryLoaded : undefined}
-                onError={() => (cors && retryPhotoWithoutCors() ? setPlainHeroes((s) => new Set(s).add(hero.name)) : setPhotoFailed(true))} style={photoFailed ? { display: 'none' } : undefined} />
+                onError={() => {
+                  if (cors) corsPhotoFailed()
+                  if (cors && retryPhotoWithoutCors()) setPlainHeroes((s) => new Set(s).add(hero.name))
+                  else setPhotoFailed(true)
+                }} style={photoFailed ? { display: 'none' } : undefined} />
             )
           })()}
           {photoFailed && <div className="photo-unavailable"><Icon name="location_on" />Photo unavailable</div>}

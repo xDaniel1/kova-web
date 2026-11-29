@@ -2,7 +2,10 @@
 // Place Photo call, so how a failed CORS load is handled is shared across the session:
 //
 //   unknown → the first CORS load that works sets 'cors': from then on a failure is a real failure
-//             (a 404, a 429 from the proxy) and isn't retried.
+//             (a 404, a 429 from the proxy) and isn't retried. But three CORS failures in a row,
+//             with no CORS success between them, go back to 'unknown': in a tab left open for
+//             days the photo host may stop sending CORS headers, and the next failure should then
+//             be retried without CORS rather than leave every photo blank until a reload.
 //           → a photo that fails with CORS and then loads without it sets 'plain': the photo host
 //             seems to have stopped sending CORS headers, so later photos load without CORS
 //             straight away (one call each, unsorted) instead of failing in CORS mode first.
@@ -14,7 +17,9 @@
 type Mode = 'unknown' | 'cors' | 'plain'
 let mode: Mode = 'unknown'
 let plainSince = 0
+let corsFailuresInARow = 0
 export const PLAIN_FOR_MS = 10 * 60_000
+export const CORS_FAILURES_BEFORE_RECHECK = 3
 
 function current(): Mode {
   if (mode === 'plain' && Date.now() - plainSince > PLAIN_FOR_MS) mode = 'unknown'
@@ -28,7 +33,18 @@ export function photoCrossOrigin(): 'anonymous' | undefined {
 
 /** A photo loaded with CORS. */
 export function corsPhotoLoaded(): void {
+  corsFailuresInARow = 0
   if (current() === 'unknown') mode = 'cors'
+}
+
+/** A photo failed to load with CORS. */
+export function corsPhotoFailed(): void {
+  if (current() !== 'cors') return
+  corsFailuresInARow++
+  if (corsFailuresInARow >= CORS_FAILURES_BEFORE_RECHECK) {
+    mode = 'unknown'
+    corsFailuresInARow = 0
+  }
 }
 
 /** A photo that failed with CORS loaded without it. */
@@ -48,4 +64,5 @@ export function retryPhotoWithoutCors(): boolean {
 export function resetPhotoMode(): void {
   mode = 'unknown'
   plainSince = 0
+  corsFailuresInARow = 0
 }
