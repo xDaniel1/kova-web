@@ -254,8 +254,9 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
           // Requests that arrive together share one refresh.
           cameraRefresh ??= fetchCameras().finally(() => { cameraRefresh = null })
           const body = await cameraRefresh
-          if (!body) return json({ error: 'camera list unavailable' }, 502, h)
-          cameraList = { at: Date.now(), body }
+          // A failed refresh serves the last list this instance had, if any.
+          if (body) cameraList = { at: Date.now(), body }
+          else if (!cameraList) return json({ error: 'camera list unavailable' }, 502, h)
         }
         return new Response(cameraList.body, { status: 200, headers: camerasHeaders })
       }
@@ -268,7 +269,11 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
         const data = await replyBody(r)
         if (!r.ok) return json(data, r.status, h)
         if (!isHttpsUrl(data.photoUri)) return json({ error: 'unreadable Google reply' }, 502, h)
-        return new Response(null, { status: 302, headers: { ...h, Location: data.photoUri, 'Cache-Control': 'private, max-age=86400' } })
+        // The same redirect for every caller (no credentials; the key is already in the URL), so it
+        // is not varied by Origin: a page's CORS load and a plain retry share one cached redirect,
+        // and a retry doesn't call Google again.
+        const { Vary: _vary, ...redirectHeaders } = h as Record<string, string>
+        return new Response(null, { status: 302, headers: { ...redirectHeaders, 'Access-Control-Allow-Origin': '*', Location: data.photoUri, 'Cache-Control': 'private, max-age=86400' } })
       }
 
       if (route === 'list') {

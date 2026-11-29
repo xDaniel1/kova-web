@@ -52,6 +52,9 @@ These are edge function secrets:
 **What $20 a day buys:** a place view is one Details call ($0.025) plus the hero and the tiles on screen (about 2 × $0.007), so about $0.04 per view. That's about 500 place views a day.
 - That's enough for current traffic, with plenty of room.
 - It's below the ~2,900 views a day of the 1,000-user model in `docs/photo-cache.md`. At that scale, raise it to about $120 a day.
+- **Shared addresses:** a mobile carrier (carrier-grade NAT), office or campus can put many users behind one IPv4 address, and they all share its $3.
+  - If the function logs show 429s with "Too many Google requests from this network today", raise `GOOGLE_IP_DAILY_BUDGET_USD`.
+  - The global budget still caps the total.
 - **What $3 per IP buys:** about 75 quick place views, or about 30 places opened and scrolled through (hero plus 9 tiles is about $0.09). A phone carrier or office that puts many users behind one address shares that, so raise it if 429s show up from shared networks.
 - Watch the counter with `select count / 1000.0 as usd from google_counters where bucket like 'day:%' order by bucket desc limit 7;`.
 

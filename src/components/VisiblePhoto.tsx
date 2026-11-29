@@ -22,6 +22,7 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad }: 
   // (lib/photoMode): plain straight away once the photo host is known to refuse CORS.
   const [cors, setCors] = useState<'anonymous' | undefined>(() => (crossOrigin ? photoCrossOrigin() : undefined))
   const [retried, setRetried] = useState(false)
+  const [missing, setMissing] = useState(false)
 
   useEffect(() => {
     if (visible || !slot.current) return
@@ -46,9 +47,11 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad }: 
     if (cors && retryPhotoWithoutCors()) {
       setRetried(true)
       setCors(undefined)
+    } else {
+      setMissing(true) // a quiet empty tile instead of the browser's broken-image icon
     }
   }
 
-  if (!visible) return <span ref={slot} className={`${className ?? ''} photo-slot`} aria-hidden="true" />
+  if (!visible || missing) return <span ref={slot} className={`${className ?? ''} photo-slot`} aria-hidden="true" />
   return <img key={cors ?? 'plain'} className={className} src={src} alt={alt} crossOrigin={cors} onLoad={loaded} onError={failed} />
 }

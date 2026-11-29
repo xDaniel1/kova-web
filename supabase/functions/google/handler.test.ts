@@ -360,6 +360,21 @@ describe('spend Google doesn’t bill is given back', () => {
     expect(g.calls).toHaveLength(1)
   })
 
+  it('a failed camera refresh serves the last list', async () => {
+    let up = true
+    const f = (async () => (up ? new Response(JSON.stringify([{ id: 'c1', isOnline: 'true', imageUrl: 'https://x/c1.jpg', latitude: 40.7, longitude: -74 }])) : new Response('', { status: 500 }))) as typeof fetch
+    const now = vi.spyOn(Date, 'now')
+    now.mockReturnValue(1_000_000)
+    const handle = createHandler({ config: config(), store: new MemoryStore(), fetch: f })
+    expect((await (await handle(request('/nyc/cameras'))).json())).toHaveLength(1)
+    up = false
+    now.mockReturnValue(1_000_000 + 120_000)
+    const stale = await handle(request('/nyc/cameras'))
+    expect(stale.status).toBe(200)
+    expect(await stale.json()).toHaveLength(1)
+    now.mockRestore()
+  })
+
   it('a camera list that isn’t a list is a 502 and isn’t kept', async () => {
     const g = fakeGoogle(() => ({ body: { cameras: [] } }))
     const handle = createHandler({ config: config(), store: new MemoryStore(), fetch: g.f })
@@ -414,9 +429,12 @@ describe('lists, shelves and photos', () => {
     expect(g.calls.map((c) => c.mask)).toEqual([LIST_FIELDS, LIST_FIELDS])
   })
 
-  it('a photo redirect may be kept by the browser only', async () => {
+  it('a photo redirect may be kept by the browser only, and isn’t varied by Origin', async () => {
     const res = await createHandler({ config: config(), store: new MemoryStore(), fetch: standardGoogle().f })(request('/places/photo?name=places/abc/photos/def&maxWidth=400'))
     expect(res.status).toBe(302)
     expect(res.headers.get('Cache-Control')).toBe('private, max-age=86400')
+    // One cached redirect serves a CORS load and a plain retry alike, so a retry costs nothing.
+    expect(res.headers.get('Access-Control-Allow-Origin')).toBe('*')
+    expect(res.headers.get('Vary')).toBeNull()
   })
 })
