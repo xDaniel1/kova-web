@@ -24,7 +24,7 @@
 // The handling itself is in handler.ts; this file wires it to Deno, Postgres and fetch.
 
 import { createClient } from 'npm:@supabase/supabase-js@2.49.0'
-import { createHandler, type Store } from './handler.ts'
+import { createHandler, type Reservation, type Store } from './handler.ts'
 import { allowedOrigins, limitsFrom } from './policy.ts'
 
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL') ?? ''
@@ -42,12 +42,13 @@ function postgresStore(): Store | null {
   return {
     takeIp: async (ipHash, limit) => (await rpc('google_take_ip', { p_ip_hash: ipHash, p_limit: limit })) === true,
     async reserveDaily(ipHash, mills, ipBudget, budget) {
-      const verdict = await rpc('google_reserve_daily', { p_ip_hash: ipHash, p_mills: mills, p_ip_budget: ipBudget, p_budget: budget })
-      if (verdict !== 'ok' && verdict !== 'half' && verdict !== 'ip' && verdict !== 'daily') throw new Error(`google_reserve_daily: unexpected ${String(verdict)}`)
-      return verdict
+      // '<verdict>:<YYYYMMDD>'
+      const m = /^(ok|half|ip|daily):(\d{8})$/.exec(String(await rpc('google_reserve_daily', { p_ip_hash: ipHash, p_mills: mills, p_ip_budget: ipBudget, p_budget: budget })))
+      if (!m) throw new Error('google_reserve_daily: unexpected reply')
+      return { verdict: m[1] as Reservation['verdict'], day: m[2] }
     },
-    async releaseDaily(ipHash, mills) {
-      const { error } = await db.rpc('google_release_daily', { p_ip_hash: ipHash, p_mills: mills })
+    async releaseDaily(ipHash, mills, day) {
+      const { error } = await db.rpc('google_release_daily', { p_ip_hash: ipHash, p_mills: mills, p_day: day })
       if (error) console.error('google_release_daily failed', error.message)
     },
     async cacheGet(key) {

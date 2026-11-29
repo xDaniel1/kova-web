@@ -12,12 +12,18 @@ export interface Store {
   takeIp(ipHash: string, limit: number): Promise<boolean>
   /** Reserves `mills` of today's spend for this IP and for everyone. Nothing is reserved when
    *  either budget would be passed: 'ip' or 'daily' says which. */
-  reserveDaily(ipHash: string, mills: number, ipBudget: number, budget: number): Promise<'ok' | 'half' | 'ip' | 'daily'>
-  /** Gives back a reservation Google didn't bill (an error or no answer). Never throws. */
-  releaseDaily(ipHash: string, mills: number): Promise<void>
+  reserveDaily(ipHash: string, mills: number, ipBudget: number, budget: number): Promise<Reservation>
+  /** Gives back a reservation for a call Google answered with an error. Never throws. */
+  releaseDaily(ipHash: string, mills: number, day: string): Promise<void>
   cacheGet(key: string): Promise<unknown | undefined>
   cachePut(key: string, route: Route, body: unknown, ttlSeconds: number): Promise<void>
   cacheDelete(key: string): Promise<void>
+}
+
+/** A reservation's outcome and the UTC day (YYYYMMDD) it was counted on. */
+export interface Reservation {
+  verdict: 'ok' | 'half' | 'ip' | 'daily'
+  day: string
 }
 
 export interface Config {
@@ -62,8 +68,10 @@ function json(body: unknown, status: number, headers: HeadersInit, cacheSeconds 
 }
 
 class Refused extends Error {
-  constructor(readonly response: Response) {
+  readonly response: Response
+  constructor(response: Response) {
     super('refused')
+    this.response = response
   }
 }
 
@@ -94,40 +102,35 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
 
     let ipHash = ''
     /** Reserves one billed call's cost right before it's made. Fails closed. */
-    const reserve = async (sku: Sku) => {
-      let verdict: 'ok' | 'half' | 'ip' | 'daily'
+    const reserve = async (sku: Sku): Promise<string> => {
+      let r: Reservation
       try {
-        verdict = await store!.reserveDaily(ipHash, COST_MILLS[sku], config.limits.ipDailyBudgetMills, config.limits.dailyBudgetMills)
+        r = await store!.reserveDaily(ipHash, COST_MILLS[sku], config.limits.ipDailyBudgetMills, config.limits.dailyBudgetMills)
       } catch (e) {
         console.error('google daily reserve failed', (e as Error).message)
         throw new Refused(unavailable())
       }
-      // Logged once a day, by the call that crosses half the budget: hook a log alert to it.
-      if (verdict === 'half') console.warn(`GOOGLE_SPEND_ALERT: today's Google spend passed 50% of $${config.limits.dailyBudgetMills / 1000}`)
-      else if (verdict !== 'ok') {
-        const message = verdict === 'ip' ? 'Too many Google requests from this network today' : 'Google features are paused for today'
-        throw new Refused(json({ error: message }, 429, h, 0, { 'Retry-After': String(secondsToUtcMidnight()) }))
-      }
+      // Sent once a day (Postgres keeps the flag): hook a log alert to it.
+      if (r.verdict === 'half') console.warn(`GOOGLE_SPEND_ALERT: today's Google spend passed 50% of $${config.limits.dailyBudgetMills / 1000}`)
+      if (r.verdict === 'ok' || r.verdict === 'half') return r.day
+      const message = r.verdict === 'ip' ? 'Too many Google requests from this network today' : 'Google features are paused for today'
+      throw new Refused(json({ error: message }, 429, h, 0, { 'Retry-After': String(secondsToUtcMidnight()) }))
     }
 
     /** One Google call. `sku` is what it bills; null for the free id-only search. */
     const google = async (target: string, init: RequestInit & { fieldMask?: string }, sku: Sku | null): Promise<Response> => {
-      if (sku) await reserve(sku)
+      const day = sku ? await reserve(sku) : null
       const headers: Record<string, string> = {
         'X-Goog-Api-Key': config.googleKey,
         'X-Ios-Bundle-Identifier': config.bundleId,
         'Content-Type': 'application/json',
       }
       if (init.fieldMask) headers['X-Goog-FieldMask'] = init.fieldMask
-      // Google bills successful calls only, so a failed one gives its reservation back.
-      let res: Response
-      try {
-        res = await fetchImpl(target, { ...init, headers })
-      } catch (e) {
-        if (sku) await store!.releaseDaily(ipHash, COST_MILLS[sku])
-        throw e
-      }
-      if (sku && !res.ok) await store!.releaseDaily(ipHash, COST_MILLS[sku])
+      // Google bills successful calls only, so a reply that is an error gives its reservation back,
+      // to the day it was taken from. A call that never answers keeps it: Google may have billed
+      // it before the connection dropped.
+      const res = await fetchImpl(target, { ...init, headers })
+      if (sku && day && !res.ok) await store!.releaseDaily(ipHash, COST_MILLS[sku], day)
       return res
     }
 
@@ -148,6 +151,9 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
         }
         if (ip === 'unknown') console.warn('google: no caller IP header; this request shares the "unknown" bucket')
         ipHash = await sha256(`kova-google-rate:${ip}`)
+        // For the rollout check (scripts/check-ip-header.sh): every reply says which header set the
+        // caller's bucket, and gives a short one-way tag of that bucket. Neither reveals an address.
+        Object.assign(h, { 'X-Kova-Ip-Source': source, 'X-Kova-Ip-Bucket': ipHash.slice(0, 12) })
         const allowed = await store.takeIp(ipHash, config.limits.perIpPerMinute)
         if (!allowed) return json({ error: 'Too many requests. Try again in a minute.' }, 429, h, 0, { 'Retry-After': '60' })
       } catch (e) {
@@ -256,8 +262,10 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
       if (route === 'transit') {
         const { origin: o, destination: d, departureTime, arrivalTime } = b
         if (!isLatLng(o) || !isLatLng(d)) return json({ error: 'origin and destination required' }, 400, h)
-        const time = (t: unknown) => t === undefined || t === null || (typeof t === 'string' && !Number.isNaN(Date.parse(t)))
-        if (!time(departureTime) || !time(arrivalTime)) return json({ error: 'times must be ISO 8601' }, 400, h)
+        // RFC 3339 with a time and zone, as Routes requires ("2026-11-28T09:00:00Z").
+        const time = (t: unknown) => t === undefined || t === null
+          || (typeof t === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/.test(t) && !Number.isNaN(Date.parse(t)))
+        if (!time(departureTime) || !time(arrivalTime)) return json({ error: 'times must be RFC 3339 timestamps' }, 400, h)
         const transit: Record<string, unknown> = {
           origin: { location: { latLng: { latitude: o.latitude, longitude: o.longitude } } },
           destination: { location: { latLng: { latitude: d.latitude, longitude: d.longitude } } },

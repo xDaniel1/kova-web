@@ -30,7 +30,7 @@ These are edge function secrets:
 | `GOOGLE_DAILY_BUDGET_USD` | 20 | Google spend per UTC day, across all callers, at list price. Over it: **429** until UTC midnight. |
 | `GOOGLE_IP_DAILY_BUDGET_USD` | 3 | The same, for one caller IP (IPv6: one /64), so one script can't use up the whole day. |
 | `GOOGLE_IP_PER_MINUTE` | 120 | Requests per caller IP per minute. Over it: **429**, `Retry-After: 60`. |
-| `GOOGLE_IP_HEADER` | unset | The one header that carries the caller's IP, once confirmed (see Rollout). Unset: `cf-connecting-ip`, then `x-real-ip`, then the **last** `x-forwarded-for` entry. |
+| `GOOGLE_IP_HEADER` | unset | **Set this during rollout** (step 5) to the one header that carries the caller's IP and can't be forged. Unset, the fallback is `cf-connecting-ip`, then `x-real-ip`, then the **last** `x-forwarded-for` entry, and a caller may be able to forge one of them. |
 | `ALLOWED_ORIGINS` | `https://app.kovamaps.com` | Comma-separated. Production has no localhost. For local `supabase functions serve`, set it in that env file only. |
 
 **Spend is counted in dollars, not calls,** because a Details call costs more than three times as much as a photo. `COST_MILLS` in `policy.ts` lists the price of each billed call: list price per 1,000 calls, above the free tier.
@@ -46,7 +46,8 @@ These are edge function secrets:
 
 - **Before** each billed call, its price is reserved from both the caller's budget and the global one. If either would go over, nothing is reserved and Google isn't called.
 - Bad requests use nothing. A cached place id saves only the free id search; the Details call is still paid.
-- **Unbilled calls are given back:** Google bills only successful calls. When Google answers with an error, or doesn't answer, the reservation is released (`google_release_daily`).
+- **Unbilled calls are given back:** Google bills only successful calls. When Google answers with an error, the reservation is released (`google_release_daily`) to the UTC day it was taken from.
+  - A call that never answers keeps its reservation, since Google may have billed it before the connection dropped.
 
 **What $20 a day buys:** a place view is one Details call ($0.025) plus the hero and the tiles on screen (about 2 × $0.007), so about $0.04 per view. That's about 500 place views a day.
 - That's enough for current traffic, with plenty of room.
@@ -61,12 +62,12 @@ These are edge function secrets:
 - **Caller IP:** the first `x-forwarded-for` entry is never used, because a caller can write it. They can only prepend; the last entry is the one the nearest proxy added.
   - If the ingress lets a caller set the header that's used, that caller gets more per-IP buckets. The global budget still bounds the spend.
   - If no header is present, callers share one "unknown" bucket and the function logs a warning.
-  - Rollout step 5 confirms which header to pin.
+  - Rollout step 5 (`scripts/check-ip-header.sh`) finds the header to pin.
 - **Bad input costs nothing:** request bodies, coordinates, place types, times and photo names are checked before any spend is reserved.
   - Photo URLs sent to Google are built from validated path segments.
 - **Secrets aren't instant:** changing one, `GOOGLE_DISABLED` included, takes effect as function instances restart, usually within a minute or two. Budgets are read on every request, but only from the instance's environment.
 - **What users see:** when a route is refused (429 or 503), the place panel shows its "limited details" state, and lists show "Couldn't search right now".
-- **Alert:** the call that takes the day past half the global budget logs one line starting `GOOGLE_SPEND_ALERT`. Point a log alert at it (Supabase → Logs → Edge Functions, or a log drain).
+- **Alert:** once a day, the call that takes the day past half the global budget logs one line starting `GOOGLE_SPEND_ALERT`. Postgres keeps the flag, so a refund and a second crossing don't repeat it. Point a log alert at it (Supabase → Logs → Edge Functions, or a log drain).
 - **Backstop:** keep Google Cloud Console per-method daily quotas in place too, plus budget alerts at $25, $50 and $100 a month.
 
 ## Server cache: only what Google allows
@@ -107,7 +108,7 @@ These are edge function secrets:
 
 - `npm test`: unit tests, including the edge function's handler (`handler.test.ts`), with Google and Postgres faked.
 - `npm run e2e`: browser tests, with every Google route mocked.
-- `bash scripts/test-google-limits-sql.sh`: applies the migration to a throwaway local Postgres. It checks the limits, concurrent reservations and the grants.
+- `bash scripts/test-google-limits-sql.sh`: applies the migration to a throwaway local Postgres. It checks the limits, the once-a-day alert, refunds across UTC midnight, concurrent reservations and refunds, and the grants.
 
 ## Rollout
 
@@ -121,19 +122,14 @@ Apply the migration **before** deploying the function. The new function fails cl
 4. Check:
    - Open a place on https://app.kovamaps.com. Its panel should show a rating.
    - `select bucket, count from google_counters where bucket like 'day:%';` shows the spend counted (25 for one Details call), which proves the deployed function reaches the limiter.
-5. Confirm the caller-IP header can't be forged. The function logs once per instance which header supplied the caller's IP (`google: caller IP from …`), never the IP itself.
-   - Send two requests from the same machine with made-up headers. A bad name is refused (400) before any spend, so these cost nothing:
-     ```sh
-     for fake in 192.0.2.1 192.0.2.2; do
-       curl -s -o /dev/null -w '%{http_code}\n' "https://fbumdslhguoytlhlrkyr.supabase.co/functions/v1/google/places/photo?name=bad" \
-         -H "apikey: <publishable key>" -H "cf-connecting-ip: $fake" -H "x-real-ip: $fake" -H "x-forwarded-for: $fake"
-     done
-     ```
-   - Then run `select bucket from google_counters where bucket like 'ip:%' order by bucket desc limit 5;`.
-     - **One new minute bucket:** the faked headers were ignored. Good.
-     - **Two:** the header in use can be set by the caller. Find the header the platform overwrites: compare the log line with a request sent without the fake headers. Then `supabase secrets set GOOGLE_IP_HEADER=<that header>` and repeat this check.
-   - Open a place from two different networks, for example home Wi-Fi and a phone on cellular. `select bucket from google_counters where bucket like 'ipday:%';` should show two rows.
-     - **One row:** the header is the proxy's own address. Pin the right one the same way.
+5. **Required:** pin the caller-IP header. Until this passes, don't count on the per-IP limits; only the global budget is reliable.
+   - Run `bash scripts/check-ip-header.sh <publishable key>`. It costs nothing: each probe asks for a bad photo name, which is refused (400) before any spend.
+     - For each of `cf-connecting-ip`, `x-real-ip` and `x-forwarded-for`, it sends two made-up values. It then compares the `X-Kova-Ip-Bucket` tags the function returns. The tag is a one-way hash prefix with no address in it.
+     - **PASS:** it prints the `supabase secrets set GOOGLE_IP_HEADER=…` line to run.
+     - **FAIL:** it names the headers a caller can forge. Pin one it didn't list, then run it again.
+   - Run it again from a second network, for example a phone hotspot. The two baseline bucket tags must differ.
+     - If they're the same, the pinned header holds the platform's own address. Pin a different one.
+   - The script was checked against a local server running the real handler. With an ingress that overwrites only `x-real-ip`, it flags `cf-connecting-ip` as forgeable when nothing is pinned, and passes once `GOOGLE_IP_HEADER=x-real-ip` is set.
 6. Merge the PR. The first `live-google` job confirms the live path.
 
 **To roll back:** redeploy the previous function. The tables can stay.

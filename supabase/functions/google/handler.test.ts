@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { createHandler, type Config, type Store } from './handler'
+import { createHandler, type Config, type Reservation, type Store } from './handler'
 import { CACHE_TTL_SECONDS, COST_MILLS, DETAIL_FIELDS, LIST_FIELDS, SEARCH_ID_FIELDS } from './policy'
 
 // Offline: Google is a fake fetch and Postgres is an in-memory store. Nothing here hits a network.
@@ -26,16 +26,24 @@ class MemoryStore implements Store {
     this.ip.set(hash, n)
     return n <= limit
   }
-  async reserveDaily(hash: string, mills: number, ipBudget: number, budget: number) {
+  alerted = false
+  day = '20261128'
+  releases: string[] = []
+  async reserveDaily(hash: string, mills: number, ipBudget: number, budget: number): Promise<Reservation> {
     if (this.failLimits) throw new Error('db down')
     const ip = this.ipDaily.get(hash) ?? 0
-    if (ip + mills > ipBudget) return 'ip' as const
-    if (this.daily + mills > budget) return 'daily' as const
+    if (ip + mills > ipBudget) return { verdict: 'ip', day: this.day }
+    if (this.daily + mills > budget) return { verdict: 'daily', day: this.day }
     this.ipDaily.set(hash, ip + mills)
     this.daily += mills
-    return this.daily * 2 >= budget && (this.daily - mills) * 2 < budget ? ('half' as const) : ('ok' as const)
+    if (!this.alerted && this.daily * 2 >= budget) {
+      this.alerted = true
+      return { verdict: 'half', day: this.day }
+    }
+    return { verdict: 'ok', day: this.day }
   }
-  async releaseDaily(hash: string, mills: number) {
+  async releaseDaily(hash: string, mills: number, day: string) {
+    this.releases.push(day)
     this.ipDaily.set(hash, Math.max(0, (this.ipDaily.get(hash) ?? 0) - mills))
     this.daily = Math.max(0, this.daily - mills)
   }
@@ -173,6 +181,7 @@ describe('place lookup', () => {
       request('/places/nearby', { latitude: 40, longitude: -73, types: Array(11).fill('cafe') }),
       request('/transit', { origin: { latitude: 40, longitude: -73 }, destination: null }),
       request('/transit', { origin: { latitude: 40, longitude: -73 }, destination: { latitude: 41, longitude: -73 }, departureTime: 'soon' }),
+      request('/transit', { origin: { latitude: 40, longitude: -73 }, destination: { latitude: 41, longitude: -73 }, departureTime: '2026-11-28' }),
       request('/places/photo?name=../../etc'),
       request('/places/photo?name=places/abc/photos/def/media%3FmaxWidthPx%3D4800'),
       request('/places/photo?name=places/abc/photos/def%26key%3Dx'),
@@ -249,23 +258,40 @@ describe('limits', () => {
 })
 
 describe('spend Google doesn’t bill is given back', () => {
-  it('on an error reply or no reply', async () => {
+  it('on an error reply, to the day it was reserved on; a call that never answers keeps it', async () => {
     const store = new MemoryStore()
     let mode: 'error' | 'throw' | 'ok' = 'error'
     const f = (async () => {
       if (mode === 'throw') throw new Error('network down')
+      // The reply arrives after UTC midnight: the refund must still go to the reservation's day.
+      store.day = '20261129'
       return new Response(JSON.stringify(mode === 'ok' ? { places: [] } : { error: {} }), { status: mode === 'ok' ? 200 : 500 })
     }) as typeof fetch
     const handle = createHandler({ config: config({ perIpPerMinute: 100 }), store, fetch: f })
     const nearby = () => handle(request('/places/nearby', { latitude: 40, longitude: -73, types: ['cafe'] }))
     expect((await nearby()).status).toBe(500)
-    mode = 'throw'
-    expect((await nearby()).status).toBe(500)
+    expect(store.releases).toEqual(['20261128'])
     expect(store.daily).toBe(0)
     expect([...store.ipDaily.values()]).toEqual([0])
-    mode = 'ok'
-    await nearby()
-    expect(store.daily).toBe(COST_MILLS.nearby)
+    mode = 'throw'
+    expect((await nearby()).status).toBe(500)
+    expect(store.daily).toBe(COST_MILLS.nearby) // outcome unknown: Google may have billed it
+    expect(store.releases).toHaveLength(1)
+  })
+
+  it('tags each reply with the header and bucket used for the caller (no address)', async () => {
+    const handle = createHandler({ config: config(), store: new MemoryStore(), fetch: standardGoogle().f })
+    const a = await handle(search('x', { 'x-real-ip': '192.0.2.1' }))
+    const b = await handle(search('x', { 'x-real-ip': '192.0.2.2' }))
+    expect(a.headers.get('X-Kova-Ip-Source')).toBe('x-real-ip')
+    expect(a.headers.get('X-Kova-Ip-Bucket')).toMatch(/^[0-9a-f]{12}$/)
+    expect(a.headers.get('X-Kova-Ip-Bucket')).not.toBe(b.headers.get('X-Kova-Ip-Bucket'))
+    expect([...a.headers.values()].join(' ')).not.toContain('192.0.2.1')
+    const pinned = createHandler({ config: { ...config(), ipHeader: 'cf-connecting-ip' }, store: new MemoryStore(), fetch: standardGoogle().f })
+    const c = await pinned(search('x', { 'cf-connecting-ip': '198.51.100.1', 'x-real-ip': '192.0.2.1' }))
+    const d = await pinned(search('x', { 'cf-connecting-ip': '198.51.100.1', 'x-real-ip': '192.0.2.2' }))
+    expect(c.headers.get('X-Kova-Ip-Source')).toBe('cf-connecting-ip')
+    expect(c.headers.get('X-Kova-Ip-Bucket')).toBe(d.headers.get('X-Kova-Ip-Bucket'))
   })
 
   it('crossing half the daily budget logs an alert once', async () => {
