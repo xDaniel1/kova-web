@@ -82,6 +82,10 @@ describe('limits and origins', () => {
     expect(ipBucket('2001:DB8:85A3:0012:ffff::2')).toBe('2001:db8:85a3:12::/64')
     expect(ipBucket('2001:db8::1')).toBe('2001:db8:0:0::/64')
     expect(ipBucket('[2001:db8:1:2::9]')).toBe('2001:db8:1:2::/64')
+    // A port added by a proxy is not part of the address.
+    expect(ipBucket('203.0.113.9:51234')).toBe('203.0.113.9')
+    expect(ipBucket('203.0.113.9:443')).toBe(ipBucket('203.0.113.9:51234'))
+    expect(ipBucket('[2001:db8:1:2::9]:443')).toBe('2001:db8:1:2::/64')
     expect(ipBucket('::ffff:198.51.100.7')).toBe('198.51.100.7')
     expect(clientIp(new Headers({ 'x-real-ip': '2001:db8:1:2:3:4:5:6' })).ip).toBe('2001:db8:1:2::/64')
   })

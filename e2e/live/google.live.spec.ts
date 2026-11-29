@@ -17,7 +17,6 @@ test.describe.configure({ retries: 0 })
 test('a place opens with live Google details and one photo', async ({ page }) => {
   const sent: string[] = []
   const refused: string[] = []
-  const photoModes: string[] = []
   await page.route('**/functions/v1/google/**', (route) => {
     const url = new URL(route.request().url())
     const path = url.pathname.replace(/^.*\/functions\/v1\/google/, '')
@@ -26,7 +25,6 @@ test('a place opens with live Google details and one photo', async ({ page }) =>
     const hero = path === '/places/photo' && url.searchParams.get('maxWidth') === '800' && sent.filter((p) => p === path).length < 2
     if (firstSearch || hero) {
       sent.push(path)
-      if (path === '/places/photo') photoModes.push(route.request().headers()['origin'] ? 'cors' : 'plain')
       return route.continue()
     }
     refused.push(`${path}${url.search}`)
@@ -38,5 +36,8 @@ test('a place opens with live Google details and one photo', async ({ page }) =>
   await expect(page.locator('.rating-line')).toBeVisible({ timeout: 20_000 })
   await expect.poll(() => page.locator('.hero img').evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0), { timeout: 20_000 }).toBe(true)
   expect(sent.filter((p) => p === '/places/search')).toHaveLength(1)
-  expect(photoModes, 'the hero should load once, with CORS; a plain retry means the photo host dropped CORS headers').toEqual(['cors'])
+  // One hero call, and the hero still in CORS mode: the app drops crossorigin only after a CORS
+  // load fails, so either check failing means the photo host stopped sending CORS headers.
+  expect(sent.filter((p) => p === '/places/photo'), 'the hero should load in one call; a second means a plain retry').toHaveLength(1)
+  await expect(page.locator('.hero img'), 'the hero should load with CORS').toHaveAttribute('crossorigin', 'anonymous')
 })

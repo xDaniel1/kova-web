@@ -15,7 +15,7 @@ describe('e2e test discovery', () => {
     for (const [script, env] of [['e2e', {}], ['e2e:all', {}], ['e2e', { E2E_LIVE: '0' }]] as const) {
       const out = listed(script, env)
       expect(out).toContain('smoke.spec.ts')
-      expect(out).not.toContain('live')
+      expect(out).not.toMatch(/google\.live\.spec\.ts|[\\/]live[\\/]/)
     }
   }, 60_000)
 

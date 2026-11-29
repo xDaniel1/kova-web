@@ -111,9 +111,14 @@ export function clientIp(headers: Headers, trusted?: string): { ip: string; sour
  * The rate-limit bucket for an address. An IPv6 client normally owns a whole /64 and can pick a
  * new address per request, so IPv6 is bucketed by its /64 prefix; IPv4 by the address.
  */
-export function ipBucket(ip: string): string {
+export function ipBucket(raw: string): string {
+  // Some proxies add the client's port: "203.0.113.9:51234", "[2001:db8::1]:443".
+  const v4 = /^(\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?$/.exec(raw)
+  if (v4) return v4[1]
+  const bracketed = /^\[([^\]]+)\](?::\d+)?$/.exec(raw)
+  const ip = bracketed ? bracketed[1] : raw
   if (!ip.includes(':')) return ip
-  const plain = ip.replace(/^\[|\]$/g, '').split('%')[0].toLowerCase()
+  const plain = ip.split('%')[0].toLowerCase()
   if (/^::ffff:\d+\.\d+\.\d+\.\d+$/.test(plain)) return plain.slice(7) // IPv4-mapped
   const [head, tail = ''] = plain.split('::')
   const left = head ? head.split(':') : []
