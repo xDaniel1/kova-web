@@ -123,11 +123,11 @@ test('a hero that fails for a moment (503) comes back, asking the proxy afresh',
   await page.clock.fastForward('00:41') // the retry comes 30–40 s later
   await expect(page.locator('.photo-unavailable')).toHaveCount(0, { timeout: 10_000 })
   await expect.poll(() => page.locator('.hero img').evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0)).toBe(true)
-  // The same photo each time, but the timed retry asks the proxy for a fresh redirect (?retry=1)
+  // The same photo each time, but the timed retry asks the proxy for a fresh redirect (&retry=<token>)
   // instead of following a cached one whose image URL may have expired.
   const names = new Set(calls.map((u) => new URL(u).searchParams.get('name')))
   expect(names.size).toBe(1)
-  expect(new URL(calls.at(-1)!).searchParams.get('retry')).toBe('1')
+  expect(new URL(calls.at(-1)!).searchParams.get('retry')).toMatch(/^[0-9a-z]{6,}$/) // a unique token per retry
   expect(calls.filter((u) => !new URL(u).searchParams.has('retry')).length).toBeGreaterThan(0)
 })
 
@@ -145,5 +145,34 @@ test('after a passing 503 on both hero loads, the timed retry uses CORS and sort
   await expect(page.locator('.hero img')).toHaveAttribute('crossorigin', 'anonymous')
   // The next photo still starts with CORS: the passing 503 didn't switch the session to plain.
   await page.getByRole('button', { name: 'Next photo' }).click()
+  await expect(page.locator('.hero img')).toHaveAttribute('crossorigin', 'anonymous')
+})
+
+test('a hero retry uses the photo mode of the moment it starts, not of its first load', async ({ page }) => {
+  await page.clock.install()
+  await placeWithPhotos(page, 2)
+  let corsUp = false
+  let secondUp = false
+  await page.route('**/functions/v1/google/places/photo?**', (r) => {
+    const url = new URL(r.request().url())
+    const cors = !!r.request().headers()['origin']
+    const second = url.searchParams.get('name')!.endsWith('/p1')
+    if (cors && !corsUp) return r.fulfill({ status: 404, body: '' }) // the photo host refuses CORS for now
+    if (second && !secondUp) return r.fulfill({ status: 503, body: '' })
+    return r.fulfill({ contentType: 'image/png', body: PIXEL, headers: { 'Access-Control-Allow-Origin': '*' } })
+  })
+  await page.goto('/?place=40.7484,-73.9857&q=Test%20Cafe')
+  // First photo: CORS fails, plain works, so the session goes plain for 10 minutes.
+  await expect.poll(() => page.locator('.hero img').evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0), { timeout: 20_000 }).toBe(true)
+  await expect(page.locator('.hero img')).not.toHaveAttribute('crossorigin', /.*/)
+  // Just before plain mode expires, the second photo starts plain and fails for a moment.
+  await page.clock.fastForward('09:50')
+  await page.getByRole('button', { name: 'Next photo' }).click()
+  await expect(page.locator('.photo-unavailable')).toBeVisible({ timeout: 20_000 })
+  corsUp = true
+  secondUp = true
+  // The timed retry starts after plain mode has expired, so it loads with CORS (and can be sorted).
+  await page.clock.fastForward('00:41')
+  await expect.poll(() => page.locator('.hero img').evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0), { timeout: 10_000 }).toBe(true)
   await expect(page.locator('.hero img')).toHaveAttribute('crossorigin', 'anonymous')
 })

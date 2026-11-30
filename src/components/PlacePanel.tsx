@@ -1,6 +1,6 @@
 import { roleLabel, type FavoritePatch } from '../lib/favorites'
 import { useEffect, useMemo, useState, type SyntheticEvent } from 'react'
-import { lookupPlace, photoRetryURL, photoURL, type PlaceDetails } from '../lib/google'
+import { lookupPlace, newRetryToken, photoRetryURL, photoURL, type PlaceDetails } from '../lib/google'
 import { CATEGORY_LABELS, CATEGORY_ORDER, knownCategories, sortLoadedPhoto, type PhotoCategory } from '../lib/photoSorter'
 import type { FavoritePlace, Place } from '../lib/types'
 import { Icon } from './Icon'
@@ -63,12 +63,16 @@ export function PlacePanel(p: Props) {
     }
   }, [place])
 
-  // A hero that fails may only be failing for now (a 429 or 503 while limits reset): the same URL
-  // is tried again after 30 s, at most twice, like the photo tiles. Failed photo calls aren't billed.
+  // A hero that fails may only be failing for now (a 429 or 503 while limits reset): it is tried
+  // again after 30–40 s, at most twice, like the photo tiles. Each timed attempt holds its own
+  // retry token (a fresh redirect from the proxy) and the session's photo mode at the moment it
+  // starts. Failed photo calls aren't billed.
   const [heroAttempt, setHeroAttempt] = useState(0)
+  const [heroRetry, setHeroRetry] = useState<{ token: string; cors: boolean } | null>(null)
   useEffect(() => {
     setPhotoFailed(false)
     setHeroAttempt(0)
+    setHeroRetry(null)
   }, [photoIndex, place])
 
   const d = details === 'loading' ? null : details
@@ -83,6 +87,7 @@ export function PlacePanel(p: Props) {
     if (!photoFailed || heroAttempt >= 2) return
     const t = setTimeout(() => {
       setHeroAttempt((n) => n + 1)
+      setHeroRetry({ token: newRetryToken(), cors: photoCrossOrigin() === 'anonymous' })
       setPhotoFailed(false)
       // The timed retry starts over in the session's mode (CORS unless the host is known to
       // refuse it), like the tiles: a plain fallback from a passing 503 shouldn't stick to this
@@ -161,9 +166,9 @@ export function PlacePanel(p: Props) {
         <div className="hero">
           {(() => {
             const hero = photos[photoIndex]
-            const cors = heroStartsWithCors && !plainHeroes.has(hero.name)
+            const cors = (heroRetry ? heroRetry.cors : heroStartsWithCors) && !plainHeroes.has(hero.name)
             return (
-              <img key={`${hero.name}:${cors ? 'cors' : 'plain'}:${heroAttempt}`} src={photoRetryURL(photoURL(hero, 800), heroAttempt)} alt={name} crossOrigin={cors ? 'anonymous' : undefined}
+              <img key={`${hero.name}:${cors ? 'cors' : 'plain'}:${heroAttempt}`} src={photoRetryURL(photoURL(hero, 800), heroRetry?.token ?? "")} alt={name} crossOrigin={cors ? 'anonymous' : undefined}
                 onLoad={cors ? (e) => { corsPhotoLoaded(); sortWhenLoaded(hero.name)(e) } : plainHeroes.has(hero.name) ? plainRetryLoaded : undefined}
                 onError={() => {
                   if (cors) corsPhotoFailed()

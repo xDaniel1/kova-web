@@ -48,3 +48,15 @@ describe('session photo mode', () => {
     expect(retryPhotoWithoutCors()).toBe(false) // CORS works again: back to normal
   })
 })
+
+describe('photo retry URLs', () => {
+  it('each timed retry gets its own URL, so no earlier retry’s cached redirect is reused', async () => {
+    const { newRetryToken, photoRetryURL } = await import('./google')
+    const base = 'https://x.supabase.co/functions/v1/google/places/photo?name=places%2Fp%2Fphotos%2Fq&maxWidth=400'
+    expect(photoRetryURL(base, '')).toBe(base)
+    const a = photoRetryURL(base, newRetryToken())
+    const b = photoRetryURL(base, newRetryToken())
+    expect(a).toMatch(/&retry=[0-9a-z]{6,}$/)
+    expect(a).not.toBe(b)
+  })
+})

@@ -80,8 +80,15 @@ export function photoURL(photo: PlacePhoto, maxWidth = 800): string {
 /** The URL for a timed retry of a photo that failed. The proxy's redirect is cached for a day,
  *  but the image URL it points at can expire sooner, so a retry asks the proxy again (a fresh
  *  redirect, one billed call) instead of following the cached one to the same dead end. */
-export function photoRetryURL(url: string, attempt: number): string {
-  return attempt > 0 ? `${url}&retry=${attempt}` : url
+export function photoRetryURL(url: string, token: string): string {
+  return token ? `${url}&retry=${token}` : url
+}
+
+/** A token for one timed retry, made when the retry starts and held for it. It's unique, so a
+ *  retry never matches a redirect cached by an earlier retry of the same photo (whose image URL
+ *  may since have expired). */
+export function newRetryToken(): string {
+  return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
 }
 
 /** A list or shelf row. Pro fields only: ratings, price and hours are Enterprise and come with
