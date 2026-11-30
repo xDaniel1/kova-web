@@ -107,3 +107,21 @@ test('during a photo-host CORS outage, photos shown later load once, without COR
   expect(later.length).toBeGreaterThan(0)
   expect(later.filter((m) => m.cors)).toHaveLength(0) // no CORS attempt (and second call) once the outage is known
 })
+
+test('a hero that fails for a moment (503) comes back on the same URL', async ({ page }) => {
+  await page.clock.install()
+  await placeWithPhotos(page, 1)
+  let down = true
+  const calls: string[] = []
+  await page.route('**/functions/v1/google/places/photo?**', (r) => {
+    calls.push(r.request().url())
+    return down ? r.fulfill({ status: 503, body: '' }) : r.fulfill({ contentType: 'image/png', body: PIXEL })
+  })
+  await page.goto('/?place=40.7484,-73.9857&q=Test%20Cafe')
+  await expect(page.locator('.photo-unavailable')).toBeVisible({ timeout: 20_000 })
+  down = false
+  await page.clock.fastForward('00:31')
+  await expect(page.locator('.photo-unavailable')).toHaveCount(0, { timeout: 10_000 })
+  await expect.poll(() => page.locator('.hero img').evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0)).toBe(true)
+  expect(new Set(calls).size).toBe(1) // the same URL each time
+})

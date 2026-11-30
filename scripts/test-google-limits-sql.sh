@@ -26,6 +26,15 @@ TODAY="$(P -c "select to_char(now() at time zone 'utc', 'YYYYMMDD');")"
 check "per-minute IP limit" "$(P -c "select string_agg(google_take_ip('a', 2)::text, ',') from generate_series(1,3);")" "true,true,false"
 check "reservations report their UTC day" "$(P -c "select google_reserve_daily('d', 1, 10, 10);")" "ok:$TODAY"
 P -c "delete from google_counters;"
+# The read-only budget check: right at the edge, and it never writes.
+P -c "select google_reserve_daily('f', 75, 100, 1000);" >/dev/null
+check "budget check: fits exactly at the IP budget" "$(P -c "select google_budget_fits('f', 25, 100, 1000);")" "ok"
+check "budget check: one mill over the IP budget" "$(P -c "select google_budget_fits('f', 26, 100, 1000);")" "ip"
+check "budget check: over the global budget" "$(P -c "select google_budget_fits('g', 26, 1000, 100);")" "daily"
+check "budget check: a new caller with no row yet" "$(P -c "select google_budget_fits('new', 25, 100, 1000);")" "ok"
+check "budget check reserves nothing" "$(P -c "select string_agg(count::text, ',' order by bucket) from google_counters where bucket like '%day%';")" "75,75"
+P -c "set role anon; select google_budget_fits('a',1,1,1);" >/dev/null 2>&1 && fail "anon can call google_budget_fits"
+P -c "delete from google_counters;"
 check "IP and global budgets" \
   "$(P -c "select concat_ws(',', $(R "'x',25,50,100"), $(R "'x',25,50,100"), $(R "'x',25,50,100"), $(R "'y',25,50,100"), $(R "'y',25,50,100"), $(R "'z',25,50,100"));")" \
   "ok,half,ip,ok,ok,daily"

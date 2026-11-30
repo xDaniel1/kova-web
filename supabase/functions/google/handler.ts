@@ -15,6 +15,8 @@ export interface Store {
   reserveDaily(ipHash: string, mills: number, ipBudget: number, budget: number): Promise<Reservation>
   /** Gives back a reservation for a call Google answered with an error. Never throws. */
   releaseDaily(ipHash: string, mills: number, day: string): Promise<void>
+  /** Read-only: whether `mills` more would still fit both of today's budgets. Reserves nothing. */
+  budgetFits(ipHash: string, mills: number, ipBudget: number, budget: number): Promise<'ok' | 'ip' | 'daily'>
   cacheGet(key: string): Promise<unknown | undefined>
   cachePut(key: string, route: Route, body: unknown, ttlSeconds: number): Promise<void>
   cacheDelete(key: string): Promise<void>
@@ -121,12 +123,20 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
     const unavailable = () => json({ error: 'Google features are unavailable right now' }, 503, h, 0, { 'Retry-After': '60' })
 
     let ipHash = ''
-    /** Reserves one billed call's cost right before it's made. Fails closed. */
-    const reserve = async (sku: Sku): Promise<string> => {
+    const overBudget = (verdict: 'ip' | 'daily') => {
+      const message = verdict === 'ip' ? 'Too many Google requests from this network today' : 'Google features are paused for today'
+      return new Refused(json({ error: message }, 429, h, 0, { 'Retry-After': String(secondsToUtcMidnight()) }))
+    }
+    const requirePin = () => {
       if (config.requirePinnedIp && !config.ipHeader) {
         console.error('google: GOOGLE_IP_HEADER is not set; billed calls are refused until it is (see docs/google-cost.md)')
         throw new Refused(unavailable())
       }
+    }
+
+    /** Reserves one billed call's cost right before it's made. Fails closed. */
+    const reserve = async (sku: Sku): Promise<string> => {
+      requirePin()
       let r: Reservation
       try {
         r = await store!.reserveDaily(ipHash, COST_MILLS[sku], config.limits.ipDailyBudgetMills, config.limits.dailyBudgetMills)
@@ -137,8 +147,20 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
       // Sent once a day (Postgres keeps the flag): hook a log alert to it.
       if (r.verdict === 'half') console.warn(`GOOGLE_SPEND_ALERT: today's Google spend passed 50% of $${config.limits.dailyBudgetMills / 1000}`)
       if (r.verdict === 'ok' || r.verdict === 'half') return r.day
-      const message = r.verdict === 'ip' ? 'Too many Google requests from this network today' : 'Google features are paused for today'
-      throw new Refused(json({ error: message }, 429, h, 0, { 'Retry-After': String(secondsToUtcMidnight()) }))
+      throw overBudget(r.verdict)
+    }
+
+    /** Read-only check that a `sku` call would still fit the budgets; reserves nothing. Fails closed. */
+    const ensureFits = async (sku: Sku): Promise<void> => {
+      requirePin()
+      let verdict: 'ok' | 'ip' | 'daily'
+      try {
+        verdict = await store!.budgetFits(ipHash, COST_MILLS[sku], config.limits.ipDailyBudgetMills, config.limits.dailyBudgetMills)
+      } catch (e) {
+        console.error('google budget check failed', (e as Error).message)
+        throw new Refused(unavailable())
+      }
+      if (verdict !== 'ok') throw overBudget(verdict)
     }
 
     /** A Google reply's JSON object. An error reply passes its body through; a successful reply
@@ -146,8 +168,11 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
      *  call keeps its reservation then, since Google answered 200 and billed it. */
     const replyBody = async (r: Response, list?: 'places' | 'routes'): Promise<Record<string, unknown>> => {
       const data = asObject(await r.json().catch(() => undefined))
-      // Google leaves the list out when there are no results; when present it must be an array.
-      const shapeOk = !!data && (!list || data[list] === undefined || Array.isArray(data[list]))
+      // Google leaves the list out when there are no results; when present it must be an array of
+      // objects (places also need an id), or the app would cache or trip over a broken entry.
+      const entries = data && list ? data[list] : undefined
+      const entryOk = (e: unknown) => !!asObject(e) && (list !== 'places' || isPlaceId(asObject(e)!.id))
+      const shapeOk = !!data && (!list || entries === undefined || (Array.isArray(entries) && entries.every(entryOk)))
       if (r.ok && !shapeOk) throw new Refused(json({ error: 'unreadable Google reply' }, 502, h))
       return data ?? {}
     }
@@ -234,7 +259,7 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
         // give back at once), so once a budget is used up no further search reaches Google. Nothing
         // is held while the search runs: Details reserves its own cost, on the day it is made.
         const checkedSearch = async (): Promise<string | null> => {
-          await store!.releaseDaily(ipHash, COST_MILLS.details, await reserve('details'))
+          await ensureFits('details')
           return findId()
         }
 

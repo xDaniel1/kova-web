@@ -45,6 +45,14 @@ class MemoryStore implements Store {
     }
     return { verdict: 'ok', day: this.day }
   }
+  checks = 0
+  async budgetFits(hash: string, mills: number, ipBudget: number, budget: number) {
+    if (this.failLimits) throw new Error('db down')
+    this.checks++
+    if ((this.ipDaily.get(hash) ?? 0) + mills > ipBudget) return 'ip' as const
+    if (this.daily + mills > budget) return 'daily' as const
+    return 'ok' as const
+  }
   async releaseDaily(hash: string, mills: number, day: string) {
     this.releases.push(day)
     this.ipDaily.set(hash, Math.max(0, (this.ipDaily.get(hash) ?? 0) - mills))
@@ -148,15 +156,44 @@ describe('place lookup', () => {
     expect(res.status).toBe(200)
     expect(held).toEqual([0])
     expect(store.daily).toBe(COST_MILLS.details)
-    expect(store.releases).toEqual(['20261128']) // only the pre-search check, given back
+    expect(store.checks).toBe(1) // a read-only check before the search
+    expect(store.releases).toEqual([]) // nothing reserved, so nothing to give back
   })
 
-  it('a search error gives back the Details reservation taken before it', async () => {
+  it('at the budget edge, the check reserves nothing, so a call made during the search still fits', async () => {
+    const store = new MemoryStore()
+    const budget = COST_MILLS.details + COST_MILLS.photo // room for exactly one Details and one photo
+    let photoDuringSearch = 0
+    let handle: (r: Request) => Promise<Response>
+    const g = fakeGoogle((url) => {
+      if (url.endsWith('places:searchText')) return { body: {} } // finds nothing
+      return { body: { photoUri: 'https://lh3.googleusercontent.com/p/x' } }
+    })
+    const searchFirst = (async (u: RequestInfo | URL, i?: RequestInit) => {
+      if (String(u).endsWith('places:searchText')) photoDuringSearch = (await handle(request('/places/photo?name=places/abc/photos/def'))).status
+      return g.f(u, i)
+    }) as typeof fetch
+    handle = createHandler({ config: config({ dailyBudgetMills: budget, ipDailyBudgetMills: budget, perIpPerMinute: 100 }), store, fetch: searchFirst })
+    expect(await (await handle(search('no such place'))).json()).toEqual({ places: [] })
+    expect(photoDuringSearch).toBe(302)
+    expect(store.daily).toBe(COST_MILLS.photo) // the search spent nothing
+  })
+
+  it('a search that fails costs nothing and reserves nothing', async () => {
     const store = new MemoryStore()
     const g = fakeGoogle(() => ({ status: 500, body: { error: { status: 'INTERNAL' } } }))
     const res = await createHandler({ config: config(), store, fetch: g.f })(search())
     expect(res.status).toBe(500)
     expect(store.daily).toBe(0)
+    expect(store.releases).toEqual([])
+  })
+
+  it('a search is refused (429) once a Details call wouldn’t fit, before reaching Google', async () => {
+    const store = new MemoryStore()
+    const g = standardGoogle()
+    const res = await createHandler({ config: config({ dailyBudgetMills: COST_MILLS.details - 1 }), store, fetch: g.f })(search())
+    expect(res.status).toBe(429)
+    expect(g.calls).toHaveLength(0)
   })
 
   it('a retired cached id is dropped and looked up again once', async () => {
@@ -206,6 +243,11 @@ describe('place lookup', () => {
   it('a 200 with the wrong shape is a no-store 502, not a cacheable empty result', async () => {
     const cases: [string, unknown, Request][] = [
       ['search: places not a list', { places: null }, search()],
+      ['search: an entry without an id', { places: [{}] }, search()],
+      ['list: a null entry', { places: [null] }, request('/places/list', { query: 'cafe' })],
+      ['list: an entry with a bad id', { places: [{ id: '../x' }] }, request('/places/list', { query: 'cafe' })],
+      ['nearby: a string entry', { places: ['x'] }, request('/places/nearby', { latitude: 40, longitude: -73, types: ['cafe'] })],
+      ['transit: a null route', { routes: [null] }, request('/transit', { origin: { latitude: 40, longitude: -73 }, destination: { latitude: 41, longitude: -73 } })],
       ['list: places not a list', { places: { id: 'x' } }, request('/places/list', { query: 'cafe' })],
       ['nearby: places not a list', { places: 'none' }, request('/places/nearby', { latitude: 40, longitude: -73, types: ['cafe'] })],
       ['photo: bare https://', { photoUri: 'https://' }, request('/places/photo?name=places/abc/photos/def')],

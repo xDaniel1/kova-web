@@ -63,7 +63,21 @@ export function PlacePanel(p: Props) {
     }
   }, [place])
 
-  useEffect(() => setPhotoFailed(false), [photoIndex])
+  // A hero that fails may only be failing for now (a 429 or 503 while limits reset): the same URL
+  // is tried again after 30 s, at most twice, like the photo tiles. Failed photo calls aren't billed.
+  const [heroAttempt, setHeroAttempt] = useState(0)
+  useEffect(() => {
+    setPhotoFailed(false)
+    setHeroAttempt(0)
+  }, [photoIndex, place])
+  useEffect(() => {
+    if (!photoFailed || heroAttempt >= 2) return
+    const t = setTimeout(() => {
+      setHeroAttempt((n) => n + 1)
+      setPhotoFailed(false)
+    }, 30_000)
+    return () => clearTimeout(t)
+  }, [photoFailed, heroAttempt])
 
   const d = details === 'loading' ? null : details
   const photos = d?.photos ?? []
@@ -141,7 +155,7 @@ export function PlacePanel(p: Props) {
             const hero = photos[photoIndex]
             const cors = heroStartsWithCors && !plainHeroes.has(hero.name)
             return (
-              <img key={`${hero.name}:${cors ? 'cors' : 'plain'}`} src={photoURL(hero, 800)} alt={name} crossOrigin={cors ? 'anonymous' : undefined}
+              <img key={`${hero.name}:${cors ? 'cors' : 'plain'}:${heroAttempt}`} src={photoURL(hero, 800)} alt={name} crossOrigin={cors ? 'anonymous' : undefined}
                 onLoad={cors ? (e) => { corsPhotoLoaded(); sortWhenLoaded(hero.name)(e) } : plainHeroes.has(hero.name) ? plainRetryLoaded : undefined}
                 onError={() => {
                   if (cors) corsPhotoFailed()

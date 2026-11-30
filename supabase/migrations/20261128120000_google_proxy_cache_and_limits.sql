@@ -120,7 +120,28 @@ begin
 end;
 $$;
 
+-- Read-only: would p_mills more still fit today's budget for this IP hash and for everyone?
+-- 'ok', 'ip' or 'daily'. Reserves nothing and takes no locks, so a check before a free Text
+-- Search never holds budget another call could use.
+create or replace function public.google_budget_fits(p_ip_hash text, p_mills integer, p_ip_budget integer, p_budget integer)
+returns text
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+    select case
+        when coalesce((select count from public.google_counters
+                       where bucket = 'ipday:' || p_ip_hash || ':' || to_char(now() at time zone 'utc', 'YYYYMMDD')), 0) + p_mills > p_ip_budget then 'ip'
+        when coalesce((select count from public.google_counters
+                       where bucket = 'day:' || to_char(now() at time zone 'utc', 'YYYYMMDD')), 0) + p_mills > p_budget then 'daily'
+        else 'ok'
+    end;
+$$;
+
 revoke all on function public.google_take_ip(text, integer) from public, anon, authenticated;
+revoke all on function public.google_budget_fits(text, integer, integer, integer) from public, anon, authenticated;
+grant execute on function public.google_budget_fits(text, integer, integer, integer) to service_role;
 revoke all on function public.google_reserve_daily(text, integer, integer, integer) from public, anon, authenticated;
 revoke all on function public.google_release_daily(text, integer, text) from public, anon, authenticated;
 grant execute on function public.google_take_ip(text, integer) to service_role;

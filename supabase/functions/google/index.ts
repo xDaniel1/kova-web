@@ -48,6 +48,11 @@ function postgresStore(): Store | null {
       if (!m) throw new Error('google_reserve_daily: unexpected reply')
       return { verdict: m[1] as Reservation['verdict'], day: m[2] }
     },
+    async budgetFits(ipHash, mills, ipBudget, budget) {
+      const verdict = await rpc('google_budget_fits', { p_ip_hash: ipHash, p_mills: mills, p_ip_budget: ipBudget, p_budget: budget })
+      if (verdict !== 'ok' && verdict !== 'ip' && verdict !== 'daily') throw new Error('google_budget_fits: unexpected reply')
+      return verdict
+    },
     async releaseDaily(ipHash, mills, day) {
       const { error } = await db.rpc('google_release_daily', { p_ip_hash: ipHash, p_mills: mills, p_day: day })
       if (error) console.error('google_release_daily failed', error.message)
