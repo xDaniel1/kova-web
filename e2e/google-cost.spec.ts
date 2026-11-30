@@ -125,3 +125,20 @@ test('a hero that fails for a moment (503) comes back on the same URL', async ({
   await expect.poll(() => page.locator('.hero img').evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0)).toBe(true)
   expect(new Set(calls).size).toBe(1) // the same URL each time
 })
+
+test('after a passing 503 on both hero loads, the timed retry uses CORS and sorting stays on', async ({ page }) => {
+  await page.clock.install()
+  await placeWithPhotos(page, 2)
+  let down = true
+  await page.route('**/functions/v1/google/places/photo?**', (r) =>
+    down ? r.fulfill({ status: 503, body: '' }) : r.fulfill({ contentType: 'image/png', body: PIXEL, headers: { 'Access-Control-Allow-Origin': '*' } }))
+  await page.goto('/?place=40.7484,-73.9857&q=Test%20Cafe')
+  await expect(page.locator('.photo-unavailable')).toBeVisible({ timeout: 20_000 }) // CORS and plain both failed
+  down = false
+  await page.clock.fastForward('00:41')
+  await expect.poll(() => page.locator('.hero img').evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0), { timeout: 10_000 }).toBe(true)
+  await expect(page.locator('.hero img')).toHaveAttribute('crossorigin', 'anonymous')
+  // The next photo still starts with CORS: the passing 503 didn't switch the session to plain.
+  await page.getByRole('button', { name: 'Next photo' }).click()
+  await expect(page.locator('.hero img')).toHaveAttribute('crossorigin', 'anonymous')
+})

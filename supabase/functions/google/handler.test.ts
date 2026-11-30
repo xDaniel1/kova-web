@@ -188,6 +188,22 @@ describe('place lookup', () => {
     expect(store.releases).toEqual([])
   })
 
+  it('a search that exactly fits the budget goes ahead (one Details call)', async () => {
+    const store = new MemoryStore()
+    const g = standardGoogle()
+    const res = await createHandler({ config: config({ dailyBudgetMills: COST_MILLS.details, ipDailyBudgetMills: COST_MILLS.details }), store, fetch: g.f })(search())
+    expect(res.status).toBe(200)
+    expect(g.calls.map((c) => c.mask)).toEqual([SEARCH_ID_FIELDS, DETAIL_FIELDS])
+    expect(store.daily).toBe(COST_MILLS.details)
+  })
+
+  it('an unpinned production function logs the missing header once, not on every request', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const handle = createHandler({ config: { ...config(), requirePinnedIp: true, ipHeader: undefined }, store: new MemoryStore(), fetch: standardGoogle().f })
+    for (let i = 0; i < 3; i++) expect((await handle(search())).status).toBe(503)
+    expect(error.mock.calls.filter(([m]) => String(m).includes('GOOGLE_IP_HEADER is not set'))).toHaveLength(1)
+  })
+
   it('a search is refused (429) once a Details call wouldn’t fit, before reaching Google', async () => {
     const store = new MemoryStore()
     const g = standardGoogle()

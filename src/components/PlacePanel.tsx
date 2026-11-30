@@ -70,14 +70,6 @@ export function PlacePanel(p: Props) {
     setPhotoFailed(false)
     setHeroAttempt(0)
   }, [photoIndex, place])
-  useEffect(() => {
-    if (!photoFailed || heroAttempt >= 2) return
-    const t = setTimeout(() => {
-      setHeroAttempt((n) => n + 1)
-      setPhotoFailed(false)
-    }, 30_000 + Math.random() * 10_000) // spread out like the tiles' retries
-    return () => clearTimeout(t)
-  }, [photoFailed, heroAttempt])
 
   const d = details === 'loading' ? null : details
   const photos = d?.photos ?? []
@@ -87,6 +79,22 @@ export function PlacePanel(p: Props) {
   // Reads the session's photo mode (module state) during render on purpose, once per hero photo.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const heroStartsWithCors = useMemo(() => photoCrossOrigin() === 'anonymous', [heroName])
+  useEffect(() => {
+    if (!photoFailed || heroAttempt >= 2) return
+    const t = setTimeout(() => {
+      setHeroAttempt((n) => n + 1)
+      setPhotoFailed(false)
+      // The timed retry starts over in the session's mode (CORS unless the host is known to
+      // refuse it), like the tiles: a plain fallback from a passing 503 shouldn't stick to this
+      // photo, or count as the host refusing CORS and switch sorting off for 10 minutes.
+      if (heroName) setPlainHeroes((s) => {
+        const next = new Set(s)
+        next.delete(heroName)
+        return next
+      })
+    }, 30_000 + Math.random() * 10_000) // spread out like the tiles' retries
+    return () => clearTimeout(t)
+  }, [photoFailed, heroAttempt, heroName])
   const name = favorite?.customTitle || d?.displayName?.text || place.title
   const address = d?.formattedAddress || place.subtitle
   const hours = d?.currentOpeningHours

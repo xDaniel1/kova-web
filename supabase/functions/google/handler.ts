@@ -259,9 +259,9 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
         // Step 2: details for that one place, fetched fresh (billed).
         const details = (id: string) =>
           google(`https://places.googleapis.com/v1/places/${encodeURIComponent(id)}?languageCode=en`, { method: 'GET', fieldMask: DETAIL_FIELDS }, 'details')
-        // Before a Text Search, check that a Details call would still fit the budgets (reserve and
-        // give back at once), so once a budget is used up no further search reaches Google. Nothing
-        // is held while the search runs: Details reserves its own cost, on the day it is made.
+        // Before a Text Search, a read-only check (google_budget_fits) that a Details call would
+        // still fit the budgets, so once a budget is used up no further search reaches Google.
+        // Nothing is reserved for the check: Details reserves its own cost, on the day it is made.
         const checkedSearch = async (): Promise<string | null> => {
           await ensureFits('details')
           return findId()
