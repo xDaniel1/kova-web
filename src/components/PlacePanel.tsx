@@ -54,7 +54,11 @@ export function PlacePanel(p: Props) {
     namesRefreshed.current = false
     const refreshes = new AbortController() // a photo-name refresh belongs to this opening only
     opening.current = { gen: opening.current.gen + 1, refreshes }
-    lookupPlace(place, controller.signal).then((d) => !cancelled && setDetails(d)).catch(() => !cancelled && setDetails(null)).finally(() => clearTimeout(timeout))
+    lookupPlace(place, controller.signal).then((d) => {
+      if (cancelled) return
+      detailsAt.current = Date.now() // the names' age counts from when they arrived
+      setDetails(d)
+    }).catch(() => !cancelled && setDetails(null)).finally(() => clearTimeout(timeout))
     return () => {
       cancelled = true
       clearTimeout(timeout)
@@ -76,12 +80,16 @@ export function PlacePanel(p: Props) {
     if (namesRefreshed.current || Date.now() - detailsAt.current < PHOTO_NAMES_STALE_MS) return
     namesRefreshed.current = true
     const { gen, refreshes } = opening.current
+    const timeout = setTimeout(() => refreshes.abort(), 10_000) // as the first lookup; the opening's last refresh anyway
     lookupPlace(place, refreshes.signal).then((fresh) => {
       if (!fresh || opening.current.gen !== gen) return // the user has moved on
       detailsAt.current = Date.now()
-      setPhotoIndex(0)
+      // New names: categories (kept by name) start over, so leave any category tab, and stay on
+      // the same photo when it still exists.
+      setPhotoTab(null)
+      setPhotoIndex((i) => (i < (fresh.photos?.length ?? 0) ? i : 0))
       setDetails(fresh)
-    }).catch(() => {})
+    }).catch(() => {}).finally(() => clearTimeout(timeout))
   }
 
   const d = details === 'loading' ? null : details

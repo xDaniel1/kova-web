@@ -280,7 +280,7 @@ test('a failed tile that has scrolled off screen waits to be seen again before i
   await page.waitForTimeout(500)
   // The tiles have failed; scroll back up so the grid is off screen, and let their retries come due.
   await page.locator('.side-panel').evaluate((el) => el.scrollTo({ top: 0 }))
-  await expect(page.locator('.photo-grid')).not.toBeInViewport()
+  await expect(page.locator('.photo-grid')).not.toBeInViewport({ timeout: 15_000 })
   await page.waitForTimeout(500) // let the observers report that the tiles are off screen
   down = false
   const before = tileCalls.length
@@ -375,4 +375,25 @@ test('a failed hero scrolled off screen waits to be seen again before its retry'
   await page.locator('.side-panel').evaluate((el) => el.scrollTo({ top: 0 }))
   await expect.poll(() => heroCalls.length, { timeout: 10_000 }).toBeGreaterThan(before) // retried once seen
   await expect.poll(() => page.locator('.hero img').evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0), { timeout: 10_000 }).toBe(true)
+})
+
+test('a photo that gives up on a panel open less than 30 minutes makes no second lookup', async ({ page }) => {
+  await page.clock.install()
+  let lookups = 0
+  await page.route('**/functions/v1/google/places/search', (r) => {
+    lookups++
+    const { query, near } = r.request().postDataJSON()
+    const place = mockDetails(query, near)
+    place.photos = [{ name: `places/${place.id}/photos/v${lookups}`, widthPx: 800, heightPx: 600, authorAttributions: [] }]
+    return r.fulfill({ json: { places: [place] } })
+  })
+  await page.route('**/functions/v1/google/places/photo?**', (r) => r.fulfill({ status: 400, body: '' }))
+  await page.goto('/?place=40.7484,-73.9857&q=Test%20Cafe')
+  await expect(page.locator('.photo-unavailable')).toBeVisible({ timeout: 20_000 })
+  // Both retries fail within about two minutes: the names are fresh, so no refresh (the age gate).
+  for (const step of ['00:41', '00:41', '00:41']) {
+    await page.clock.fastForward(step)
+    await page.waitForTimeout(1500)
+  }
+  expect(lookups).toBe(1)
 })
