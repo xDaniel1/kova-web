@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type SyntheticEvent } from 'react'
+import { photoRetryURL } from '../lib/google'
 import { corsPhotoFailed, corsPhotoLoaded, photoCrossOrigin, plainRetryLoaded, retryPhotoWithoutCors } from '../lib/photoMode'
 
 interface Props {
@@ -77,5 +78,5 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad }: 
   }
 
   if (!visible || missing) return <span ref={slot} className={`${className ?? ''} photo-slot`} aria-hidden="true" />
-  return <img key={`${attempt}:${cors ?? 'plain'}`} className={className} src={src} alt={alt} crossOrigin={cors} onLoad={loaded} onError={failed} />
+  return <img key={`${attempt}:${cors ?? 'plain'}`} className={className} src={photoRetryURL(src, attempt)} alt={alt} crossOrigin={cors} onLoad={loaded} onError={failed} />
 }

@@ -85,6 +85,7 @@ class Refused extends Error {
 export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: Request) => Promise<Response> {
   let loggedIpSource = false
   let loggedMissingPin = false
+  let loggedPinGone = false
   let cameraList: { at: number; body: string } | null = null
   let cameraRefresh: Promise<string | null> | null = null
   let cameraFailedAt = -Infinity
@@ -218,7 +219,10 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
         if (ip === 'unknown' && config.ipHeader) {
           // The pinned header is missing: the platform changed. Refuse rather than put every caller
           // in one bucket (which would make the whole site share one caller's limits).
-          console.error(`google: pinned caller IP header ${config.ipHeader} is missing`)
+          if (!loggedPinGone) {
+            loggedPinGone = true // once per instance, not on every request
+            console.error(`google: pinned caller IP header ${config.ipHeader} is missing`)
+          }
           return unavailable()
         }
         if (ip === 'unknown') console.warn('google: no caller IP header; this request shares the "unknown" bucket')

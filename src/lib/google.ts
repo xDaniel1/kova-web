@@ -77,6 +77,13 @@ export function photoURL(photo: PlacePhoto, maxWidth = 800): string {
   return `${BASE}/places/photo?${q}`
 }
 
+/** The URL for a timed retry of a photo that failed. The proxy's redirect is cached for a day,
+ *  but the image URL it points at can expire sooner, so a retry asks the proxy again (a fresh
+ *  redirect, one billed call) instead of following the cached one to the same dead end. */
+export function photoRetryURL(url: string, attempt: number): string {
+  return attempt > 0 ? `${url}&retry=${attempt}` : url
+}
+
 /** A list or shelf row. Pro fields only: ratings, price and hours are Enterprise and come with
  *  the place panel's own Details call instead. */
 export interface NearbyPlace {

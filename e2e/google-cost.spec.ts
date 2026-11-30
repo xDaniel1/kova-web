@@ -108,7 +108,7 @@ test('during a photo-host CORS outage, photos shown later load once, without COR
   expect(later.filter((m) => m.cors)).toHaveLength(0) // no CORS attempt (and second call) once the outage is known
 })
 
-test('a hero that fails for a moment (503) comes back on the same URL', async ({ page }) => {
+test('a hero that fails for a moment (503) comes back, asking the proxy afresh', async ({ page }) => {
   await page.clock.install()
   await placeWithPhotos(page, 1)
   let down = true
@@ -123,7 +123,12 @@ test('a hero that fails for a moment (503) comes back on the same URL', async ({
   await page.clock.fastForward('00:41') // the retry comes 30–40 s later
   await expect(page.locator('.photo-unavailable')).toHaveCount(0, { timeout: 10_000 })
   await expect.poll(() => page.locator('.hero img').evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0)).toBe(true)
-  expect(new Set(calls).size).toBe(1) // the same URL each time
+  // The same photo each time, but the timed retry asks the proxy for a fresh redirect (?retry=1)
+  // instead of following a cached one whose image URL may have expired.
+  const names = new Set(calls.map((u) => new URL(u).searchParams.get('name')))
+  expect(names.size).toBe(1)
+  expect(new URL(calls.at(-1)!).searchParams.get('retry')).toBe('1')
+  expect(calls.filter((u) => !new URL(u).searchParams.has('retry')).length).toBeGreaterThan(0)
 })
 
 test('after a passing 503 on both hero loads, the timed retry uses CORS and sorting stays on', async ({ page }) => {

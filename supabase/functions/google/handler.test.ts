@@ -46,8 +46,9 @@ class MemoryStore implements Store {
     return { verdict: 'ok', day: this.day }
   }
   checks = 0
+  failBudgetCheck = false
   async budgetFits(hash: string, mills: number, ipBudget: number, budget: number) {
-    if (this.failLimits) throw new Error('db down')
+    if (this.failLimits || this.failBudgetCheck) throw new Error('db down')
     this.checks++
     if ((this.ipDaily.get(hash) ?? 0) + mills > ipBudget) return 'ip' as const
     if (this.daily + mills > budget) return 'daily' as const
@@ -162,7 +163,9 @@ describe('place lookup', () => {
 
   it('at the budget edge, the check reserves nothing, so a call made during the search still fits', async () => {
     const store = new MemoryStore()
-    const budget = COST_MILLS.details + COST_MILLS.photo // room for exactly one Details and one photo
+    // Room for exactly one Details call: if the search held that while it ran, a photo (7 mills)
+    // made meanwhile would not fit and would get a 429.
+    const budget = COST_MILLS.details
     let photoDuringSearch = 0
     let handle: (r: Request) => Promise<Response>
     const g = fakeGoogle((url) => {
@@ -186,6 +189,23 @@ describe('place lookup', () => {
     expect(res.status).toBe(500)
     expect(store.daily).toBe(0)
     expect(store.releases).toEqual([])
+  })
+
+  it('a budget check that fails (database down after the minute limit) refuses the search: 503, no Google call', async () => {
+    const store = new MemoryStore()
+    store.failBudgetCheck = true
+    const g = standardGoogle()
+    const res = await createHandler({ config: config(), store, fetch: g.f })(search())
+    expect(res.status).toBe(503)
+    expect(g.calls).toHaveLength(0)
+    expect(store.ip.size).toBe(1) // got past the per-minute limit first
+  })
+
+  it('a pinned header that goes missing is logged once, not on every request', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const handle = createHandler({ config: { ...config(), ipHeader: 'cf-connecting-ip' }, store: new MemoryStore(), fetch: standardGoogle().f })
+    for (let i = 0; i < 3; i++) expect((await handle(search('x', { 'x-real-ip': '192.0.2.1' }))).status).toBe(503)
+    expect(error.mock.calls.filter(([m]) => String(m).includes('is missing'))).toHaveLength(1)
   })
 
   it('a search that exactly fits the budget goes ahead (one Details call)', async () => {

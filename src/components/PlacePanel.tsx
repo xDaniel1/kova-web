@@ -1,6 +1,6 @@
 import { roleLabel, type FavoritePatch } from '../lib/favorites'
 import { useEffect, useMemo, useState, type SyntheticEvent } from 'react'
-import { lookupPlace, photoURL, type PlaceDetails } from '../lib/google'
+import { lookupPlace, photoRetryURL, photoURL, type PlaceDetails } from '../lib/google'
 import { CATEGORY_LABELS, CATEGORY_ORDER, knownCategories, sortLoadedPhoto, type PhotoCategory } from '../lib/photoSorter'
 import type { FavoritePlace, Place } from '../lib/types'
 import { Icon } from './Icon'
@@ -163,7 +163,7 @@ export function PlacePanel(p: Props) {
             const hero = photos[photoIndex]
             const cors = heroStartsWithCors && !plainHeroes.has(hero.name)
             return (
-              <img key={`${hero.name}:${cors ? 'cors' : 'plain'}:${heroAttempt}`} src={photoURL(hero, 800)} alt={name} crossOrigin={cors ? 'anonymous' : undefined}
+              <img key={`${hero.name}:${cors ? 'cors' : 'plain'}:${heroAttempt}`} src={photoRetryURL(photoURL(hero, 800), heroAttempt)} alt={name} crossOrigin={cors ? 'anonymous' : undefined}
                 onLoad={cors ? (e) => { corsPhotoLoaded(); sortWhenLoaded(hero.name)(e) } : plainHeroes.has(hero.name) ? plainRetryLoaded : undefined}
                 onError={() => {
                   if (cors) corsPhotoFailed()
