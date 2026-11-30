@@ -27,6 +27,7 @@ So the allowed storage time for a Places photo is **zero**. That rules out a ser
 - **Round widths to a few sizes** (400, 800, 1600), so the device's own HTTP cache reuses them.
   - The web already does this: `photoWidth` rounds every request up to 400, 800 or 1600.
   - The proxy's photo redirect isn't varied by `Origin`, so a CORS load and a plain load of the same URL may share one cached redirect. Not verified: the browser may still keep the two apart, because a plain image request sends credentials and a CORS one doesn't. The client is written not to rely on it. On one place page, the grid tiles and the menu shelf share the browser's 400 px copy.
+  - The web proxy's photo redirect is sent with `Cache-Control: private, max-age=86400`, so only the user's own browser keeps it, for up to a day. If Google expires a `photoUri` sooner, that tile stays blank until the redirect expires or the CORS mode resets after three failures. A shorter `max-age` trades that risk for more photo calls.
   - A results-list thumbnail and the same photo on the place page may still be two calls. The list and Details replies can name the same photo differently, and photo names expire.
   - This is the same user's device keeping what it fetched, like Google's own SDKs do with `NSURLCache`.
 - **Never prefetch photos** for places the user hasn't seen.
