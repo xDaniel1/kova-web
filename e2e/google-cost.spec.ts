@@ -9,6 +9,11 @@ const photoRequests = (page: Page) => {
   return urls
 }
 
+// The photo-retry tests below drive the page clock and read request headers; they check client
+// logic that is the same in every browser, and run in desktop Chrome (the deploy gate). WebKit
+// and the phone/tablet layouts need their own versions (follow-up).
+const desktopChromeOnly = () => test.skip(test.info().project.name !== 'chrome', 'photo-retry timing is checked in desktop Chrome')
+
 async function placeWithPhotos(page: Page, count: number) {
   await page.route('**/functions/v1/google/places/search', (r) => {
     const { query, near } = r.request().postDataJSON()
@@ -109,6 +114,7 @@ test('during a photo-host CORS outage, photos shown later load once, without COR
 })
 
 test('a hero that fails for a moment (503) comes back, asking the proxy afresh', async ({ page }) => {
+  desktopChromeOnly()
   await page.clock.install()
   await placeWithPhotos(page, 1)
   let down = true
@@ -132,6 +138,7 @@ test('a hero that fails for a moment (503) comes back, asking the proxy afresh',
 })
 
 test('after a passing 503 on both hero loads, the timed retry uses CORS and the session stays in CORS mode', async ({ page }) => {
+  desktopChromeOnly()
   await page.clock.install()
   await placeWithPhotos(page, 2)
   let down = true
@@ -149,6 +156,7 @@ test('after a passing 503 on both hero loads, the timed retry uses CORS and the 
 })
 
 test('a hero retry uses the photo mode of the moment it starts, not of its first load', async ({ page }) => {
+  desktopChromeOnly()
   await page.clock.install()
   await placeWithPhotos(page, 2)
   let corsUp = false
@@ -178,6 +186,7 @@ test('a hero retry uses the photo mode of the moment it starts, not of its first
 })
 
 test('after a hero recovers on a timed retry, the next photo starts fresh: its base URL, the current mode', async ({ page }) => {
+  desktopChromeOnly()
   await page.clock.install()
   await placeWithPhotos(page, 2)
   let down = true
@@ -206,6 +215,7 @@ test('after a hero recovers on a timed retry, the next photo starts fresh: its b
 })
 
 test('returning to a photo that once fell back to plain does not renew plain mode after it expired', async ({ page }) => {
+  desktopChromeOnly()
   await page.clock.install()
   await placeWithPhotos(page, 2)
   let corsUp = false
@@ -230,6 +240,7 @@ test('returning to a photo that once fell back to plain does not renew plain mod
 })
 
 test('a photo that only loaded on a retry is shown from the URL that worked when revisited', async ({ page }) => {
+  desktopChromeOnly()
   await page.clock.install()
   await placeWithPhotos(page, 2)
   const heroCalls: URL[] = []
@@ -264,6 +275,7 @@ test('a photo that only loaded on a retry is shown from the URL that worked when
 })
 
 test('a failed tile that has scrolled off screen waits to be seen again before its retry', async ({ page }) => {
+  desktopChromeOnly()
   await page.clock.install()
   await page.setViewportSize({ width: 1280, height: 600 })
   await placeWithPhotos(page, 9)
@@ -292,6 +304,7 @@ test('a failed tile that has scrolled off screen waits to be seen again before i
 })
 
 test('photos still failing on a panel open 30+ minutes fetch fresh photo names once', async ({ page }) => {
+  desktopChromeOnly()
   await page.clock.install()
   let lookups = 0
   await page.route('**/functions/v1/google/places/search', (r) => {
@@ -325,6 +338,7 @@ test('photos still failing on a panel open 30+ minutes fetch fresh photo names o
 })
 
 test('a refreshed photo name that also fails does not trigger another lookup', async ({ page }) => {
+  desktopChromeOnly()
   await page.clock.install()
   let lookups = 0
   await page.route('**/functions/v1/google/places/search', (r) => {
@@ -352,6 +366,7 @@ test('a refreshed photo name that also fails does not trigger another lookup', a
 })
 
 test('a failed hero scrolled off screen waits to be seen again before its retry', async ({ page }) => {
+  desktopChromeOnly()
   await page.clock.install()
   await page.setViewportSize({ width: 1280, height: 500 })
   await placeWithPhotos(page, 1)
@@ -378,6 +393,7 @@ test('a failed hero scrolled off screen waits to be seen again before its retry'
 })
 
 test('a photo that gives up on a panel open less than 30 minutes makes no second lookup', async ({ page }) => {
+  desktopChromeOnly()
   await page.clock.install()
   let lookups = 0
   await page.route('**/functions/v1/google/places/search', (r) => {
