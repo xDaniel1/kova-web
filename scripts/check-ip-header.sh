@@ -74,6 +74,6 @@ if [ ${#spoofable[@]} -eq 0 ]; then
 else
   echo
   echo "FAIL: pin a header the platform overwrites (one not listed above as SPOOFABLE) with"
-  echo "      supabase secrets set GOOGLE_IP_HEADER=<header>, redeploy, and run this again."
+  echo "      supabase secrets set GOOGLE_IP_HEADER=<header>, wait a minute or two, and run this again."
   exit 1
 fi

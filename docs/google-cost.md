@@ -65,7 +65,7 @@ These are edge function secrets:
 - **Fails closed:** if the counters can't be checked (no migration, database down, service-role settings missing), Google routes return **503**.
 - **Caller IP:** the first `x-forwarded-for` entry is never used, because a caller can write it. They can only prepend; the last entry is the one the nearest proxy added.
   - If the ingress lets a caller set the header that's used, that caller gets more per-IP buckets. The global budget still bounds the spend.
-  - If no header is present, callers share one "unknown" bucket and the function logs a warning.
+  - In production, a request with no usable IP header gets **503** on billed calls (nothing pinned, or the pinned header is missing). Only local serve with `GOOGLE_IP_UNPINNED_OK=1` puts such callers in one shared "unknown" bucket, with a logged warning.
   - Rollout step 4 (`scripts/check-ip-header.sh`) finds the header to pin.
 - **Replies that don't look right are errors:** a Google reply that can't be read, or has the wrong shape, returns a 502 that nothing caches.
   - Examples: `places` present but not a list, or a photo URI that isn't a full `https` URL.
@@ -136,6 +136,7 @@ Apply the migration **before** deploying the function. The new function fails cl
    - Then `delete from google_counters where bucket like 'ip:rollout-check:%';`.
 2. Optional: set the limits, for example `supabase secrets set GOOGLE_DAILY_BUDGET_USD=20 GOOGLE_IP_DAILY_BUDGET_USD=3`. The defaults apply without this.
 3. `supabase functions deploy google --no-verify-jwt`
+   - **This starts a short outage:** billed Google features (place details, photos, lists) answer 503 from this deploy until step 4 pins the header and the secret reaches every instance (a minute or two). Deploy at a quiet hour. If the header is already known from an earlier probe, set `GOOGLE_IP_HEADER` before this step and re-run the check after.
 4. **Required:** pin the caller-IP header. Until `GOOGLE_IP_HEADER` is set, every billed Google call answers **503** (the free probes below still work), so do this right after the deploy.
    - Run `bash scripts/check-ip-header.sh <publishable key>`. It costs nothing: each probe asks for a bad photo name, which is refused (400) before any spend.
      - For each of `cf-connecting-ip`, `x-real-ip`, `x-forwarded-for`, and the header the function says it is using (a custom pinned one, for example), it sends two made-up values. A forged value must not change which header is used, or the bucket. It then compares the `X-Kova-Ip-Bucket` tags the function returns. The tag is a prefix of a keyed hash (HMAC), so it can't be turned back into an address. Probes use IPv4 (`IP_FAMILY=6` for IPv6), so a dual-stack network can't cause a false alarm.
