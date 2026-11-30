@@ -75,7 +75,7 @@ export function PlacePanel(p: Props) {
     const t = setTimeout(() => {
       setHeroAttempt((n) => n + 1)
       setPhotoFailed(false)
-    }, 30_000)
+    }, 30_000 + Math.random() * 10_000) // spread out like the tiles' retries
     return () => clearTimeout(t)
   }, [photoFailed, heroAttempt])
 

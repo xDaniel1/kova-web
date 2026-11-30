@@ -84,6 +84,7 @@ class Refused extends Error {
 
 export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: Request) => Promise<Response> {
   let loggedIpSource = false
+  let loggedMissingPin = false
   let cameraList: { at: number; body: string } | null = null
   let cameraRefresh: Promise<string | null> | null = null
   let cameraFailedAt = -Infinity
@@ -129,7 +130,10 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
     }
     const requirePin = () => {
       if (config.requirePinnedIp && !config.ipHeader) {
-        console.error('google: GOOGLE_IP_HEADER is not set; billed calls are refused until it is (see docs/google-cost.md)')
+        if (!loggedMissingPin) {
+          loggedMissingPin = true // once per instance, not on every request
+          console.error('google: GOOGLE_IP_HEADER is not set; billed calls are refused until it is (see docs/google-cost.md)')
+        }
         throw new Refused(unavailable())
       }
     }

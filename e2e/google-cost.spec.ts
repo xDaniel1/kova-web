@@ -120,7 +120,7 @@ test('a hero that fails for a moment (503) comes back on the same URL', async ({
   await page.goto('/?place=40.7484,-73.9857&q=Test%20Cafe')
   await expect(page.locator('.photo-unavailable')).toBeVisible({ timeout: 20_000 })
   down = false
-  await page.clock.fastForward('00:31')
+  await page.clock.fastForward('00:41') // the retry comes 30–40 s later
   await expect(page.locator('.photo-unavailable')).toHaveCount(0, { timeout: 10_000 })
   await expect.poll(() => page.locator('.hero img').evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0)).toBe(true)
   expect(new Set(calls).size).toBe(1) // the same URL each time

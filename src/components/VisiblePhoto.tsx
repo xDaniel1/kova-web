@@ -56,7 +56,7 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad }: 
       setRetried(false)
       setCors(crossOrigin ? photoCrossOrigin() : undefined)
       setMissing(false)
-    }, 30_000)
+    }, 30_000 + Math.random() * 10_000) // spread out, so a panel of tiles doesn't retry at once
     return () => clearTimeout(t)
   }, [missing, attempt, crossOrigin])
 

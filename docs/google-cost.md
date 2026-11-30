@@ -106,7 +106,7 @@ These are edge function secrets:
     - So a CORS outage costs a second call only for photos that were already loading when it was found, and again at most once per 10 minutes while it lasts.
     - In a tab left open, three CORS failures in a row (with no CORS success between them) allow the plain retry again, in case the photo host stopped sending CORS headers after the tab opened.
     - The live check fails if the hero needed the retry, so the outage gets noticed.
-  - A photo (hero or tile) that still fails, for example on a passing 429 or 503 from the proxy, tries the same URL again after 30 s, at most twice. Failed photo calls aren't billed.
+  - A photo (hero or tile) that still fails, for example on a passing 429 or 503 from the proxy, tries the same URL again after 30–40 s (spread out so tiles don't retry together), at most twice. Failed photo calls aren't billed.
 - **Lists and shelves** leave out places Google marks `CLOSED_PERMANENTLY`. `businessStatus` is a Pro field. Shelves no longer filter by rating count, since ratings are Enterprise, and keep Google's POPULARITY order.
 
 ## CI
