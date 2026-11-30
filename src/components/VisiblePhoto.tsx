@@ -23,6 +23,14 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad }: 
   const [cors, setCors] = useState<'anonymous' | undefined>(() => (crossOrigin ? photoCrossOrigin() : undefined))
   const [retried, setRetried] = useState(false)
   const [missing, setMissing] = useState(false)
+  // A new URL (a refreshed result for the same place) gets a fresh try, even after a failure.
+  const [shownSrc, setShownSrc] = useState(src)
+  if (shownSrc !== src) {
+    setShownSrc(src)
+    setMissing(false)
+    setRetried(false)
+    setCors(crossOrigin ? photoCrossOrigin() : undefined)
+  }
 
   useEffect(() => {
     if (visible || !slot.current) return

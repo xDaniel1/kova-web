@@ -30,7 +30,8 @@ These are edge function secrets:
 | `GOOGLE_DAILY_BUDGET_USD` | 20 | Google spend per UTC day, across all callers, at list price. Over it: **429** until UTC midnight. |
 | `GOOGLE_IP_DAILY_BUDGET_USD` | 3 | The same, for one caller IP (IPv6: one /64), so one script can't use up the whole day. Known limit: a caller with many /64s (a /48 from a tunnel broker has 65,536) can still reach the global cap. Spend never passes it, but Google features then return 429 for everyone until UTC midnight. Lower the global cap or set `GOOGLE_DISABLED` if that happens. |
 | `GOOGLE_IP_PER_MINUTE` | 120 | Requests per caller IP per clock minute. Over it: **429**, `Retry-After: 60`. The window is fixed, so up to twice this can pass across a minute boundary. |
-| `GOOGLE_IP_HEADER` | unset | **Set this during rollout** (step 5) to the one header that carries the caller's IP and can't be forged. Unset, the fallback is `cf-connecting-ip`, then `x-real-ip`, then the **last** `x-forwarded-for` entry, and a caller may be able to forge one of them. |
+| `GOOGLE_IP_HEADER` | unset | **Set this during rollout** (step 4) to the one header that carries the caller's IP and can't be forged. While it is unset, billed Google calls return **503**, because the fallback headers (`cf-connecting-ip`, then `x-real-ip`, then the **last** `x-forwarded-for` entry) might be forgeable. Unbilled replies, such as the 400s the rollout probe uses, still answer. |
+| `GOOGLE_IP_UNPINNED_OK` | unset | Local `supabase functions serve` only: `1` allows billed calls with no pinned header. Never set it in production. |
 | `ALLOWED_ORIGINS` | `https://app.kovamaps.com` | Comma-separated. Production has no localhost. For local `supabase functions serve`, set it in that env file only. |
 
 **Spend is counted in dollars, not calls,** because a Details call costs more than three times as much as a photo. `COST_MILLS` in `policy.ts` lists the price of each billed call: list price per 1,000 calls, above the free tier.
@@ -65,14 +66,14 @@ These are edge function secrets:
 - **Caller IP:** the first `x-forwarded-for` entry is never used, because a caller can write it. They can only prepend; the last entry is the one the nearest proxy added.
   - If the ingress lets a caller set the header that's used, that caller gets more per-IP buckets. The global budget still bounds the spend.
   - If no header is present, callers share one "unknown" bucket and the function logs a warning.
-  - Rollout step 5 (`scripts/check-ip-header.sh`) finds the header to pin.
+  - Rollout step 4 (`scripts/check-ip-header.sh`) finds the header to pin.
 - **Replies that don't look right are errors:** a Google reply that can't be read, or has the wrong shape, returns a 502 that nothing caches.
   - Examples: `places` present but not a list, or a photo URI that isn't a full `https` URL.
   - Its reservation is kept, because Google answered 200 and billed the call.
   - A reply with no `places` at all is Google's empty result and stays an ordinary empty result.
 - **Bad input costs nothing:** request bodies, coordinates, place types, times and photo names are checked before any spend is reserved.
   - Photo URLs sent to Google are built from validated path segments.
-- **A pinned header that goes missing:** if `GOOGLE_IP_HEADER` is set but a request arrives without that header, Google routes return **503** and log `pinned caller IP header … is missing`. Putting every caller in one bucket would give the whole site one caller's limits. Re-run step 5 if this appears.
+- **A pinned header that goes missing:** if `GOOGLE_IP_HEADER` is set but a request arrives without that header, Google routes return **503** and log `pinned caller IP header … is missing`. Putting every caller in one bucket would give the whole site one caller's limits. Re-run step 4 if this appears.
 - **Timeouts:** a Google call that hangs is given up after 10 s, and keeps its reservation.
 - **Secrets aren't instant:** changing one, `GOOGLE_DISABLED` included, takes effect as function instances restart, usually within a minute or two. Budgets are read on every request, but only from the instance's environment.
 - **What users see:** when a route is refused (429 or 503), the place panel shows its "limited details" state, and lists show "Couldn't search right now".
@@ -135,10 +136,7 @@ Apply the migration **before** deploying the function. The new function fails cl
    - Then `delete from google_counters where bucket like 'ip:rollout-check:%';`.
 2. Optional: set the limits, for example `supabase secrets set GOOGLE_DAILY_BUDGET_USD=20 GOOGLE_IP_DAILY_BUDGET_USD=3`. The defaults apply without this.
 3. `supabase functions deploy google --no-verify-jwt`
-4. Check:
-   - Open a place on https://app.kovamaps.com. Its panel should show a rating.
-   - `select bucket, count from google_counters where bucket like 'day:%';` shows the spend counted (one place view is 25 for Details plus 7 per photo, so 32 or more), which proves the deployed function reaches the limiter.
-5. **Required:** pin the caller-IP header. Until this passes, don't count on the per-IP limits; only the global budget is reliable.
+4. **Required:** pin the caller-IP header. Until `GOOGLE_IP_HEADER` is set, every billed Google call answers **503** (the free probes below still work), so do this right after the deploy.
    - Run `bash scripts/check-ip-header.sh <publishable key>`. It costs nothing: each probe asks for a bad photo name, which is refused (400) before any spend.
      - For each of `cf-connecting-ip`, `x-real-ip`, `x-forwarded-for`, and the header the function says it is using (a custom pinned one, for example), it sends two made-up values. A forged value must not change which header is used, or the bucket. It then compares the `X-Kova-Ip-Bucket` tags the function returns. The tag is a prefix of a keyed hash (HMAC), so it can't be turned back into an address. Probes use IPv4 (`IP_FAMILY=6` for IPv6), so a dual-stack network can't cause a false alarm.
      - **PASS:** it prints the `supabase secrets set GOOGLE_IP_HEADER=…` line to run.
@@ -147,6 +145,9 @@ Apply the migration **before** deploying the function. The new function fails cl
    - Run it again from a second network, for example a phone hotspot. The two baseline bucket tags must differ.
      - If they're the same, the pinned header holds the platform's own address. Pin a different one.
    - The script was checked against a local server running the real handler. With an ingress that overwrites only `x-real-ip`, it flags `cf-connecting-ip` as forgeable when nothing is pinned, and passes once `GOOGLE_IP_HEADER=x-real-ip` is set.
+5. Check, once the header is pinned:
+   - Open a place on https://app.kovamaps.com. Its panel should show a rating.
+   - `select bucket, count from google_counters where bucket like 'day:%';` shows the spend counted (one place view is 25 for Details plus 7 per photo, so 32 or more), which proves the deployed function reaches the limiter.
 6. Merge the PR. The first `live-google` job confirms the live path.
 
 **To roll back:** redeploy the previous function. The tables can stay.

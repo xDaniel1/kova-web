@@ -19,6 +19,7 @@
 //     reserved at list price right before each billed call. Over any limit: 429. If the limits
 //     can't be checked, Google routes return 503 (fail closed).
 //   - GOOGLE_DISABLED=1 turns every Google route off (503).
+//   - Billed calls answer 503 until GOOGLE_IP_HEADER is pinned (GOOGLE_IP_UNPINNED_OK=1 for local serve only).
 //   - Results are cached server-side only where Google's terms allow it (policy.ts).
 //
 // The handling itself is in handler.ts; this file wires it to Deno, Postgres and fetch.
@@ -76,6 +77,7 @@ Deno.serve(createHandler({
     origins: allowedOrigins(Deno.env.get('ALLOWED_ORIGINS')),
     limits: limitsFrom((n) => Deno.env.get(n)),
     ipHeader: Deno.env.get('GOOGLE_IP_HEADER')?.trim().toLowerCase() || undefined,
+    requirePinnedIp: Deno.env.get('GOOGLE_IP_UNPINNED_OK') !== '1',
     // Keys the caller-IP buckets. Always set where the store is (no store: Google routes refuse).
     ipKey: SERVICE_KEY,
   },

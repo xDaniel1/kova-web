@@ -34,6 +34,9 @@ export interface Config {
   limits: Limits
   /** The one header that carries the caller's IP, when pinned (GOOGLE_IP_HEADER). */
   ipHeader?: string
+  /** Production: refuse billed calls (503) until ipHeader is pinned, so forged forwarding headers
+   *  can't spread one caller over many buckets. Off only for local serve (GOOGLE_IP_UNPINNED_OK=1). */
+  requirePinnedIp?: boolean
   /** Secret key for the caller-IP buckets (the service-role key in production). */
   ipKey: string
 }
@@ -120,6 +123,10 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
     let ipHash = ''
     /** Reserves one billed call's cost right before it's made. Fails closed. */
     const reserve = async (sku: Sku): Promise<string> => {
+      if (config.requirePinnedIp && !config.ipHeader) {
+        console.error('google: GOOGLE_IP_HEADER is not set; billed calls are refused until it is (see docs/google-cost.md)')
+        throw new Refused(unavailable())
+      }
       let r: Reservation
       try {
         r = await store!.reserveDaily(ipHash, COST_MILLS[sku], config.limits.ipDailyBudgetMills, config.limits.dailyBudgetMills)
@@ -146,8 +153,8 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
     }
 
     /** One Google call. `sku` is what it bills; null for the free id-only search. */
-    const google = async (target: string, init: RequestInit & { fieldMask?: string }, sku: Sku | null): Promise<Response> => {
-      const day = sku ? await reserve(sku) : null
+    const google = async (target: string, init: RequestInit & { fieldMask?: string }, sku: Sku | null, reserved?: string): Promise<Response> => {
+      const day = sku ? (reserved ?? (await reserve(sku))) : null
       const headers: Record<string, string> = {
         'X-Goog-Api-Key': config.googleKey,
         'X-Ios-Bundle-Identifier': config.bundleId,
@@ -221,22 +228,35 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
           return isPlaceId(id) ? id : null
         }
         // Step 2: details for that one place, fetched fresh (billed).
-        const details = (id: string) =>
-          google(`https://places.googleapis.com/v1/places/${encodeURIComponent(id)}?languageCode=en`, { method: 'GET', fieldMask: DETAIL_FIELDS }, 'details')
+        const details = (id: string, reserved?: string) =>
+          google(`https://places.googleapis.com/v1/places/${encodeURIComponent(id)}?languageCode=en`, { method: 'GET', fieldMask: DETAIL_FIELDS }, 'details', reserved)
+        // A search that leads to Details reserves the Details cost first, so once a budget is used
+        // up no further Text Search reaches Google either. No usable id gives the reservation back.
+        const prepaidSearch = async (unless?: string): Promise<{ id: string; day: string } | null> => {
+          const day = await reserve('details')
+          let found: string | null = null
+          try {
+            found = await findId()
+          } finally {
+            if (!found || found === unless) await store!.releaseDaily(ipHash, COST_MILLS.details, day)
+          }
+          return found && found !== unless ? { id: found, day } : null
+        }
 
         const hit = asObject(await store!.cacheGet(key))
         const cachedId = isPlaceId(hit?.id) ? hit.id : null
-        let id = cachedId ?? (await findId())
-        if (!id) return json({ places: [] }, 200, h, 3600)
-        let r = await details(id)
+        const first = cachedId ? { id: cachedId, day: undefined } : await prepaidSearch()
+        if (!first) return json({ places: [] }, 200, h, 3600)
+        let id = first.id
+        let r = await details(id, first.day)
         if (r.status === 404 && cachedId) {
           // Google retired or moved the cached id: forget it and look the place up again once,
           // unless the search still points at the same dead id.
           await store!.cacheDelete(key)
-          const fresh = await findId()
-          if (!fresh || fresh === cachedId) return json({ places: [] }, 200, h, 3600)
-          id = fresh
-          r = await details(id)
+          const fresh = await prepaidSearch(cachedId)
+          if (!fresh) return json({ places: [] }, 200, h, 3600)
+          id = fresh.id
+          r = await details(id, fresh.day)
         }
         const place = await replyBody(r)
         if (!r.ok) return json(place, r.status, h)

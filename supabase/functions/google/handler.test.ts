@@ -122,6 +122,25 @@ describe('place lookup', () => {
     expect(store.daily).toBe(0)
   })
 
+  it('with the daily budget used up, a new query never reaches Text Search', async () => {
+    const store = new MemoryStore()
+    const g = standardGoogle()
+    const handle = createHandler({ config: config({ dailyBudgetMills: COST_MILLS.details, perIpPerMinute: 100 }), store, fetch: g.f })
+    expect((await handle(search())).status).toBe(200)
+    const calls = g.calls.length
+    expect((await handle(search('another place'))).status).toBe(429)
+    expect((await handle(search('one more place'))).status).toBe(429)
+    expect(g.calls).toHaveLength(calls)
+  })
+
+  it('a search error gives back the Details reservation taken before it', async () => {
+    const store = new MemoryStore()
+    const g = fakeGoogle(() => ({ status: 500, body: { error: { status: 'INTERNAL' } } }))
+    const res = await createHandler({ config: config(), store, fetch: g.f })(search())
+    expect(res.status).toBe(500)
+    expect(store.daily).toBe(0)
+  })
+
   it('a retired cached id is dropped and looked up again once', async () => {
     const store = new MemoryStore()
     let moved = false
@@ -260,6 +279,16 @@ describe('place lookup', () => {
 })
 
 describe('limits', () => {
+  it('production refuses billed calls until GOOGLE_IP_HEADER is pinned, and works once it is', async () => {
+    const g = standardGoogle()
+    const unpinned = createHandler({ config: { ...config(), requirePinnedIp: true }, store: new MemoryStore(), fetch: g.f })
+    expect((await unpinned(search())).status).toBe(503)
+    expect((await unpinned(request('/places/photo?name=../../etc'))).status).toBe(400) // the free rollout probe still answers
+    expect(g.calls).toHaveLength(0)
+    const pinned = createHandler({ config: { ...config(), requirePinnedIp: true, ipHeader: 'x-real-ip' }, store: new MemoryStore(), fetch: g.f })
+    expect((await pinned(search())).status).toBe(200)
+  })
+
   it('the daily budget returns 429 until UTC midnight and stops calling Google', async () => {
     const store = new MemoryStore()
     const g = standardGoogle()
