@@ -107,6 +107,9 @@ These are edge function secrets:
     - In a tab left open, three CORS failures in a row (with no CORS success between them) allow the plain retry again, in case the photo host stopped sending CORS headers after the tab opened.
     - The live check fails if the hero needed the retry, so the outage gets noticed.
   - A photo (hero or tile) that still fails, for example on a passing 429 or 503 from the proxy, tries again after 30–40 s (spread out so tiles don't retry together), at most twice. Each retry asks the proxy for a fresh redirect (`&retry=<token>`, unique per retry), because a cached one may point at an image URL that has expired, and uses the session's photo mode at the moment it starts. Failed photo calls aren't billed; a retry that works is one more call.
+    - A tile's retry that comes due while it is off screen waits until it is seen again.
+    - The retry URL that worked is remembered for the session, so going back to that photo reuses it instead of the dead first redirect.
+    - Google's photo names expire. If a photo still fails after both retries on a panel open 30 minutes or more, the panel looks the place up once more for fresh names: one Details call, at most once per opening of the place.
 - **Lists and shelves** leave out places Google marks `CLOSED_PERMANENTLY`. `businessStatus` is a Pro field. Shelves no longer filter by rating count, since ratings are Enterprise, and keep Google's POPULARITY order.
 
 ## CI
