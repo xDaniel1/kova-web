@@ -2,6 +2,7 @@ name: Cross-browser tests
 
 # Runs the end-to-end suite in Chrome, Firefox, Safari (WebKit) and tablet and phone sizes.
 # Kept apart from the deploy so a flaky browser download never blocks a release.
+# Google is always mocked here (e2e/fixtures.ts): e2e:all never runs e2e/live/.
 on:
   pull_request:
   workflow_dispatch:
@@ -10,6 +11,19 @@ permissions:
   contents: read
 
 jobs:
+  # The Google proxy's spend limits (supabase/migrations/…_google_proxy_cache_and_limits.sql) on a
+  # throwaway Postgres: budgets, refunds across UTC midnight, concurrency, grants. No network.
+  sql-limits:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Put Postgres on PATH
+        run: |
+          bin="$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -V | tail -1)"
+          if [ -z "$bin" ]; then sudo apt-get update && sudo apt-get install -y postgresql; bin="$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -1)"; fi
+          echo "$bin" >> "$GITHUB_PATH"
+      - run: bash scripts/test-google-limits-sql.sh
+
   e2e-all:
     runs-on: ubuntu-latest
     steps:

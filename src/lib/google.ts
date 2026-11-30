@@ -77,29 +77,62 @@ export function photoURL(photo: PlacePhoto, maxWidth = 800): string {
   return `${BASE}/places/photo?${q}`
 }
 
+/** The URL for a timed retry of a photo that failed. The proxy's redirect is cached for a day,
+ *  but the image URL it points at can expire sooner, so a retry asks the proxy again (a fresh
+ *  redirect, one billed call) instead of following the cached one to the same dead end. */
+export function photoRetryURL(url: string, token: string): string {
+  return token ? `${url}&retry=${token}` : url
+}
+
+/** A token for one timed retry, made when the retry starts and held for it. It's unique, so a
+ *  retry never matches a redirect cached by an earlier retry of the same photo (whose image URL
+ *  may since have expired). */
+export function newRetryToken(): string {
+  // A random prefix per page load plus a counter: unique within the page by construction, and
+  // across page loads by the prefix (a day-cached redirect from an earlier visit won't match).
+  return `${RETRY_PREFIX}${(++retryCount).toString(36)}`
+}
+// The retry URL that last worked for a photo, this session. A photo that only loaded on a retry
+// (its first redirect, cached for a day, points at an expired image) is shown again from the URL
+// that worked, rather than from the dead one, when the user comes back to it.
+const workingRetries = new Map<string, string>()
+export function rememberWorkingRetry(url: string, token: string): void {
+  workingRetries.delete(url)
+  workingRetries.set(url, token)
+  if (workingRetries.size > 500) workingRetries.delete(workingRetries.keys().next().value!)
+}
+export function workingRetryToken(url: string): string {
+  return workingRetries.get(url) ?? ''
+}
+const RETRY_PREFIX = (globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`).replace(/-/g, '').slice(0, 12)
+let retryCount = 0
+
+/** A list or shelf row. Pro fields only: ratings, price and hours are Enterprise and come with
+ *  the place panel's own Details call instead. */
 export interface NearbyPlace {
   id: string
   displayName?: { text: string }
   formattedAddress?: string
   shortFormattedAddress?: string
-  priceLevel?: string
-  currentOpeningHours?: { openNow?: boolean; weekdayDescriptions?: string[] }
   location: { latitude: number; longitude: number }
-  rating?: number
-  userRatingCount?: number
   photos?: PlacePhoto[]
   primaryTypeDisplayName?: { text: string }
+  businessStatus?: string
 }
 
+/** Rows worth showing: placed on the map and not closed for good. */
+const listable = (p: NearbyPlace) => !!p.location && p.businessStatus !== 'CLOSED_PERMANENTLY'
+
+/** Shelf places in Google's POPULARITY order (the request asks for it; ratings aren't fetched). */
 export async function nearbyPlaces(center: { latitude: number; longitude: number }, types: string[], radius = 3000): Promise<NearbyPlace[]> {
   const data = await call<{ places?: NearbyPlace[] }>('/places/nearby', { latitude: center.latitude, longitude: center.longitude, radius, types })
-  return (data.places ?? []).filter((p) => p.location && (p.userRatingCount ?? 0) >= 20).sort((a, b) => (b.rating ?? 0) - (a.rating ?? 0))
+  return (data.places ?? []).filter(listable)
 }
 
 /** Google-ranked list for a text query ("pizza", "Restaurants") around a point. */
 export async function listPlaces(query: string, center: { latitude: number; longitude: number }, radius: number): Promise<NearbyPlace[]> {
   const data = await call<{ places?: NearbyPlace[] }>('/places/list', { query, center, radius })
-  return (data.places ?? []).filter((p) => p.location)
+  return (data.places ?? []).filter(listable)
 }
 
 export function toPlace(p: NearbyPlace | PlaceDetails): Place {

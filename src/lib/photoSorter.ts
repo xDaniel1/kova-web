@@ -1,6 +1,6 @@
 // Sorts a place's photos into Google-Maps-style tabs, on the device, like the iPhone's
-// PhotoCategorizer. The Places API returns photos without categories, so each photo already
-// loaded for the place page is looked at by a small image classifier (MobileNet v2, 8-bit, 2 MB,
+// PhotoCategorizer. The Places API returns photos without categories, so each photo the place
+// page has already loaded (the hero and the grid tiles on screen) is looked at by a small image classifier (MobileNet v2, 8-bit, 2 MB,
 // served with the app) running in the browser. Nothing leaves the device.
 //
 // iPhone reads menus from the text in the photo (many lines and several prices); the web has no
@@ -8,7 +8,6 @@
 // on photos of printed menus. Food & drink and Atmosphere come from the classifier on both.
 
 import type { PlacePhoto } from './google'
-import { photoURL } from './google'
 
 export type PhotoCategory = 'menu' | 'food' | 'atmosphere'
 
@@ -56,9 +55,19 @@ export function categoryOf(probs: ArrayLike<number>): PhotoCategory | null {
 type Classify = (img: HTMLImageElement) => Promise<Float32Array>
 let classifier: Promise<Classify | null> | null = null
 
+/** Resolves when the page is idle (or after `max` ms): the classifier's WebGL setup compiles
+ *  shaders on the main thread and would otherwise compete with the map starting up. */
+function idle(max = 4000): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof requestIdleCallback === 'function') requestIdleCallback(() => resolve(), { timeout: max })
+    else setTimeout(resolve, 1500)
+  })
+}
+
 function loadClassifier(): Promise<Classify | null> {
   classifier ??= (async () => {
     try {
+      await idle()
       const tf = await import('@tensorflow/tfjs-core')
       await import('@tensorflow/tfjs-backend-webgl')
       await import('@tensorflow/tfjs-backend-cpu')
@@ -81,16 +90,6 @@ function loadClassifier(): Promise<Classify | null> {
     }
   })()
   return classifier
-}
-
-function loadImage(src: string): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const img = new Image()
-    img.crossOrigin = 'anonymous' // the photo host allows it; needed to read the pixels
-    img.onload = () => resolve(img)
-    img.onerror = () => reject(new Error('photo failed'))
-    img.src = src
-  })
 }
 
 // ---------- results, kept for the session
@@ -121,33 +120,49 @@ export function canSortPhotos(): boolean {
   return !c?.saveData
 }
 
-/** Categories for a place's photos, keyed by photo name. Calls `onUpdate` as each photo is sorted. */
-export async function sortPhotos(photos: PlacePhoto[], onUpdate: (categories: Map<string, PhotoCategory | null>) => void, signal?: AbortSignal): Promise<void> {
+/** Categories already worked out for these photos (this session), keyed by photo name. */
+export function knownCategories(photos: PlacePhoto[]): Map<string, PhotoCategory | null> {
   const result = new Map<string, PhotoCategory | null>()
   for (const p of photos) if (known.has(p.name)) result.set(p.name, known.get(p.name)!)
-  if (result.size) onUpdate(new Map(result))
-  const todo = photos.filter((p) => !known.has(p.name))
-  if (!todo.length || !canSortPhotos()) return
-  const classify = await loadClassifier()
-  if (!classify) return
-  for (const p of todo) {
-    if (signal?.aborted) return
-    try {
-      // 400 px: the same image the thumbnails use, so it usually comes from the browser cache.
-      const img = await loadImage(photoURL(p, 400))
-      const category = categoryOf(await classify(img))
-      known.set(p.name, category)
-      result.set(p.name, category)
-      writeStore()
-      if (!signal?.aborted) onUpdate(new Map(result))
-    } catch {
-      /* a photo that won't load or classify stays in All only */
-    }
-  }
+  return result
 }
 
-/** The classifier's probabilities for one image URL, or null without a model. For checks and tests. */
-export async function probabilitiesFor(src: string): Promise<Float32Array | null> {
+let queue: Promise<unknown> = Promise.resolve()
+
+/**
+ * Sorts one photo the page has already loaded, reading the pixels of that same <img> (which must
+ * have crossOrigin="anonymous"). Never downloads anything: every Google photo request is billed,
+ * so photos the user hasn't seen stay unsorted. Resolves to the category, or undefined when it
+ * couldn't be read. Photos are classified one at a time.
+ */
+export function sortLoadedPhoto(name: string, img: HTMLImageElement): Promise<PhotoCategory | null | undefined> {
+  if (known.has(name)) return Promise.resolve(known.get(name)!)
+  if (!canSortPhotos() || !img.complete || !img.naturalWidth) return Promise.resolve(undefined)
+  // Pixels of an image loaded without CORS can't be read: don't load the model for it.
+  if (img.crossOrigin !== 'anonymous') return Promise.resolve(undefined)
+  // React may reuse this <img> for another photo while the job waits (the hero's next/previous):
+  // only read it if it still shows the photo it loaded with.
+  const src = img.currentSrc || img.src
+  const job = queue.then(async () => {
+    if (known.has(name)) return known.get(name)!
+    const classify = await loadClassifier()
+    if (!classify) return undefined
+    if ((img.currentSrc || img.src) !== src || !img.complete || !img.naturalWidth) return undefined
+    try {
+      const category = categoryOf(await classify(img))
+      known.set(name, category)
+      writeStore()
+      return category
+    } catch {
+      return undefined // not readable (no CORS on this copy) or the classifier failed: stays in All only
+    }
+  })
+  queue = job.catch(() => undefined)
+  return job
+}
+
+/** The classifier's probabilities for an image already loaded with crossOrigin set, or null without a model. For checks and tests. */
+export async function probabilitiesFor(img: HTMLImageElement): Promise<Float32Array | null> {
   const classify = await loadClassifier()
-  return classify ? classify(await loadImage(src)) : null
+  return classify ? classify(img) : null
 }

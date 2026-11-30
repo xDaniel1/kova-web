@@ -1,0 +1,162 @@
+# Google Places cost controls (web)
+
+Every Google request the web app makes goes through the `google` edge function
+(`supabase/functions/google`). This page explains what each request costs, the limits on it, and
+how to roll changes out.
+
+## What each route asks Google for
+
+| Route | Google calls | SKU |
+|---|---|---|
+| `POST /places/search` (place panel) | Text Search with field mask `places.id`, then `GET places/{id}` | Text Search **IDs Only (free)** + Place Details Enterprise + Atmosphere |
+| `POST /places/list` (category chips, results) | Text Search, Pro mask | Text Search **Pro** |
+| `POST /places/nearby` (guide shelves) | Nearby Search, Pro mask | Nearby Search **Pro** |
+| `GET /places/photo` | Place Photo media | Place Details Photos |
+| `POST /transit` | Routes `computeRoutes` | Routes |
+
+- **The Pro mask** for lists and shelves is: id, displayName, formattedAddress, shortFormattedAddress, location, photos, primaryTypeDisplayName and businessStatus.
+  - Ratings, price and hours are Enterprise fields. The place panel shows them from its own Details call.
+  - Lists keep Google's ranking: POPULARITY for shelves, relevance for lists.
+- **Never** add a field to the search mask (`SEARCH_ID_FIELDS`). Any other field turns a free lookup into a paid one.
+  - `policy.test.ts` checks the masks.
+
+## Limits
+
+These are edge function secrets:
+
+| Secret | Default | Effect |
+|---|---|---|
+| `GOOGLE_DISABLED` | off | `1` or `true` makes every Google route return **503**. NYC cameras keep working. This is the kill switch. |
+| `GOOGLE_DAILY_BUDGET_USD` | 20 | Google spend per UTC day, across all callers, at list price. Over it: **429** until UTC midnight. |
+| `GOOGLE_IP_DAILY_BUDGET_USD` | 3 | The same, for one caller IP (IPv6: one /64), so one script can't use up the whole day. Known limit: a caller with many /64s (a /48 from a tunnel broker has 65,536) can still reach the global cap. Spend never passes it, but Google features then return 429 for everyone until UTC midnight. Lower the global cap or set `GOOGLE_DISABLED` if that happens. |
+| `GOOGLE_IP_PER_MINUTE` | 120 | Requests per caller IP per clock minute. Over it: **429**, `Retry-After: 60`. The window is fixed, so up to twice this can pass across a minute boundary. |
+| `GOOGLE_IP_HEADER` | unset | **Set this during rollout** (step 4) to the one header that carries the caller's IP and can't be forged. While it is unset, billed Google calls return **503**, because the fallback headers (`cf-connecting-ip`, then `x-real-ip`, then the **last** `x-forwarded-for` entry) might be forgeable. Unbilled replies, such as the 400s the rollout probe uses, still answer. |
+| `GOOGLE_IP_UNPINNED_OK` | unset | Local `supabase functions serve` only: `1` allows billed calls with no pinned header. Never set it in production. |
+| `ALLOWED_ORIGINS` | `https://app.kovamaps.com` | Comma-separated. Production has no localhost. For local `supabase functions serve`, set it in that env file only. |
+
+**Spend is counted in dollars, not calls,** because a Details call costs more than three times as much as a photo. `COST_MILLS` in `policy.ts` lists the price of each billed call: list price per 1,000 calls, above the free tier.
+
+| Call | $ per 1,000 |
+|---|---|
+| Place Details (Enterprise + Atmosphere) | 25 |
+| Place photo | 7 |
+| List (Text Search Pro) | 32 |
+| Shelf (Nearby Search Pro) | 32 |
+| Transit (Compute Routes) | 5 |
+| Id-only search | free, not counted |
+
+- **Before** each billed call, its price is reserved from both the caller's budget and the global one. If either would go over, nothing is reserved and Google isn't called.
+- Bad requests use nothing. A cached place id saves only the free id search; the Details call is still paid.
+- **The free id search** is preceded by a read-only check (`google_budget_fits`) that a Details call would still fit. Once a budget is used up, searches stop reaching Google too.
+  - The check reserves nothing, so it never holds budget another call could use.
+  - The Details call reserves its own cost when it runs.
+- **Unbilled calls are given back:** Google bills only successful calls. When Google answers with an error, the reservation is released (`google_release_daily`) to the UTC day it was taken from.
+  - A call that never answers keeps its reservation, since Google may have billed it before the connection dropped.
+
+**What $20 a day buys:** a place view is one Details call ($0.025) plus the hero and the tiles on screen (about 2 × $0.007), so about $0.04 per view. That's about 500 place views a day.
+- That's enough for current traffic, with plenty of room.
+- It's below the ~2,900 views a day of the 1,000-user model in `docs/photo-cache.md`. At that scale, raise it to about $120 a day.
+- **Shared addresses:** a mobile carrier (carrier-grade NAT), office or campus can put many users behind one IPv4 address, and they all share its $3.
+  - If the function logs show 429s with "Too many Google requests from this network today", raise `GOOGLE_IP_DAILY_BUDGET_USD`.
+  - The global budget still caps the total.
+- **What $3 per IP buys:** about 75 quick place views, or about 30 places opened and scrolled through (hero plus 9 tiles is about $0.09). A phone carrier or office that puts many users behind one address shares that, so raise it if 429s show up from shared networks.
+- Watch the counter with `select count / 1000.0 as usd from google_counters where bucket like 'day:%' order by bucket desc limit 7;`.
+
+- **Counting:** the counters live in Postgres, in `google_counters`, through `google_take_ip()` and `google_reserve_daily()`.
+  - IPs are stored only as HMAC-SHA256 values keyed with the service-role key. Without that secret, a bucket (or the `X-Kova-Ip-Bucket` tag) can't be matched to an address by hashing every IPv4 address.
+  - Minute buckets expire after 2 minutes; daily buckets after 2 days.
+- **Fails closed:** if the counters can't be checked (no migration, database down, service-role settings missing), Google routes return **503**.
+- **Caller IP:** the first `x-forwarded-for` entry is never used, because a caller can write it. They can only prepend; the last entry is the one the nearest proxy added.
+  - If the ingress lets a caller set the header that's used, that caller gets more per-IP buckets. The global budget still bounds the spend.
+  - In production, a request with no usable IP header gets **503** on billed calls (nothing pinned, or the pinned header is missing). Only local serve with `GOOGLE_IP_UNPINNED_OK=1` puts such callers in one shared "unknown" bucket, with a logged warning.
+  - Rollout step 4 (`scripts/check-ip-header.sh`) finds the header to pin.
+- **Replies that don't look right are errors:** a Google reply that can't be read, or has the wrong shape, returns a 502 that nothing caches.
+  - Examples: `places` present but not a list, or a photo URI that isn't a full `https` URL.
+  - Its reservation is kept, because Google answered 200 and billed the call.
+  - A reply with no `places` at all is Google's empty result and stays an ordinary empty result.
+- **Bad input costs nothing:** request bodies, coordinates, place types, times and photo names are checked before any spend is reserved.
+  - Photo URLs sent to Google are built from validated path segments.
+- **A pinned header that goes missing:** if `GOOGLE_IP_HEADER` is set but a request arrives without that header, Google routes return **503** and log `pinned caller IP header … is missing`. Putting every caller in one bucket would give the whole site one caller's limits. Re-run step 4 if this appears.
+- **Timeouts:** a Google call that hangs is given up after 10 s, and keeps its reservation.
+- **Secrets aren't instant:** changing one, `GOOGLE_DISABLED` included, takes effect as function instances restart, usually within a minute or two. Budgets are read on every request, but only from the instance's environment.
+- **What users see:** when a route is refused (429 or 503), the place panel shows its "limited details" state, and lists show "Couldn't search right now".
+- **Alert:** once a day, the call that takes the day past half the global budget logs one line starting `GOOGLE_SPEND_ALERT`. Postgres keeps the flag, so a refund and a second crossing don't repeat it. Point a log alert at it (Supabase → Logs → Edge Functions, or a log drain).
+- **Backstop:** keep Google Cloud Console per-method daily quotas in place too, plus budget alerts at $25, $50 and $100 a month.
+
+## Server cache: only what Google allows
+
+- Google Maps Platform Terms §3.2.3 forbids caching Google Maps Content except where the Service Specific Terms allow it.
+- For the Places API, those terms allow exactly two things:
+  - **Place IDs, indefinitely.**
+  - **Latitude and longitude, for up to 30 days** (§15.3).
+- Names, addresses, details, photos, photo names and photo URIs have **no** caching allowance.
+- So `google_cache` keeps only the query → place id step of `/places/search`, for 30 days. Every other route's TTL is 0 (`CACHE_TTL_SECONDS` in `policy.ts`).
+  - The id lookup is free, so this cache saves latency, not money.
+  - The money is saved by the masks, the caps and the client changes below.
+- Replies with Google content are `Cache-Control: private` (search 1 h, lists 15 min, shelves 30 min, photo redirect 24 h). Only the user's own browser may keep them, never a shared cache or CDN. Everything else is `no-store`.
+- See `docs/photo-cache.md` for photos.
+
+## Client side
+
+- **Results list thumbnails and place panel grid tiles** load only once on screen (`VisiblePhoto`). Chrome's `loading="lazy"` starts 1,250–2,500 px early, which loaded every tile at once.
+- **The photo sorter** classifies only images the page has already shown: the hero and visible tiles. Before, it downloaded every photo of a place, which was about 10 billed photos per panel.
+  - Those images load with CORS so their pixels can be read. How a failed CORS load is handled is decided once per session (`src/lib/photoMode.ts`):
+    - Once a photo has loaded with CORS, a failure is treated as real and not retried, since a retry is another billed call.
+    - If a photo fails with CORS but loads without it, the photo host seems to have stopped sending CORS headers. For the next 10 minutes every photo loads without CORS straight away: one call each, unsorted. Then CORS is tried again, so a passing 503 or 429 turns sorting off for at most 10 minutes.
+    - So a CORS outage costs a second call only for photos that were already loading when it was found, and again at most once per 10 minutes while it lasts.
+    - In a tab left open, three CORS failures in a row (with no CORS success between them) allow the plain retry again, in case the photo host stopped sending CORS headers after the tab opened.
+    - The live check fails if the hero needed the retry, so the outage gets noticed.
+  - A photo (hero or tile) that still fails, for example on a passing 429 or 503 from the proxy, tries again after 30–40 s (spread out so tiles don't retry together), at most twice. Each retry asks the proxy for a fresh redirect (`&retry=<token>`, unique per retry), because a cached one may point at an image URL that has expired, and uses the session's photo mode at the moment it starts. Failed photo calls aren't billed; a retry that works is one more call.
+    - A tile's retry that comes due while it is off screen waits until it is seen again.
+    - The retry URL that worked is remembered for the session, so going back to that photo reuses it instead of the dead first redirect.
+    - Google's photo names expire. If a photo still fails after both retries on a panel open 30 minutes or more, the panel looks the place up once more for fresh names: one Details call, at most once per opening of the place.
+- **Lists and shelves** leave out places Google marks `CLOSED_PERMANENTLY`. `businessStatus` is a Pro field. Shelves no longer filter by rating count, since ratings are Enterprise, and keep Google's POPULARITY order.
+
+## CI
+
+- **Every Playwright spec imports `test` from `e2e/fixtures.ts`.**
+  - It answers every `**/functions/v1/google/**` call from fixtures, including in contexts a test opens itself.
+  - An unmocked path gets a 404. It never reaches the network.
+- **`browsers.yml`** (pull requests, 6 browser setups) runs mocked tests only.
+- **`deploy.yml`:**
+  - Its build job runs the mocked Chrome suite on every push and pull request.
+  - Then `live-google` runs the one real Google test (`e2e/live/google.live.spec.ts`).
+    - It runs against https://app.kovamaps.com, Chrome only, after a deploy of `main`.
+    - It never runs on pull requests and is not retried.
+    - It runs after the deploy, so it reports a broken edge function, key or mask; it doesn't block the release. The function is deployed by hand anyway. A failed run fails the workflow, so GitHub emails the pusher.
+    - Each run makes one free id search, one Place Details call and the hero photo. The hero is two photo calls at most, if the app has to retry it without CORS.
+
+## Testing without Google
+
+- `npm test`: unit tests, including the edge function's handler (`handler.test.ts`), with Google and Postgres faked.
+- `npm run e2e`: browser tests, with every Google route mocked.
+- CI (`browsers.yml`, every pull request) runs the SQL script below on a throwaway Postgres.
+- `npm test` also checks e2e test discovery: the live Google spec is never in `npm run e2e` or `npm run e2e:all`.
+- `bash scripts/test-google-limits-sql.sh`: applies the migration to a throwaway local Postgres. It checks the limits, the once-a-day alert, refunds across UTC midnight, concurrent reservations and refunds, and the grants (roles as on Supabase, with no default privileges).
+
+## Rollout
+
+Apply the migration **before** deploying the function. The new function fails closed: without the migration, every Google route returns 503.
+
+1. `supabase db push`, or run `supabase/migrations/20261128120000_google_proxy_cache_and_limits.sql` in the SQL editor.
+   - Check: `select public.google_take_ip('rollout-check', 120);` returns `true`.
+   - Then `delete from google_counters where bucket like 'ip:rollout-check:%';`.
+2. Optional: set the limits, for example `supabase secrets set GOOGLE_DAILY_BUDGET_USD=20 GOOGLE_IP_DAILY_BUDGET_USD=3`. The defaults apply without this.
+3. `supabase functions deploy google --no-verify-jwt`
+   - **This starts a short outage:** billed Google features (place details, photos, lists) answer 503 from this deploy until step 4 pins the header and the secret reaches every instance (a minute or two). Deploy at a quiet hour. If the header is already known from an earlier probe, set `GOOGLE_IP_HEADER` before this step and re-run the check after.
+4. **Required:** pin the caller-IP header. Until `GOOGLE_IP_HEADER` is set, every billed Google call answers **503** (the free probes below still work), so do this right after the deploy.
+   - Run `bash scripts/check-ip-header.sh <publishable key>`. It costs nothing: each probe asks for a bad photo name, which is refused (400) before any spend.
+     - For each of `cf-connecting-ip`, `x-real-ip`, `x-forwarded-for`, and the header the function says it is using (a custom pinned one, for example), it sends two made-up values. A forged value must not change which header is used, or the bucket. It then compares the `X-Kova-Ip-Bucket` tags the function returns. The tag is a prefix of a keyed hash (HMAC), so it can't be turned back into an address. Probes use IPv4 (`IP_FAMILY=6` for IPv6), so a dual-stack network can't cause a false alarm.
+     - **PASS:** it prints the `supabase secrets set GOOGLE_IP_HEADER=…` line to run.
+     - **FAIL:** it names the headers a caller can forge, or reports that no IP header reaches the function at all. Pin one it didn't list, then run it again.
+     - **ERROR:** a probe didn't get the expected tagged 400. Wrong key, old deploy, or a pinned header that is missing (503).
+   - Run it again from a second network, for example a phone hotspot. The two baseline bucket tags must differ.
+     - If they're the same, the pinned header holds the platform's own address. Pin a different one.
+   - The script was checked against a local server running the real handler. With an ingress that overwrites only `x-real-ip`, it flags `cf-connecting-ip` as forgeable when nothing is pinned, and passes once `GOOGLE_IP_HEADER=x-real-ip` is set.
+5. Check, once the header is pinned:
+   - Open a place on https://app.kovamaps.com. Its panel should show a rating.
+   - `select bucket, count from google_counters where bucket like 'day:%';` shows the spend counted (one place view is 25 for Details plus 7 per photo, so 32 or more), which proves the deployed function reaches the limiter.
+6. Merge the PR. The first `live-google` job confirms the live path.
+
+**To roll back:** redeploy the previous function. The tables can stay.
+**Emergency stop:** `supabase secrets set GOOGLE_DISABLED=1`. Unset it to resume.

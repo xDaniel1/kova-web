@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, test } from './fixtures'
 
 test('iOS favorite roles can move and clear without losing customizations', async ({ page }) => {
   await page.addInitScript(() => {

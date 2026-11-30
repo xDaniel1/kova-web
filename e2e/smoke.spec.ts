@@ -1,7 +1,8 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Page } from './fixtures'
 
-// These hit the real Mapbox, Google (via the Edge Function) and Supabase services on purpose:
-// a broken token, style or API shape should fail the deploy, not surprise a user.
+// These hit the real Mapbox and Supabase services on purpose: a broken token, style or API shape
+// should fail the deploy, not surprise a user. Google is mocked (./fixtures) because every call is
+// billed; the one real Google check is e2e/live/google.live.spec.ts, run after a deploy of main.
 
 test('search suggests places and opens the place panel', async ({ page }) => {
   await page.goto('/')
@@ -14,7 +15,7 @@ test('search suggests places and opens the place panel', async ({ page }) => {
   await expect(page).toHaveURL(/place=40\.74/)
 })
 
-test('a category chip lists rated places', async ({ page }) => {
+test('a category chip lists places', async ({ page }) => {
   await page.goto('/')
   await page.getByRole('button', { name: 'Coffee' }).click()
   await expect(page.locator('.results li').first()).toBeVisible({ timeout: 30_000 })

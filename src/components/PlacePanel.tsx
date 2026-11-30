@@ -1,10 +1,14 @@
 import { roleLabel, type FavoritePatch } from '../lib/favorites'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState, type SyntheticEvent } from 'react'
 import { lookupPlace, photoURL, type PlaceDetails } from '../lib/google'
-import { CATEGORY_LABELS, CATEGORY_ORDER, sortPhotos, type PhotoCategory } from '../lib/photoSorter'
+import { CATEGORY_LABELS, CATEGORY_ORDER, knownCategories, sortLoadedPhoto, type PhotoCategory } from '../lib/photoSorter'
 import type { FavoritePlace, Place } from '../lib/types'
 import { Icon } from './Icon'
 import { PRICE, Stars, openLine } from './Stars'
+import { VisiblePhoto } from './VisiblePhoto'
+
+/** How old a place's details must be before a failing photo makes the panel fetch fresh photo names. */
+export const PHOTO_NAMES_STALE_MS = 30 * 60_000
 
 interface Props {
   place: Place
@@ -28,7 +32,6 @@ export function PlacePanel(p: Props) {
   const [showHours, setShowHours] = useState(false)
   const [editing, setEditing] = useState(false)
   const [photoIndex, setPhotoIndex] = useState(0)
-  const [photoFailed, setPhotoFailed] = useState(false)
   const [photoCats, setPhotoCats] = useState<Map<string, PhotoCategory | null>>(new Map())
   const [photoTab, setPhotoTab] = useState<PhotoCategory | null>(null)
 
@@ -39,7 +42,6 @@ export function PlacePanel(p: Props) {
     setPhotoIndex(0)
     setEditing(false)
     setShowHours(false)
-    setPhotoFailed(false)
     setPhotoCats(new Map())
     setPhotoTab(null)
     if (place.title === 'Dropped pin') {
@@ -48,15 +50,47 @@ export function PlacePanel(p: Props) {
     }
     const controller = new AbortController()
     const timeout = setTimeout(() => controller.abort(), 10000)
-    lookupPlace(place, controller.signal).then((d) => !cancelled && setDetails(d)).catch(() => !cancelled && setDetails(null)).finally(() => clearTimeout(timeout))
+    detailsAt.current = Date.now()
+    namesRefreshed.current = false
+    const refreshes = new AbortController() // a photo-name refresh belongs to this opening only
+    opening.current = { gen: opening.current.gen + 1, refreshes }
+    lookupPlace(place, controller.signal).then((d) => {
+      if (cancelled) return
+      detailsAt.current = Date.now() // the names' age counts from when they arrived
+      setDetails(d)
+    }).catch(() => !cancelled && setDetails(null)).finally(() => clearTimeout(timeout))
     return () => {
       cancelled = true
       clearTimeout(timeout)
       controller.abort()
+      refreshes.abort()
     }
   }, [place])
 
-  useEffect(() => setPhotoFailed(false), [photoIndex])
+  // Google's photo names expire. When a photo has failed and used up its retries on a panel
+  // that has been open a while, fetch the place once more for fresh names (one Details call),
+  // at most once per opening of the place. The browser can't see why an image failed, so the
+  // age of the details stands in for "the names may have expired".
+  const detailsAt = useRef(0)
+  const namesRefreshed = useRef(false)
+  // Each opening of a place (even of the same Place object again) gets its own generation; its
+  // refresh is aborted when the place changes and ignored if another opening has started.
+  const opening = useRef({ gen: 0, refreshes: new AbortController() })
+  const refreshExpiredNames = () => {
+    if (namesRefreshed.current || Date.now() - detailsAt.current < PHOTO_NAMES_STALE_MS) return
+    namesRefreshed.current = true
+    const { gen, refreshes } = opening.current
+    const timeout = setTimeout(() => refreshes.abort(), 10_000) // as the first lookup; the opening's last refresh anyway
+    lookupPlace(place, refreshes.signal).then((fresh) => {
+      if (!fresh || opening.current.gen !== gen) return // the user has moved on
+      detailsAt.current = Date.now()
+      // New names: categories (kept by name) start over, so leave any category tab, and stay on
+      // the same photo when it still exists.
+      setPhotoTab(null)
+      setPhotoIndex((i) => (i < (fresh.photos?.length ?? 0) ? i : 0))
+      setDetails(fresh)
+    }).catch(() => {}).finally(() => clearTimeout(timeout))
+  }
 
   const d = details === 'loading' ? null : details
   const photos = d?.photos ?? []
@@ -64,14 +98,18 @@ export function PlacePanel(p: Props) {
   const address = d?.formattedAddress || place.subtitle
   const hours = d?.currentOpeningHours
 
-  // Sort the photos into Menu / Food & drink / Atmosphere on this device, as iPhone does.
+  // Sort the photos into Menu / Food & drink / Atmosphere on this device, as iPhone does, but
+  // only the ones this page has loaded anyway (hero, grid tiles on screen): no extra downloads.
   useEffect(() => {
-    if (!photos.length) return
-    const controller = new AbortController()
-    void sortPhotos(photos, setPhotoCats, controller.signal)
-    return () => controller.abort()
+    if (photos.length) setPhotoCats(knownCategories(photos))
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [d])
+  const sortWhenLoaded = (name: string) => (e: SyntheticEvent<HTMLImageElement>) => {
+    const img = e.currentTarget
+    void sortLoadedPhoto(name, img).then((c) => {
+      if (c !== undefined) setPhotoCats((m) => (m.get(name) === c ? m : new Map(m).set(name, c)))
+    })
+  }
   const inTab = (c: PhotoCategory) => photos.filter((ph) => photoCats.get(ph.name) === c)
   const menus = inTab('menu')
   const photoTabs = CATEGORY_ORDER.filter((c) => inTab(c).length > 0)
@@ -120,8 +158,11 @@ export function PlacePanel(p: Props) {
         <div className="hero skeleton" />
       ) : photos.length > 0 ? (
         <div className="hero">
-          <img src={photoURL(photos[photoIndex], 800)} alt={name} onError={() => setPhotoFailed(true)} style={photoFailed ? { display: 'none' } : undefined} />
-          {photoFailed && <div className="photo-unavailable"><Icon name="location_on" />Photo unavailable</div>}
+          {/* One VisiblePhoto per hero photo (keyed by it), so its load mode, CORS fallback, timed
+              retries and retry tokens belong to that photo alone and never carry over to the next. */}
+          <VisiblePhoto key={photos[photoIndex].name} eager src={photoURL(photos[photoIndex], 800)} alt={name}
+            crossOrigin="anonymous" onLoad={sortWhenLoaded(photos[photoIndex].name)} onGiveUp={refreshExpiredNames}
+            whenMissing={<div className="photo-unavailable"><Icon name="location_on" />Photo unavailable</div>} />
           {photos.length > 1 && (
             <div className="hero-nav">
               <button aria-label="Previous photo" onClick={() => setPhotoIndex((i) => (i - 1 + photos.length) % photos.length)}><Icon name="chevron_left" /></button>
@@ -238,7 +279,7 @@ export function PlacePanel(p: Props) {
               <div className="menu-shelf">
                 {menus.map((ph, i) => (
                   <button key={ph.name} aria-label={`Menu photo ${i + 1}`} onClick={() => showPhoto(ph)}>
-                    <img src={photoURL(ph, 400)} alt="" loading="lazy" />
+                    <VisiblePhoto key={ph.name} src={photoURL(ph, 200)} crossOrigin="anonymous" onGiveUp={refreshExpiredNames} />
                   </button>
                 ))}
               </div>
@@ -259,7 +300,7 @@ export function PlacePanel(p: Props) {
               <div className="photo-grid">
                 {shownPhotos.slice(0, 9).map((ph) => (
                   <button key={ph.name} onClick={() => showPhoto(ph)}>
-                    <img src={photoURL(ph, 200)} alt="" loading="lazy" />
+                    <VisiblePhoto key={ph.name} src={photoURL(ph, 200)} crossOrigin="anonymous" onLoad={sortWhenLoaded(ph.name)} onGiveUp={refreshExpiredNames} />
                   </button>
                 ))}
               </div>

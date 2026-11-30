@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, test } from './fixtures'
 
 // Venues with no floor plan list and name their places from the map tiles (iOS build 8 parity).
 test('a theme park with no floor plan gets a Browse list with rides and food', async ({ page, isMobile }) => {

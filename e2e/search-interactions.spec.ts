@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, test } from './fixtures'
 
 // Keep the production service worker from bypassing Playwright's network fixtures.
 test.use({ serviceWorkers: 'block' })

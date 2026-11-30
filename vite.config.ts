@@ -43,6 +43,6 @@ export default defineConfig({
   },
   test: {
     // Unit tests live next to the code; e2e/ is Playwright's and must not run under Vitest.
-    include: ['src/**/*.test.ts'],
+    include: ['src/**/*.test.ts', 'supabase/functions/**/*.test.ts', 'scripts/**/*.test.ts'],
   },
 })

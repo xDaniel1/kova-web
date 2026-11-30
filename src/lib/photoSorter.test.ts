@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { categoryOf } from './photoSorter'
+import { categoryOf, sortLoadedPhoto } from './photoSorter'
 
 const probs = (hits: Record<number, number>, classes = 1000) => {
   const p = new Float32Array(classes)
@@ -35,5 +35,20 @@ describe('photo categories', () => {
   it('handles the 1001-class output with a background class first', () => {
     expect(categoryOf(probs({ 922: 0.7 }, 1001))).toBe('menu')
     expect(categoryOf(probs({ 762: 0.7 }, 1001))).toBe('atmosphere')
+  })
+})
+
+describe('sorting loaded photos', () => {
+  const img = (crossOrigin: string | null) => ({ complete: true, naturalWidth: 400, crossOrigin, currentSrc: 'x', src: 'x' }) as unknown as HTMLImageElement
+
+  it('skips a photo loaded without CORS (its pixels can’t be read) without loading the model', async () => {
+    const started = Date.now()
+    expect(await sortLoadedPhoto('places/p/photos/plain', img(null))).toBeUndefined()
+    expect(Date.now() - started).toBeLessThan(50) // no model download or idle wait
+  })
+
+  it('skips an image that hasn’t loaded', async () => {
+    const pending = { complete: false, naturalWidth: 0, crossOrigin: 'anonymous' } as unknown as HTMLImageElement
+    expect(await sortLoadedPhoto('places/p/photos/pending', pending)).toBeUndefined()
   })
 })

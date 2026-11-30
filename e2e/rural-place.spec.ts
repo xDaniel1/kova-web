@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, test } from './fixtures'
 
 test('thin rural details keep useful actions without invented ratings', async ({ page }) => {
   await page.route('**/functions/v1/google/places/search', r => r.fulfill({ json: { places: [] } }))

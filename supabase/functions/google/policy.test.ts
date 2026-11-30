@@ -1,0 +1,102 @@
+import { describe, expect, it } from 'vitest'
+import {
+  CACHE_TTL_SECONDS, DEFAULT_ORIGINS, DETAIL_FIELDS, LIST_FIELDS, SEARCH_ID_FIELDS, allowedOrigins, clientIp,
+  hasEnterpriseFields, ipBucket, isPlaceId, isTimestamp, limitsFrom, searchCacheKey, secondsToUtcMidnight,
+} from './policy'
+
+describe('field masks', () => {
+  it('place lookups are an id-only Text Search', () => {
+    expect(SEARCH_ID_FIELDS).toBe('places.id')
+  })
+  it('lists and shelves stay on Pro fields', () => {
+    expect(hasEnterpriseFields(LIST_FIELDS)).toBe(false)
+    expect(LIST_FIELDS.split(',').sort()).toEqual(
+      ['businessStatus', 'displayName', 'formattedAddress', 'id', 'location', 'photos', 'primaryTypeDisplayName', 'shortFormattedAddress'].map((f) => `places.${f}`),
+    )
+  })
+  it('the guard spots Enterprise and Atmosphere fields', () => {
+    expect(hasEnterpriseFields('places.id,places.rating')).toBe(true)
+    expect(hasEnterpriseFields('places.currentOpeningHours.openNow')).toBe(true)
+    expect(hasEnterpriseFields('reviews')).toBe(true)
+    expect(hasEnterpriseFields(DETAIL_FIELDS)).toBe(true) // details are expected to be Enterprise + Atmosphere
+  })
+  it('details are fetched per place, so no places. prefix', () => {
+    expect(DETAIL_FIELDS).not.toContain('places.')
+  })
+})
+
+describe('cache rules follow Google’s terms', () => {
+  it('only the place id lookup is kept, for at most 30 days', () => {
+    expect(CACHE_TTL_SECONDS.search).toBeLessThanOrEqual(30 * 86_400)
+    expect(CACHE_TTL_SECONDS.photo).toBe(0)
+    expect(CACHE_TTL_SECONDS.list).toBe(0)
+    expect(CACHE_TTL_SECONDS.nearby).toBe(0)
+    expect(CACHE_TTL_SECONDS.transit).toBe(0)
+  })
+  it('search keys ignore case, spacing and sub-11 m jitter', async () => {
+    const a = await searchCacheKey('Joe’s  Pizza', { latitude: 40.730612, longitude: -73.98921 })
+    const b = await searchCacheKey(' joe’s pizza ', { latitude: 40.730598, longitude: -73.989204 })
+    const c = await searchCacheKey('Joe’s Pizza', { latitude: 40.7312, longitude: -73.98921 })
+    const d = await searchCacheKey('Joe’s Pizza', null)
+    expect(a).toMatch(/^[0-9a-f]{64}$/)
+    expect(a).toBe(b)
+    expect(a).not.toBe(c)
+    expect(a).not.toBe(d)
+  })
+})
+
+describe('limits and origins', () => {
+  const env = (vars: Record<string, string>) => (n: string) => vars[n]
+  it('defaults', () => {
+    expect(limitsFrom(env({}))).toEqual({ disabled: false, perIpPerMinute: 120, dailyBudgetMills: 20_000, ipDailyBudgetMills: 3_000 })
+  })
+  it('kill switch and overrides', () => {
+    expect(limitsFrom(env({ GOOGLE_DISABLED: 'true', GOOGLE_IP_PER_MINUTE: '30', GOOGLE_DAILY_BUDGET_USD: '7.5', GOOGLE_IP_DAILY_BUDGET_USD: '0.25' })))
+      .toEqual({ disabled: true, perIpPerMinute: 30, dailyBudgetMills: 7_500, ipDailyBudgetMills: 250 })
+    expect(limitsFrom(env({ GOOGLE_DISABLED: '1' })).disabled).toBe(true)
+    expect(limitsFrom(env({ GOOGLE_DISABLED: '0' })).disabled).toBe(false)
+    expect(limitsFrom(env({ GOOGLE_DAILY_BUDGET_USD: '-5', GOOGLE_IP_PER_MINUTE: 'lots' }))).toMatchObject({ perIpPerMinute: 120, dailyBudgetMills: 20_000 })
+  })
+  it('Retry-After for a daily limit runs to UTC midnight', () => {
+    expect(secondsToUtcMidnight(new Date('2026-11-28T23:00:00Z'))).toBe(3600)
+    expect(secondsToUtcMidnight(new Date('2026-11-28T00:00:00Z'))).toBe(86_400)
+  })
+  it('production allows only the web app; localhost needs an explicit override', () => {
+    expect(allowedOrigins(undefined)).toEqual(DEFAULT_ORIGINS)
+    expect(DEFAULT_ORIGINS.some((o) => o.includes('localhost'))).toBe(false)
+    expect(allowedOrigins('http://localhost:5173, https://app.kovamaps.com')).toEqual(['http://localhost:5173', 'https://app.kovamaps.com'])
+    expect(allowedOrigins('not a url')).toEqual(DEFAULT_ORIGINS)
+  })
+  it('prefers proxy-set IP headers, and never trusts the caller-supplied start of a forwarded chain', () => {
+    // A caller can only prepend to X-Forwarded-For; the last entry is the nearest proxy's.
+    expect(clientIp(new Headers({ 'x-forwarded-for': 'spoofed, 203.0.113.9' }))).toEqual({ ip: '203.0.113.9', source: 'x-forwarded-for (last)' })
+    expect(clientIp(new Headers({ 'x-forwarded-for': 'spoofed, 203.0.113.9', 'x-real-ip': '198.51.100.4' }), 'x-forwarded-for').ip).toBe('203.0.113.9')
+    expect(clientIp(new Headers({ 'cf-connecting-ip': '198.51.100.2' }), 'x-real-ip')).toEqual({ ip: 'unknown', source: 'none' }) // pinned: nothing else counts
+    expect(clientIp(new Headers({ 'cf-connecting-ip': '198.51.100.2', 'x-forwarded-for': '1.2.3.4' })).ip).toBe('198.51.100.2')
+    expect(clientIp(new Headers({ 'x-real-ip': '198.51.100.3', 'x-forwarded-for': '1.2.3.4' })).ip).toBe('198.51.100.3')
+    expect(clientIp(new Headers()).ip).toBe('unknown')
+  })
+  it('buckets IPv6 by /64, IPv4 by address', () => {
+    expect(ipBucket('203.0.113.9')).toBe('203.0.113.9')
+    expect(ipBucket('2001:db8:85a3:12:aaaa:bbbb:cccc:1')).toBe('2001:db8:85a3:12::/64')
+    expect(ipBucket('2001:DB8:85A3:0012:ffff::2')).toBe('2001:db8:85a3:12::/64')
+    expect(ipBucket('2001:db8::1')).toBe('2001:db8:0:0::/64')
+    expect(ipBucket('[2001:db8:1:2::9]')).toBe('2001:db8:1:2::/64')
+    // A port added by a proxy is not part of the address.
+    expect(ipBucket('203.0.113.9:51234')).toBe('203.0.113.9')
+    expect(ipBucket('203.0.113.9:443')).toBe(ipBucket('203.0.113.9:51234'))
+    expect(ipBucket('[2001:db8:1:2::9]:443')).toBe('2001:db8:1:2::/64')
+    expect(ipBucket('::ffff:198.51.100.7')).toBe('198.51.100.7')
+    expect(clientIp(new Headers({ 'x-real-ip': '2001:db8:1:2:3:4:5:6' })).ip).toBe('2001:db8:1:2::/64')
+  })
+  it('transit times are real RFC 3339 timestamps', () => {
+    for (const ok of ['2026-11-28T09:00:00Z', '2026-11-28T09:00:00.000Z', '2028-02-29T23:59:59-05:00', '2026-12-31T00:00:00+14:00']) expect(isTimestamp(ok), ok).toBe(true)
+    for (const bad of ['2026-02-30T09:00:00Z', '2027-02-29T09:00:00Z', '2026-13-01T09:00:00Z', '2026-11-28T24:00:00Z', '2026-11-28T09:60:00Z',
+      '2026-11-28', '2026-11-28T09:00:00', '2026-11-28T09:00:00+25:00', 'soon', 1764320400000]) expect(isTimestamp(bad), String(bad)).toBe(false)
+  })
+  it('accepts only real-looking place ids in URLs', () => {
+    expect(isPlaceId('ChIJOwg_06VPwokRYv534QaPC8g')).toBe(true)
+    expect(isPlaceId('../../v1/places:searchText')).toBe(false)
+    expect(isPlaceId(undefined)).toBe(false)
+  })
+})

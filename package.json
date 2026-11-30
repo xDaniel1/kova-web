@@ -11,7 +11,8 @@
     "test": "vitest run",
     "e2e": "playwright test",
     "audit:us": "node scripts/audit-us.mjs",
-    "e2e:all": "E2E_ALL=1 playwright test"
+    "e2e:all": "E2E_ALL=1 playwright test",
+    "e2e:live": "E2E_LIVE=1 playwright test --project=chrome"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.49.0",

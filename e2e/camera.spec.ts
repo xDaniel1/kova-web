@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Page } from './fixtures'
 
 async function mapOrFallback(page: Page) {
   const map = page.locator('.map.mapboxgl-map, .map.map-failed')
