@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type SyntheticEvent } from 'react'
+import { useEffect, useRef, useState, type ReactNode, type SyntheticEvent } from 'react'
 import { newRetryToken, photoRetryURL } from '../lib/google'
 import { corsPhotoFailed, corsPhotoLoaded, photoCrossOrigin, plainRetryLoaded, retryPhotoWithoutCors } from '../lib/photoMode'
 
@@ -9,16 +9,23 @@ interface Props {
   /** Set when the pixels will be read (the photo sorter). */
   crossOrigin?: 'anonymous'
   onLoad?: (e: SyntheticEvent<HTMLImageElement>) => void
+  /** Load at once, without waiting to be on screen (the place panel's hero). */
+  eager?: boolean
+  /** Shown while the photo can't be loaded (default: an empty slot). */
+  whenMissing?: ReactNode
 }
 
 /**
  * A Google photo that is requested only once its slot is on screen. Each request is a billed
  * Place Photo call, and Chrome's loading="lazy" starts loading 1,250–2,500 px before a slot is
  * visible, which in a short side panel means everything at once. Once shown, it stays.
+ *
+ * All of one photo's load state lives here (CORS mode, the plain fallback, timed retries and
+ * their tokens), so give each photo its own instance (a key) and nothing carries over.
  */
-export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad }: Props) {
+export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad, eager = false, whenMissing }: Props) {
   const slot = useRef<HTMLSpanElement>(null)
-  const [visible, setVisible] = useState(() => typeof IntersectionObserver === 'undefined')
+  const [visible, setVisible] = useState(() => eager || typeof IntersectionObserver === 'undefined')
   // The load mode is decided when the photo first shows, from the session's photo mode
   // (lib/photoMode): plain straight away once the photo host is known to refuse CORS.
   const [cors, setCors] = useState<'anonymous' | undefined>(() => (crossOrigin ? photoCrossOrigin() : undefined))
@@ -81,6 +88,7 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad }: 
     }
   }
 
+  if (missing && whenMissing) return <>{whenMissing}</>
   if (!visible || missing) return <span ref={slot} className={`${className ?? ''} photo-slot`} aria-hidden="true" />
   return <img key={`${attempt}:${cors ?? 'plain'}`} className={className} src={photoRetryURL(src, retryToken)} alt={alt} crossOrigin={cors} onLoad={loaded} onError={failed} />
 }

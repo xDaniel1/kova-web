@@ -88,8 +88,12 @@ export function photoRetryURL(url: string, token: string): string {
  *  retry never matches a redirect cached by an earlier retry of the same photo (whose image URL
  *  may since have expired). */
 export function newRetryToken(): string {
-  return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
+  // A random prefix per page load plus a counter: unique within the page by construction, and
+  // across page loads by the prefix (a day-cached redirect from an earlier visit won't match).
+  return `${RETRY_PREFIX}${(++retryCount).toString(36)}`
 }
+const RETRY_PREFIX = (globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`).replace(/-/g, '').slice(0, 12)
+let retryCount = 0
 
 /** A list or shelf row. Pro fields only: ratings, price and hours are Enterprise and come with
  *  the place panel's own Details call instead. */

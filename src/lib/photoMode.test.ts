@@ -54,9 +54,9 @@ describe('photo retry URLs', () => {
     const { newRetryToken, photoRetryURL } = await import('./google')
     const base = 'https://x.supabase.co/functions/v1/google/places/photo?name=places%2Fp%2Fphotos%2Fq&maxWidth=400'
     expect(photoRetryURL(base, '')).toBe(base)
-    const a = photoRetryURL(base, newRetryToken())
-    const b = photoRetryURL(base, newRetryToken())
-    expect(a).toMatch(/&retry=[0-9a-z]{6,}$/)
-    expect(a).not.toBe(b)
+    // Unique by construction (a per-page prefix and a counter), not by chance.
+    const tokens = Array.from({ length: 10_000 }, () => newRetryToken())
+    expect(new Set(tokens).size).toBe(tokens.length)
+    expect(photoRetryURL(base, tokens[0])).toMatch(/&retry=[0-9a-z]{13,}$/)
   })
 })

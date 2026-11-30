@@ -1,12 +1,11 @@
 import { roleLabel, type FavoritePatch } from '../lib/favorites'
-import { useEffect, useMemo, useState, type SyntheticEvent } from 'react'
-import { lookupPlace, newRetryToken, photoRetryURL, photoURL, type PlaceDetails } from '../lib/google'
+import { useEffect, useState, type SyntheticEvent } from 'react'
+import { lookupPlace, photoURL, type PlaceDetails } from '../lib/google'
 import { CATEGORY_LABELS, CATEGORY_ORDER, knownCategories, sortLoadedPhoto, type PhotoCategory } from '../lib/photoSorter'
 import type { FavoritePlace, Place } from '../lib/types'
 import { Icon } from './Icon'
 import { PRICE, Stars, openLine } from './Stars'
 import { VisiblePhoto } from './VisiblePhoto'
-import { corsPhotoFailed, corsPhotoLoaded, photoCrossOrigin, plainRetryLoaded, retryPhotoWithoutCors } from '../lib/photoMode'
 
 interface Props {
   place: Place
@@ -30,11 +29,6 @@ export function PlacePanel(p: Props) {
   const [showHours, setShowHours] = useState(false)
   const [editing, setEditing] = useState(false)
   const [photoIndex, setPhotoIndex] = useState(0)
-  const [photoFailed, setPhotoFailed] = useState(false)
-  // The hero is loaded with CORS so the sorter can read it; if that load fails, that photo is
-  // loaded once more without, and just isn't sorted. Kept per photo, so moving to the next photo
-  // never loads it in the wrong mode first.
-  const [plainHeroes, setPlainHeroes] = useState<ReadonlySet<string>>(new Set())
   const [photoCats, setPhotoCats] = useState<Map<string, PhotoCategory | null>>(new Map())
   const [photoTab, setPhotoTab] = useState<PhotoCategory | null>(null)
 
@@ -45,8 +39,6 @@ export function PlacePanel(p: Props) {
     setPhotoIndex(0)
     setEditing(false)
     setShowHours(false)
-    setPhotoFailed(false)
-    setPlainHeroes(new Set())
     setPhotoCats(new Map())
     setPhotoTab(null)
     if (place.title === 'Dropped pin') {
@@ -63,43 +55,8 @@ export function PlacePanel(p: Props) {
     }
   }, [place])
 
-  // A hero that fails may only be failing for now (a 429 or 503 while limits reset): it is tried
-  // again after 30–40 s, at most twice, like the photo tiles. Each timed attempt holds its own
-  // retry token (a fresh redirect from the proxy) and the session's photo mode at the moment it
-  // starts. Failed photo calls aren't billed.
-  const [heroAttempt, setHeroAttempt] = useState(0)
-  const [heroRetry, setHeroRetry] = useState<{ token: string; cors: boolean } | null>(null)
-  useEffect(() => {
-    setPhotoFailed(false)
-    setHeroAttempt(0)
-    setHeroRetry(null)
-  }, [photoIndex, place])
-
   const d = details === 'loading' ? null : details
   const photos = d?.photos ?? []
-  // The hero's load mode is fixed when that photo is first shown (lib/photoMode), so a later
-  // change to the session's mode never reloads a hero already on screen.
-  const heroName = photos[photoIndex]?.name
-  // Reads the session's photo mode (module state) during render on purpose, once per hero photo.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  const heroStartsWithCors = useMemo(() => photoCrossOrigin() === 'anonymous', [heroName])
-  useEffect(() => {
-    if (!photoFailed || heroAttempt >= 2) return
-    const t = setTimeout(() => {
-      setHeroAttempt((n) => n + 1)
-      setHeroRetry({ token: newRetryToken(), cors: photoCrossOrigin() === 'anonymous' })
-      setPhotoFailed(false)
-      // The timed retry starts over in the session's mode (CORS unless the host is known to
-      // refuse it), like the tiles: a plain fallback from a passing 503 shouldn't stick to this
-      // photo, or count as the host refusing CORS and switch sorting off for 10 minutes.
-      if (heroName) setPlainHeroes((s) => {
-        const next = new Set(s)
-        next.delete(heroName)
-        return next
-      })
-    }, 30_000 + Math.random() * 10_000) // spread out like the tiles' retries
-    return () => clearTimeout(t)
-  }, [photoFailed, heroAttempt, heroName])
   const name = favorite?.customTitle || d?.displayName?.text || place.title
   const address = d?.formattedAddress || place.subtitle
   const hours = d?.currentOpeningHours
@@ -164,20 +121,11 @@ export function PlacePanel(p: Props) {
         <div className="hero skeleton" />
       ) : photos.length > 0 ? (
         <div className="hero">
-          {(() => {
-            const hero = photos[photoIndex]
-            const cors = (heroRetry ? heroRetry.cors : heroStartsWithCors) && !plainHeroes.has(hero.name)
-            return (
-              <img key={`${hero.name}:${cors ? 'cors' : 'plain'}:${heroAttempt}`} src={photoRetryURL(photoURL(hero, 800), heroRetry?.token ?? "")} alt={name} crossOrigin={cors ? 'anonymous' : undefined}
-                onLoad={cors ? (e) => { corsPhotoLoaded(); sortWhenLoaded(hero.name)(e) } : plainHeroes.has(hero.name) ? plainRetryLoaded : undefined}
-                onError={() => {
-                  if (cors) corsPhotoFailed()
-                  if (cors && retryPhotoWithoutCors()) setPlainHeroes((s) => new Set(s).add(hero.name))
-                  else setPhotoFailed(true)
-                }} style={photoFailed ? { display: 'none' } : undefined} />
-            )
-          })()}
-          {photoFailed && <div className="photo-unavailable"><Icon name="location_on" />Photo unavailable</div>}
+          {/* One VisiblePhoto per hero photo (keyed by it), so its load mode, CORS fallback, timed
+              retries and retry tokens belong to that photo alone and never carry over to the next. */}
+          <VisiblePhoto key={photos[photoIndex].name} eager src={photoURL(photos[photoIndex], 800)} alt={name}
+            crossOrigin="anonymous" onLoad={sortWhenLoaded(photos[photoIndex].name)}
+            whenMissing={<div className="photo-unavailable"><Icon name="location_on" />Photo unavailable</div>} />
           {photos.length > 1 && (
             <div className="hero-nav">
               <button aria-label="Previous photo" onClick={() => setPhotoIndex((i) => (i - 1 + photos.length) % photos.length)}><Icon name="chevron_left" /></button>
