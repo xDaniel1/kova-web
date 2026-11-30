@@ -248,12 +248,75 @@ test('a photo that only loaded on a retry is shown from the URL that worked when
   await expect.poll(() => page.locator('.hero img').evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0), { timeout: 10_000 }).toBe(true)
   await page.getByRole('button', { name: 'Next photo' }).click()
   await expect.poll(() => page.locator('.hero img').evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0), { timeout: 10_000 }).toBe(true)
+  // The retry URL that worked for A, before leaving it.
+  const working = heroCalls.filter((u) => u.searchParams.get('name')!.endsWith('/p0') && u.searchParams.has('retry')).at(-1)!.href
   const before = heroCalls.length
   await page.getByRole('button', { name: 'Previous photo' }).click()
   // Back on A: shown at once from the retry URL that worked, without failing or waiting again.
   await expect.poll(() => page.locator('.hero img').evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0), { timeout: 10_000 }).toBe(true)
   await expect(page.locator('.photo-unavailable')).toHaveCount(0)
+  // Exactly the URL that worked: no new token, no dead base URL. (Chromium may serve it from its
+  // in-memory image cache without any request; any request that is made must be that URL.)
+  expect(await page.locator('.hero img').getAttribute('src')).toBe(working)
   const revisit = heroCalls.slice(before).filter((u) => u.searchParams.get('name')!.endsWith('/p0'))
-  expect(revisit.length).toBeGreaterThan(0)
-  expect(revisit.every((u) => u.searchParams.has('retry'))).toBe(true) // never the dead base URL
+  expect(revisit.every((u) => u.href === working)).toBe(true)
+})
+
+test('a failed tile that has scrolled off screen waits to be seen again before its retry', async ({ page }) => {
+  await page.clock.install()
+  await page.setViewportSize({ width: 1280, height: 600 })
+  await placeWithPhotos(page, 9)
+  let down = true
+  const tileCalls: URL[] = []
+  await page.route('**/functions/v1/google/places/photo?**', (r) => {
+    const url = new URL(r.request().url())
+    if (url.searchParams.get('maxWidth') === '400') tileCalls.push(url)
+    return down ? r.fulfill({ status: 503, body: '' }) : r.fulfill({ contentType: 'image/png', body: PIXEL, headers: { 'Access-Control-Allow-Origin': '*' } })
+  })
+  await page.goto('/?place=40.7484,-73.9857&q=Test%20Cafe')
+  await page.locator('.photo-grid').scrollIntoViewIfNeeded()
+  await expect.poll(() => tileCalls.length, { timeout: 20_000 }).toBeGreaterThan(0)
+  await page.waitForTimeout(500)
+  // The tiles have failed; scroll back up so the grid is off screen, and let their retries come due.
+  await page.locator('.side-panel').evaluate((el) => el.scrollTo({ top: 0 }))
+  down = false
+  const before = tileCalls.length
+  await page.clock.fastForward('00:41')
+  await page.waitForTimeout(500)
+  expect(tileCalls.length).toBe(before) // nothing fetched for tiles nobody can see
+  await page.locator('.photo-grid').scrollIntoViewIfNeeded()
+  await expect.poll(() => tileCalls.length, { timeout: 10_000 }).toBeGreaterThan(before) // retried once seen
+})
+
+test('photos still failing on a panel open 30+ minutes fetch fresh photo names once', async ({ page }) => {
+  await page.clock.install()
+  let lookups = 0
+  await page.route('**/functions/v1/google/places/search', (r) => {
+    lookups++
+    const { query, near } = r.request().postDataJSON()
+    const place = mockDetails(query, near)
+    place.photos = [{ name: `places/${place.id}/photos/v${lookups}`, widthPx: 800, heightPx: 600, authorAttributions: [] }]
+    return r.fulfill({ json: { places: [place] } })
+  })
+  await page.route('**/functions/v1/google/places/photo?**', (r) => {
+    // The first lookup's photo name has expired: every load of it fails. The fresh name works.
+    const expired = new URL(r.request().url()).searchParams.get('name')!.endsWith('/v1')
+    return expired ? r.fulfill({ status: 400, body: '' }) : r.fulfill({ contentType: 'image/png', body: PIXEL, headers: { 'Access-Control-Allow-Origin': '*' } })
+  })
+  await page.goto('/?place=40.7484,-73.9857&q=Test%20Cafe')
+  await expect(page.locator('.photo-unavailable')).toBeVisible({ timeout: 20_000 })
+  expect(lookups).toBe(1)
+  // Well past 30 minutes the hero's two timed retries fail too; then the names are refreshed once.
+  // Each step needs a moment of real time for the retry's load to fail before the next timer.
+  await page.clock.fastForward('31:00')
+  await page.waitForTimeout(1500)
+  await page.clock.fastForward('00:41')
+  await page.waitForTimeout(1500)
+  await page.clock.fastForward('00:41')
+  await page.waitForTimeout(1500)
+  await expect.poll(() => lookups, { timeout: 10_000 }).toBe(2)
+  await expect.poll(() => page.locator('.hero img').evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0), { timeout: 10_000 }).toBe(true)
+  // Bounded: no further lookups for this opening of the place.
+  await page.clock.fastForward('05:00')
+  expect(lookups).toBe(2)
 })

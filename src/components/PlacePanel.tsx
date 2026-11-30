@@ -1,11 +1,14 @@
 import { roleLabel, type FavoritePatch } from '../lib/favorites'
-import { useEffect, useState, type SyntheticEvent } from 'react'
+import { useEffect, useRef, useState, type SyntheticEvent } from 'react'
 import { lookupPlace, photoURL, type PlaceDetails } from '../lib/google'
 import { CATEGORY_LABELS, CATEGORY_ORDER, knownCategories, sortLoadedPhoto, type PhotoCategory } from '../lib/photoSorter'
 import type { FavoritePlace, Place } from '../lib/types'
 import { Icon } from './Icon'
 import { PRICE, Stars, openLine } from './Stars'
 import { VisiblePhoto } from './VisiblePhoto'
+
+/** How old a place's details must be before a failing photo makes the panel fetch fresh photo names. */
+export const PHOTO_NAMES_STALE_MS = 30 * 60_000
 
 interface Props {
   place: Place
@@ -47,6 +50,8 @@ export function PlacePanel(p: Props) {
     }
     const controller = new AbortController()
     const timeout = setTimeout(() => controller.abort(), 10000)
+    detailsAt.current = Date.now()
+    namesRefreshed.current = false
     lookupPlace(place, controller.signal).then((d) => !cancelled && setDetails(d)).catch(() => !cancelled && setDetails(null)).finally(() => clearTimeout(timeout))
     return () => {
       cancelled = true
@@ -54,6 +59,26 @@ export function PlacePanel(p: Props) {
       controller.abort()
     }
   }, [place])
+
+  // Google's photo names expire. When a photo has failed and used up its retries on a panel
+  // that has been open a while, fetch the place once more for fresh names (one Details call),
+  // at most once per opening of the place. The browser can't see why an image failed, so the
+  // age of the details stands in for "the names may have expired".
+  const detailsAt = useRef(0)
+  const namesRefreshed = useRef(false)
+  const currentPlace = useRef(place)
+  currentPlace.current = place
+  const refreshExpiredNames = () => {
+    if (namesRefreshed.current || Date.now() - detailsAt.current < PHOTO_NAMES_STALE_MS) return
+    namesRefreshed.current = true
+    const at = place
+    lookupPlace(at).then((fresh) => {
+      if (!fresh || currentPlace.current !== at) return // the user has moved on to another place
+      detailsAt.current = Date.now()
+      setPhotoIndex(0)
+      setDetails(fresh)
+    }).catch(() => {})
+  }
 
   const d = details === 'loading' ? null : details
   const photos = d?.photos ?? []
@@ -124,7 +149,7 @@ export function PlacePanel(p: Props) {
           {/* One VisiblePhoto per hero photo (keyed by it), so its load mode, CORS fallback, timed
               retries and retry tokens belong to that photo alone and never carry over to the next. */}
           <VisiblePhoto key={photos[photoIndex].name} eager src={photoURL(photos[photoIndex], 800)} alt={name}
-            crossOrigin="anonymous" onLoad={sortWhenLoaded(photos[photoIndex].name)}
+            crossOrigin="anonymous" onLoad={sortWhenLoaded(photos[photoIndex].name)} onGiveUp={refreshExpiredNames}
             whenMissing={<div className="photo-unavailable"><Icon name="location_on" />Photo unavailable</div>} />
           {photos.length > 1 && (
             <div className="hero-nav">
@@ -242,7 +267,7 @@ export function PlacePanel(p: Props) {
               <div className="menu-shelf">
                 {menus.map((ph, i) => (
                   <button key={ph.name} aria-label={`Menu photo ${i + 1}`} onClick={() => showPhoto(ph)}>
-                    <VisiblePhoto src={photoURL(ph, 200)} crossOrigin="anonymous" />
+                    <VisiblePhoto key={ph.name} src={photoURL(ph, 200)} crossOrigin="anonymous" onGiveUp={refreshExpiredNames} />
                   </button>
                 ))}
               </div>
@@ -263,7 +288,7 @@ export function PlacePanel(p: Props) {
               <div className="photo-grid">
                 {shownPhotos.slice(0, 9).map((ph) => (
                   <button key={ph.name} onClick={() => showPhoto(ph)}>
-                    <VisiblePhoto src={photoURL(ph, 200)} crossOrigin="anonymous" onLoad={sortWhenLoaded(ph.name)} />
+                    <VisiblePhoto key={ph.name} src={photoURL(ph, 200)} crossOrigin="anonymous" onLoad={sortWhenLoaded(ph.name)} onGiveUp={refreshExpiredNames} />
                   </button>
                 ))}
               </div>

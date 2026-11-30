@@ -13,6 +13,8 @@ interface Props {
   eager?: boolean
   /** Shown while the photo can't be loaded (default: an empty slot). */
   whenMissing?: ReactNode
+  /** Called once when the photo has failed and used up its timed retries. */
+  onGiveUp?: () => void
 }
 
 /**
@@ -23,7 +25,7 @@ interface Props {
  * All of one photo's load state lives here (CORS mode, the plain fallback, timed retries and
  * their tokens), so give each photo its own instance (a key) and nothing carries over.
  */
-export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad, eager = false, whenMissing }: Props) {
+export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad, eager = false, whenMissing, onGiveUp }: Props) {
   const slot = useRef<HTMLSpanElement>(null)
   const [visible, setVisible] = useState(() => eager || typeof IntersectionObserver === 'undefined')
   // The load mode is decided when the photo first shows, from the session's photo mode
@@ -32,6 +34,8 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad, ea
   const [retried, setRetried] = useState(false)
   const [missing, setMissing] = useState(false)
   const [attempt, setAttempt] = useState(0)
+  const [retryDue, setRetryDue] = useState(false)
+  const [onScreen, setOnScreen] = useState(eager)
   // Starts from the retry URL that last worked for this photo, if one did (lib/google).
   const [retryToken, setRetryToken] = useState(() => workingRetryToken(src))
   // A new URL (a refreshed result for the same place) gets a fresh try, even after a failure.
@@ -41,6 +45,7 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad, ea
     setMissing(false)
     setRetried(false)
     setAttempt(0)
+    setRetryDue(false)
     setRetryToken(workingRetryToken(src))
     setCors(crossOrigin ? photoCrossOrigin() : undefined)
   }
@@ -60,18 +65,35 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad, ea
 
   // A failure may be temporary (a 429 or 503 while limits reset or during rollout): try again
   // after 30–40 s, at most twice, each time with a fresh redirect (newRetryToken) and the
-  // session's photo mode at that moment. Failed photo calls aren't billed.
+  // session's photo mode at that moment. A retry that comes due while the photo is off screen
+  // waits until it's back on screen: a photo nobody is looking at isn't fetched (each retry
+  // that works is a billed call). Failed photo calls aren't billed.
   useEffect(() => {
     if (!missing || attempt >= 2) return
-    const t = setTimeout(() => {
-      setAttempt((n) => n + 1)
-      setRetryToken(newRetryToken())
-      setRetried(false)
-      setCors(crossOrigin ? photoCrossOrigin() : undefined)
-      setMissing(false)
-    }, 30_000 + Math.random() * 10_000) // spread out, so a panel of tiles doesn't retry at once
+    const t = setTimeout(() => setRetryDue(true), 30_000 + Math.random() * 10_000) // spread out
     return () => clearTimeout(t)
-  }, [missing, attempt, crossOrigin])
+  }, [missing, attempt])
+  useEffect(() => {
+    if (!missing || eager || !slot.current) return
+    const observer = new IntersectionObserver((entries) => setOnScreen(entries.some((e) => e.isIntersecting)), { rootMargin: '64px' })
+    observer.observe(slot.current)
+    return () => observer.disconnect()
+  }, [missing, eager])
+  useEffect(() => {
+    if (!missing || !retryDue || !onScreen) return
+    setRetryDue(false)
+    setAttempt((n) => n + 1)
+    setRetryToken(newRetryToken())
+    setRetried(false)
+    setCors(crossOrigin ? photoCrossOrigin() : undefined)
+    setMissing(false)
+  }, [missing, retryDue, onScreen, crossOrigin])
+  // Out of retries: let the owner react (the place panel may refresh expired photo names).
+  const gaveUp = missing && attempt >= 2
+  useEffect(() => {
+    if (gaveUp) onGiveUp?.()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [gaveUp])
 
   const loaded = (e: SyntheticEvent<HTMLImageElement>) => {
     if (retryToken) rememberWorkingRetry(src, retryToken)
@@ -90,7 +112,7 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad, ea
     }
   }
 
-  if (missing && whenMissing) return <>{whenMissing}</>
+  if (missing && whenMissing) return <><span ref={slot} aria-hidden="true" />{whenMissing}</>
   if (!visible || missing) return <span ref={slot} className={`${className ?? ''} photo-slot`} aria-hidden="true" />
   return <img key={`${attempt}:${cors ?? 'plain'}`} className={className} src={photoRetryURL(src, retryToken)} alt={alt} crossOrigin={cors} onLoad={loaded} onError={failed} />
 }
