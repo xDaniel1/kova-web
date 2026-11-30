@@ -23,12 +23,14 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad }: 
   const [cors, setCors] = useState<'anonymous' | undefined>(() => (crossOrigin ? photoCrossOrigin() : undefined))
   const [retried, setRetried] = useState(false)
   const [missing, setMissing] = useState(false)
+  const [attempt, setAttempt] = useState(0)
   // A new URL (a refreshed result for the same place) gets a fresh try, even after a failure.
   const [shownSrc, setShownSrc] = useState(src)
   if (shownSrc !== src) {
     setShownSrc(src)
     setMissing(false)
     setRetried(false)
+    setAttempt(0)
     setCors(crossOrigin ? photoCrossOrigin() : undefined)
   }
 
@@ -44,6 +46,19 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad }: 
     observer.observe(slot.current)
     return () => observer.disconnect()
   }, [visible, crossOrigin])
+
+  // A failure may be temporary (a 429 or 503 while limits reset or during rollout): try the same
+  // URL again after 30 s, at most twice. Failed photo calls aren't billed.
+  useEffect(() => {
+    if (!missing || attempt >= 2) return
+    const t = setTimeout(() => {
+      setAttempt((n) => n + 1)
+      setRetried(false)
+      setCors(crossOrigin ? photoCrossOrigin() : undefined)
+      setMissing(false)
+    }, 30_000)
+    return () => clearTimeout(t)
+  }, [missing, attempt, crossOrigin])
 
   const loaded = (e: SyntheticEvent<HTMLImageElement>) => {
     if (cors) corsPhotoLoaded()
@@ -62,5 +77,5 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad }: 
   }
 
   if (!visible || missing) return <span ref={slot} className={`${className ?? ''} photo-slot`} aria-hidden="true" />
-  return <img key={cors ?? 'plain'} className={className} src={src} alt={alt} crossOrigin={cors} onLoad={loaded} onError={failed} />
+  return <img key={`${attempt}:${cors ?? 'plain'}`} className={className} src={src} alt={alt} crossOrigin={cors} onLoad={loaded} onError={failed} />
 }

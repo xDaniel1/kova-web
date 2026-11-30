@@ -133,6 +133,24 @@ describe('place lookup', () => {
     expect(g.calls).toHaveLength(calls)
   })
 
+  it('nothing is held while Text Search runs; Details reserves on the day it is made', async () => {
+    const store = new MemoryStore()
+    const held: number[] = []
+    const g = fakeGoogle((url) => {
+      if (url.endsWith('places:searchText')) {
+        held.push(store.daily)
+        store.day = '20261129' // the search answers after UTC midnight
+        return { body: { places: [{ id: PLACE_ID }] } }
+      }
+      return { body: details(PLACE_ID) }
+    })
+    const res = await createHandler({ config: config(), store, fetch: g.f })(search())
+    expect(res.status).toBe(200)
+    expect(held).toEqual([0])
+    expect(store.daily).toBe(COST_MILLS.details)
+    expect(store.releases).toEqual(['20261128']) // only the pre-search check, given back
+  })
+
   it('a search error gives back the Details reservation taken before it', async () => {
     const store = new MemoryStore()
     const g = fakeGoogle(() => ({ status: 500, body: { error: { status: 'INTERNAL' } } }))
