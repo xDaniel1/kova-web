@@ -527,3 +527,5 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outlin
    .result-thumb sizes itself; in the grid and menu shelf it fills its fixed-ratio button. */
 .photo-slot { display: block; background: var(--surface-2); }
 .photo-grid .photo-slot, .menu-shelf .photo-slot { width: 100%; height: 100%; }
+/* Lets a missing photo's fallback (the hero's "Photo unavailable") be watched for visibility. */
+.photo-missing-probe { position: absolute; inset: 0; pointer-events: none; }

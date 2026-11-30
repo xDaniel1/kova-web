@@ -74,11 +74,12 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad, ea
     return () => clearTimeout(t)
   }, [missing, attempt])
   useEffect(() => {
-    if (!missing || eager || !slot.current) return
+    // Also for the eager hero: its first load doesn't wait, but a retry does wait until it's seen.
+    if (!missing || !slot.current) return
     const observer = new IntersectionObserver((entries) => setOnScreen(entries.some((e) => e.isIntersecting)), { rootMargin: '64px' })
     observer.observe(slot.current)
     return () => observer.disconnect()
-  }, [missing, eager])
+  }, [missing])
   useEffect(() => {
     if (!missing || !retryDue || !onScreen) return
     setRetryDue(false)
@@ -112,7 +113,8 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad, ea
     }
   }
 
-  if (missing && whenMissing) return <><span ref={slot} aria-hidden="true" />{whenMissing}</>
+  // The probe covers the fallback's box, so the observer can tell whether it's on screen.
+  if (missing && whenMissing) return <><span ref={slot} className="photo-missing-probe" aria-hidden="true" />{whenMissing}</>
   if (!visible || missing) return <span ref={slot} className={`${className ?? ''} photo-slot`} aria-hidden="true" />
   return <img key={`${attempt}:${cors ?? 'plain'}`} className={className} src={photoRetryURL(src, retryToken)} alt={alt} crossOrigin={cors} onLoad={loaded} onError={failed} />
 }

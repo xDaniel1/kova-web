@@ -52,11 +52,14 @@ export function PlacePanel(p: Props) {
     const timeout = setTimeout(() => controller.abort(), 10000)
     detailsAt.current = Date.now()
     namesRefreshed.current = false
+    const refreshes = new AbortController() // a photo-name refresh belongs to this opening only
+    opening.current = { gen: opening.current.gen + 1, refreshes }
     lookupPlace(place, controller.signal).then((d) => !cancelled && setDetails(d)).catch(() => !cancelled && setDetails(null)).finally(() => clearTimeout(timeout))
     return () => {
       cancelled = true
       clearTimeout(timeout)
       controller.abort()
+      refreshes.abort()
     }
   }, [place])
 
@@ -66,14 +69,15 @@ export function PlacePanel(p: Props) {
   // age of the details stands in for "the names may have expired".
   const detailsAt = useRef(0)
   const namesRefreshed = useRef(false)
-  const currentPlace = useRef(place)
-  currentPlace.current = place
+  // Each opening of a place (even of the same Place object again) gets its own generation; its
+  // refresh is aborted when the place changes and ignored if another opening has started.
+  const opening = useRef({ gen: 0, refreshes: new AbortController() })
   const refreshExpiredNames = () => {
     if (namesRefreshed.current || Date.now() - detailsAt.current < PHOTO_NAMES_STALE_MS) return
     namesRefreshed.current = true
-    const at = place
-    lookupPlace(at).then((fresh) => {
-      if (!fresh || currentPlace.current !== at) return // the user has moved on to another place
+    const { gen, refreshes } = opening.current
+    lookupPlace(place, refreshes.signal).then((fresh) => {
+      if (!fresh || opening.current.gen !== gen) return // the user has moved on
       detailsAt.current = Date.now()
       setPhotoIndex(0)
       setDetails(fresh)
