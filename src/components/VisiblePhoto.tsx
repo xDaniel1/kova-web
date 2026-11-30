@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode, type SyntheticEvent } from 'react'
-import { newRetryToken, photoRetryURL } from '../lib/google'
+import { newRetryToken, photoRetryURL, rememberWorkingRetry, workingRetryToken } from '../lib/google'
 import { corsPhotoFailed, corsPhotoLoaded, photoCrossOrigin, plainRetryLoaded, retryPhotoWithoutCors } from '../lib/photoMode'
 
 interface Props {
@@ -32,7 +32,8 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad, ea
   const [retried, setRetried] = useState(false)
   const [missing, setMissing] = useState(false)
   const [attempt, setAttempt] = useState(0)
-  const [retryToken, setRetryToken] = useState('')
+  // Starts from the retry URL that last worked for this photo, if one did (lib/google).
+  const [retryToken, setRetryToken] = useState(() => workingRetryToken(src))
   // A new URL (a refreshed result for the same place) gets a fresh try, even after a failure.
   const [shownSrc, setShownSrc] = useState(src)
   if (shownSrc !== src) {
@@ -40,7 +41,7 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad, ea
     setMissing(false)
     setRetried(false)
     setAttempt(0)
-    setRetryToken('')
+    setRetryToken(workingRetryToken(src))
     setCors(crossOrigin ? photoCrossOrigin() : undefined)
   }
 
@@ -73,6 +74,7 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad, ea
   }, [missing, attempt, crossOrigin])
 
   const loaded = (e: SyntheticEvent<HTMLImageElement>) => {
+    if (retryToken) rememberWorkingRetry(src, retryToken)
     if (cors) corsPhotoLoaded()
     else if (retried) plainRetryLoaded()
     onLoad?.(e)

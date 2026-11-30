@@ -92,6 +92,18 @@ export function newRetryToken(): string {
   // across page loads by the prefix (a day-cached redirect from an earlier visit won't match).
   return `${RETRY_PREFIX}${(++retryCount).toString(36)}`
 }
+// The retry URL that last worked for a photo, this session. A photo that only loaded on a retry
+// (its first redirect, cached for a day, points at an expired image) is shown again from the URL
+// that worked, rather than from the dead one, when the user comes back to it.
+const workingRetries = new Map<string, string>()
+export function rememberWorkingRetry(url: string, token: string): void {
+  workingRetries.delete(url)
+  workingRetries.set(url, token)
+  if (workingRetries.size > 500) workingRetries.delete(workingRetries.keys().next().value!)
+}
+export function workingRetryToken(url: string): string {
+  return workingRetries.get(url) ?? ''
+}
 const RETRY_PREFIX = (globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`).replace(/-/g, '').slice(0, 12)
 let retryCount = 0
 

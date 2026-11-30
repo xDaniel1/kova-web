@@ -195,6 +195,9 @@ test('after a hero recovers on a timed retry, the next photo starts fresh: its b
   const before = heroCalls.length
   await page.getByRole('button', { name: 'Next photo' }).click()
   await expect.poll(() => heroCalls.length).toBeGreaterThan(before)
+  // Let B finish loading (and any late re-render happen) before counting its requests.
+  await expect.poll(() => page.locator('.hero img').evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0), { timeout: 10_000 }).toBe(true)
+  await page.waitForTimeout(500)
   const next = heroCalls.slice(before)
   expect(next).toHaveLength(1) // one request for the new photo, not a retry-URL load and then another
   expect(next[0].url.searchParams.get('name')).toMatch(/\/p1$/)
@@ -224,4 +227,33 @@ test('returning to a photo that once fell back to plain does not renew plain mod
   await expect(page.locator('.hero img')).toHaveAttribute('crossorigin', 'anonymous') // A starts over in CORS
   await page.getByRole('button', { name: 'Next photo' }).click()
   await expect(page.locator('.hero img')).toHaveAttribute('crossorigin', 'anonymous') // and the session stays in CORS
+})
+
+test('a photo that only loaded on a retry is shown from the URL that worked when revisited', async ({ page }) => {
+  await page.clock.install()
+  await placeWithPhotos(page, 2)
+  const heroCalls: URL[] = []
+  await page.route('**/functions/v1/google/places/photo?**', (r) => {
+    const url = new URL(r.request().url())
+    if (url.searchParams.get('maxWidth') === '800') heroCalls.push(url)
+    // Photo A's base URL stands for a day-cached redirect to an image that has expired: it
+    // always fails. A retry URL (a fresh redirect) works, as does photo B.
+    const isA = url.searchParams.get('name')!.endsWith('/p0')
+    if (isA && !url.searchParams.has('retry')) return r.fulfill({ status: 404, body: '' })
+    return r.fulfill({ contentType: 'image/png', body: PIXEL, headers: { 'Access-Control-Allow-Origin': '*' } })
+  })
+  await page.goto('/?place=40.7484,-73.9857&q=Test%20Cafe')
+  await expect(page.locator('.photo-unavailable')).toBeVisible({ timeout: 20_000 })
+  await page.clock.fastForward('00:41') // A recovers on its timed retry
+  await expect.poll(() => page.locator('.hero img').evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0), { timeout: 10_000 }).toBe(true)
+  await page.getByRole('button', { name: 'Next photo' }).click()
+  await expect.poll(() => page.locator('.hero img').evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0), { timeout: 10_000 }).toBe(true)
+  const before = heroCalls.length
+  await page.getByRole('button', { name: 'Previous photo' }).click()
+  // Back on A: shown at once from the retry URL that worked, without failing or waiting again.
+  await expect.poll(() => page.locator('.hero img').evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0), { timeout: 10_000 }).toBe(true)
+  await expect(page.locator('.photo-unavailable')).toHaveCount(0)
+  const revisit = heroCalls.slice(before).filter((u) => u.searchParams.get('name')!.endsWith('/p0'))
+  expect(revisit.length).toBeGreaterThan(0)
+  expect(revisit.every((u) => u.searchParams.has('retry'))).toBe(true) // never the dead base URL
 })
