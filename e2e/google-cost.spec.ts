@@ -115,7 +115,7 @@ test('a hero that fails for a moment (503) comes back, asking the proxy afresh',
   const calls: string[] = []
   await page.route('**/functions/v1/google/places/photo?**', (r) => {
     calls.push(r.request().url())
-    return down ? r.fulfill({ status: 503, body: '' }) : r.fulfill({ contentType: 'image/png', body: PIXEL })
+    return down ? r.fulfill({ status: 503, body: '' }) : r.fulfill({ contentType: 'image/png', body: PIXEL, headers: { 'Access-Control-Allow-Origin': '*' } }) // a working host: only the 503 is under test
   })
   await page.goto('/?place=40.7484,-73.9857&q=Test%20Cafe')
   await expect(page.locator('.photo-unavailable')).toBeVisible({ timeout: 20_000 })
@@ -131,7 +131,7 @@ test('a hero that fails for a moment (503) comes back, asking the proxy afresh',
   expect(calls.filter((u) => !new URL(u).searchParams.has('retry')).length).toBeGreaterThan(0)
 })
 
-test('after a passing 503 on both hero loads, the timed retry uses CORS and sorting stays on', async ({ page }) => {
+test('after a passing 503 on both hero loads, the timed retry uses CORS and the session stays in CORS mode', async ({ page }) => {
   await page.clock.install()
   await placeWithPhotos(page, 2)
   let down = true
