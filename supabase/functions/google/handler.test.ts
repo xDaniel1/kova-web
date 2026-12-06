@@ -1182,4 +1182,39 @@ describe('MTA Bus Time (POST /mta/bus-arrivals)', () => {
     expect(res.status).toBe(502)
     expect(JSON.stringify(await res.json())).not.toContain('mta-secret')
   })
+  it('does not depend on the Google key or the Google kill switch', async () => {
+    const g = busGoogle()
+    const cfg = { ...config({ perIpPerMinute: 100, disabled: true }), googleKey: '', busTimeKey: 'mta-secret' }
+    const handle = createHandler({ config: cfg, store: new MemoryStore(), fetch: g.f, verifyUser })
+    expect((await handle(ask({ line: 'M15+', stopId: '308209' }))).status).toBe(200)
+    expect((await handle(request('/places/details', placeDetails(), mobile()))).status).toBe(503)
+    expect(g.urls).toHaveLength(1)
+  })
+})
+
+describe('Auth lookups need the pinned IP header', () => {
+  it('an unpinned production function makes no cold session lookup, but the anonymous IP probe still answers', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    let lookups = 0
+    const handle = createHandler({
+      config: { ...config(), requirePinnedIp: true, ipHeader: undefined }, store: new MemoryStore(), fetch: anyGoogle().f,
+      verifyUser: async (t: string) => { lookups++; return verifyUser(t) },
+    })
+    const res = await handle(request('/places/details', placeDetails(), mobile({ ...signedIn(), 'x-forwarded-for': '203.0.113.9' })))
+    expect(res.status).toBe(503)
+    expect(lookups).toBe(0)
+    const probe = await handle(request('/places/details', placeDetails(), mobile({ 'x-forwarded-for': '203.0.113.9' })))
+    expect(probe.headers.get('X-Kova-Ip-Source')).toBeTruthy()
+    expect(probe.headers.get('X-Kova-Ip-Bucket')).toMatch(/^[0-9a-f]{12}$/)
+  })
+  it('once pinned, cold lookups go ahead', async () => {
+    let lookups = 0
+    const handle = createHandler({
+      config: { ...config(), requirePinnedIp: true, ipHeader: 'x-real-ip' }, store: new MemoryStore(), fetch: anyGoogle().f,
+      verifyUser: async (t: string) => { lookups++; return verifyUser(t) },
+    })
+    expect((await handle(request('/places/details', placeDetails(), mobile({ ...signedIn(), 'x-real-ip': '203.0.113.9' })))).status).toBe(200)
+    expect(lookups).toBe(1)
+  })
 })

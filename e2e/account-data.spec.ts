@@ -1,3 +1,4 @@
+import type { Route } from '@playwright/test'
 import { expect, test, type Page } from './fixtures'
 
 // Saved places belong to one account: signing out (or switching) never shows the previous
@@ -8,6 +9,11 @@ const USER_A = 'aaaaaaaa-1111-4111-8111-111111111111'
 const b64 = (o: unknown) => Buffer.from(JSON.stringify(o)).toString('base64url')
 const fav = (id: string, title: string) => ({ id, title, subtitle: 'Test', latitude: 40.75, longitude: -73.98 })
 const snap = (title: string) => ({ favorites: [fav(`id-${title}`, title)], recents: [], updatedAt: '2026-12-01T00:00:00.000Z' })
+
+function confirmSnapshot(route: Route) {
+  const { updated_at } = route.request().postDataJSON()
+  return route.fulfill({ status: 200, json: [{ updated_at }] })
+}
 
 async function signedInAs(page: Page, userId: string, extra: Record<string, unknown> = {}) {
   const exp = Math.floor(Date.now() / 1000) + 3600
@@ -22,7 +28,7 @@ async function signedInAs(page: Page, userId: string, extra: Record<string, unkn
     localStorage.setItem(key, value)
     for (const [k, v] of Object.entries(more)) localStorage.setItem(k, JSON.stringify(v))
   }, [`sb-${REF}-auth-token`, JSON.stringify(session), extra] as const)
-  await page.route('**/rest/v1/sync_snapshots**', (r) => r.request().method() === 'GET' ? r.fulfill({ json: [] }) : r.fulfill({ status: 201, json: [] }))
+  await page.route('**/rest/v1/sync_snapshots**', (r) => r.request().method() === 'GET' ? r.fulfill({ json: [] }) : confirmSnapshot(r))
   await page.route('**/rest/v1/traffic_reports**', (r) => r.fulfill({ json: [] }))
   await page.route('**/auth/v1/logout**', (r) => r.fulfill({ status: 204, body: '' }))
 }
@@ -84,7 +90,7 @@ test('places added before the first sync finishes join the account’s server co
       return r.fulfill({ json: { favorites: [fav('id-phone', 'Phone Favourite')], recents: [], updated_at: '2026-12-01T00:00:00.000Z' } })
     }
     pushes.push(r.request().postDataJSON())
-    return r.fulfill({ status: 201, json: [] })
+    return confirmSnapshot(r)
   })
   await page.goto('/')
   await page.getByRole('button', { name: /^Saved/ }).click()
@@ -108,7 +114,7 @@ test('signing out sends an unsynced change first, then removes the account’s c
     if (r.request().method() === 'GET') return r.fulfill({ json: [] })
     if (failPushes) return r.fulfill({ status: 500, json: { message: 'down' } })
     pushes.push(r.request().postDataJSON())
-    return r.fulfill({ status: 201, json: [] })
+    return confirmSnapshot(r)
   })
   await page.goto('/')
   await page.getByRole('button', { name: /^Saved/ }).click()
@@ -131,6 +137,34 @@ test('signing out sends an unsynced change first, then removes the account’s c
   expect(pushes.at(-1)!.favorites.map((f) => f.title)).toEqual(['Unsynced Place'])
   const left = await page.evaluate(() => Object.keys(localStorage).filter((k) => k.includes('.user.')))
   expect(left).toEqual([])
+})
+
+test('a write the server skipped (another device wrote first) is not taken as synced: the change is rebased and sent again', async ({ page }) => {
+  const base = snap('Alpha Secret Place')
+  const pending = { favorites: [...base.favorites, fav('id-new', 'Unsynced Place')], recents: [], updatedAt: '2026-12-04T00:00:00.000Z' }
+  await signedInAs(page, USER_A, {
+    [`kova.snapshot.v2.user.${USER_A}`]: base, [`kova.synced.v2.user.${USER_A}`]: 1,
+    [`kova.pending.v2.user.${USER_A}`]: pending, [`kova.sync-base.v2.user.${USER_A}`]: base,
+  })
+  const phone = { favorites: [...base.favorites, fav('id-phone', 'Phone Place')], recents: [], updated_at: '2026-12-05T00:00:00.000Z' }
+  let phoneWrote = false
+  const writes: { url: string; body: { favorites: { title: string }[] } }[] = []
+  await page.route('**/rest/v1/sync_snapshots**', (r) => {
+    if (r.request().method() === 'GET') return r.fulfill({ json: phoneWrote ? phone : { favorites: base.favorites, recents: [], updated_at: base.updatedAt } })
+    writes.push({ url: r.request().url(), body: r.request().postDataJSON() })
+    if (writes.length === 1) {
+      phoneWrote = true // the phone's newer copy landed first: the conditional update matches no row
+      return r.fulfill({ status: 200, json: [] })
+    }
+    return confirmSnapshot(r)
+  })
+  await page.goto('/')
+  await page.getByRole('button', { name: /^Saved/ }).click()
+  await expect.poll(() => writes.length, { timeout: 15_000 }).toBeGreaterThan(1)
+  expect(decodeURIComponent(writes[0].url)).toContain('updated_at=eq.2026-12-01')
+  expect(writes[1].body.favorites.map((f) => f.title).sort()).toEqual(['Alpha Secret Place', 'Phone Place', 'Unsynced Place'])
+  await expect(page.getByText('Phone Place')).toBeVisible()
+  await expect.poll(() => page.evaluate((k) => localStorage.getItem(k), `kova.pending.v2.user.${USER_A}`)).toBeNull()
 })
 
 test('a signed-in user’s photo requests carry the day’s photo ticket', async ({ page }) => {
@@ -171,7 +205,7 @@ test('if the first merged push fails, sign-out sends the whole merged copy, neve
     if (r.request().method() === 'GET') return r.fulfill({ json: { favorites: [fav('id-phone', 'Phone Favourite')], recents: [], updated_at: '2026-12-01T00:00:00.000Z' } })
     if (failPushes) return r.fulfill({ status: 500, json: { message: 'down' } })
     pushes.push(r.request().postDataJSON())
-    return r.fulfill({ status: 201, json: [] })
+    return confirmSnapshot(r)
   })
   await page.goto('/')
   await page.getByRole('button', { name: /^Saved/ }).click()
@@ -195,7 +229,7 @@ test('a change made just before the first sync never goes out afterwards as a pa
       return r.fulfill({ json: { favorites: [fav('id-phone', 'Phone Favourite')], recents: [], updated_at: '2026-12-01T00:00:00.000Z' } })
     }
     pushes.push(r.request().postDataJSON())
-    return r.fulfill({ status: 201, json: [] })
+    return confirmSnapshot(r)
   })
   await page.goto('/')
   await page.getByRole('button', { name: /^Saved/ }).click()

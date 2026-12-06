@@ -30,6 +30,12 @@ TODAY0="$(P -c "select to_char(now() at time zone 'utc', 'YYYYMMDD');")"
 P -c "insert into google_counters (bucket, count, expires_at, alerted) values ('day:$TODAY0', 600, now() + interval '1 day', true), ('ipday:$(H a):$TODAY0', 250, now() + interval '1 day', false);"
 P -f "$BUCKETS" >/dev/null
 check "today's spend carries over from the old counters" "$(P -c "select string_agg(bucket || '=' || count || '/' || alerted, ',' order by bucket) from google_counters where bucket like 'spend:%';")" "spend:global:$TODAY0=600/true,spend:ip:$(H a):$TODAY0=250/false"
+# The old version keeps spending until it is replaced: re-running the carry adds only the new spend.
+P -c "update google_counters set count = 700 where bucket = 'day:$TODAY0'; update google_counters set count = count + 5 where bucket = 'spend:global:$TODAY0';"
+check "a re-run carries only what the old version spent since" "$(P -c "select google_carry_legacy_spend();"),$(P -c "select count from google_counters where bucket = 'spend:global:$TODAY0';")" "1,705"
+check "  ...and a second re-run carries nothing" "$(P -c "select google_carry_legacy_spend();"),$(P -c "select count from google_counters where bucket = 'spend:global:$TODAY0';")" "0,705"
+P -f "$BUCKETS" >/dev/null 2>&1 || fail "bucket migration is not re-runnable"
+check "  ...even when the migration itself runs again" "$(P -c "select count from google_counters where bucket = 'spend:global:$TODAY0';")" "705"
 P -c "delete from google_counters;"
 P -f "$BUCKETS" >/dev/null 2>&1 || fail "bucket migration is not re-runnable"
 echo "ok - bucket migration applies twice"

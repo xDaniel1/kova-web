@@ -368,8 +368,12 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
     }
 
     if (route) {
-      if (config.limits.disabled) return json({ error: 'Google features are paused' }, 503, h, 0, { 'Retry-After': '3600' })
-      if (!config.googleKey) return json({ error: 'GOOGLE_API_KEY not configured' }, 500, h)
+      // Bus Time is not Google: the Google kill switch and key don't apply to it (it has its own key
+      // check below). It still goes through the caller limits.
+      if (route !== 'bus') {
+        if (config.limits.disabled) return json({ error: 'Google features are paused' }, 503, h, 0, { 'Retry-After': '3600' })
+        if (!config.googleKey) return json({ error: 'GOOGLE_API_KEY not configured' }, 500, h)
+      }
       if (!store || !config.ipKey) {
         console.error('google limits unavailable: SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY missing')
         return unavailable()
@@ -430,6 +434,10 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
         try {
           const known = await verifyUser?.known?.(userBearer)
           if (known === undefined && verifyUser) {
+            // A cold Auth lookup is charged to the caller's network, which is only trustworthy once
+            // the IP header is pinned: unpinned, forged forwarding headers would give every lookup a
+            // fresh bucket. Cached sessions, anonymous calls and the IP probe don't reach here.
+            requirePin()
             const refused = await minute(`ipv:${ipHash}`, config.limits.ipLookupsPerMinute)
             if (refused) return refused
           }
@@ -437,6 +445,7 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
           if (!user) return json({ error: 'invalid session' }, 401, h)
           if (!user.anonymous && user.id) userHash = await hmacHex(config.ipKey, `kova-google-user:${user.id}`)
         } catch (e) {
+          if (e instanceof Refused) return e.response
           console.error('google: session check failed', (e as Error).message)
           return unavailable()
         }

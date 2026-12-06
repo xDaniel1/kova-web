@@ -254,7 +254,9 @@ minute limits apply, and answers are shared between callers for 30 s.
 
   Visits with neither time are dropped; a stop with no buses due is an empty list.
 - **502** when Bus Time is down or answers with something that isn't SIRI; **503** when the server
-  has no MTA key. Either way the app keeps its scheduled times, as it does today without a key.
+  has no MTA key, or when the caller limits can't be checked (also before `GOOGLE_IP_HEADER` is
+  pinned in production). Either way the app keeps its scheduled times, as it does today without a key.
+- Bus Time doesn't depend on Google: `GOOGLE_DISABLED` and a missing `GOOGLE_API_KEY` don't stop it.
 
 ## Limits (summary)
 
@@ -284,7 +286,8 @@ anonymous callers spend from separate buckets, so neither can use up the other's
   Anonymous requests use `GOOGLE_IP_PER_MINUTE` (120). A bearer token that needs a new lookup
   also takes a slot from `GOOGLE_IP_LOOKUPS_PER_MINUTE` (60) before calling Auth. Cached verified
   sessions bypass that lookup quota. Each signed-in user also has `GOOGLE_USER_PER_MINUTE` (120).
-  New sessions on a busy network may see 429 until its lookup quota resets.
+  New sessions on a busy network may see 429 until its lookup quota resets. Until `GOOGLE_IP_HEADER`
+  is pinned in production, a new lookup is refused with 503 (the network can't be trusted yet).
 - **The global cap is checked before every billed call.** Gemini reserves the model's documented
   input ceiling and a provider-enforced output ceiling before it can generate. If Google reports
   usage beyond those limits, the proxy logs an alert and records the discrepancy as spend.

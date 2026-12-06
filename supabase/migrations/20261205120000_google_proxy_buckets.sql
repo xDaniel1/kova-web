@@ -169,24 +169,59 @@ $$;
 
 -- Carry today's spend over from the counters the previous function version used ('day:' and
 -- 'ipday:<ip hash>:' rows; the IP hashes are the same HMACs), so switching versions mid-day doesn't
--- reopen spent budget. Re-running keeps the larger of the two counts.
-insert into public.google_counters (bucket, count, expires_at, alerted)
-select 'spend:global:' || substr(bucket, 5), count, expires_at, alerted
-from public.google_counters where bucket ~ '^day:[0-9]{8}$'
-on conflict (bucket) do update set count = greatest(public.google_counters.count, excluded.count),
-    alerted = public.google_counters.alerted or excluded.alerted;
-insert into public.google_counters (bucket, count, expires_at)
-select 'spend:ip:' || substr(bucket, 7), count, expires_at
-from public.google_counters where bucket ~ '^ipday:[0-9a-f]{64}:[0-9]{8}$'
-on conflict (bucket) do update set count = greatest(public.google_counters.count, excluded.count);
+-- reopen spent budget. The old version keeps counting until every instance has been replaced, so
+-- this is a function, run here and again after the deploy (docs/google-cost.md → Rollout). Each run
+-- adds only what the old version spent since the last run ('carried:<old bucket>' rows remember
+-- how much was carried), so re-running never counts the same spend twice. Returns the number of
+-- old counters that had something new.
+create or replace function public.google_carry_legacy_spend()
+returns integer
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+    r record;
+    v_prev integer;
+    v_delta integer;
+    v_changed integer := 0;
+begin
+    for r in
+        select bucket, count, expires_at, alerted from public.google_counters
+        where bucket ~ '^day:[0-9]{8}$' or bucket ~ '^ipday:[0-9a-f]{64}:[0-9]{8}$'
+        order by bucket
+        for update
+    loop
+        select count into v_prev from public.google_counters where bucket = 'carried:' || r.bucket for update;
+        v_delta := r.count - coalesce(v_prev, 0);
+        continue when v_delta <= 0;
+        insert into public.google_counters as c (bucket, count, expires_at, alerted)
+        values (
+            case when r.bucket like 'day:%' then 'spend:global:' || substr(r.bucket, 5) else 'spend:ip:' || substr(r.bucket, 7) end,
+            v_delta, r.expires_at, r.bucket like 'day:%' and r.alerted
+        )
+        on conflict (bucket) do update set count = least(c.count::bigint + v_delta, 2147483647)::integer,
+            alerted = c.alerted or excluded.alerted;
+        insert into public.google_counters as c (bucket, count, expires_at)
+        values ('carried:' || r.bucket, r.count, r.expires_at)
+        on conflict (bucket) do update set count = excluded.count;
+        v_changed := v_changed + 1;
+    end loop;
+    return v_changed;
+end;
+$$;
+
+select public.google_carry_legacy_spend();
 
 revoke all on function public.google_take_minute(text, integer) from public, anon, authenticated;
 revoke all on function public.google_reserve(text[], integer[], integer, integer) from public, anon, authenticated;
 revoke all on function public.google_release(text[], integer, text) from public, anon, authenticated;
 revoke all on function public.google_fits(text[], integer[], integer) from public, anon, authenticated;
 revoke all on function public.google_charge(text[], integer, text) from public, anon, authenticated;
+revoke all on function public.google_carry_legacy_spend() from public, anon, authenticated;
 grant execute on function public.google_take_minute(text, integer) to service_role;
 grant execute on function public.google_reserve(text[], integer[], integer, integer) to service_role;
 grant execute on function public.google_release(text[], integer, text) to service_role;
 grant execute on function public.google_fits(text[], integer[], integer) to service_role;
 grant execute on function public.google_charge(text[], integer, text) to service_role;
+grant execute on function public.google_carry_legacy_spend() to service_role;

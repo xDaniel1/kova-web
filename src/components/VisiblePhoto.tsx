@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode, type SyntheticEvent } from 'react'
-import { newRetryToken, photoRetryURL, rememberWorkingRetry, workingRetryToken } from '../lib/google'
+import { newRetryToken, photoFirstLoadURL, photoRetryURL, rememberWorkingRetry, workingRetryToken } from '../lib/google'
 import { corsPhotoFailed, corsPhotoLoaded, photoCrossOrigin, plainRetryLoaded, retryPhotoWithoutCors } from '../lib/photoMode'
 
 interface Props {
@@ -28,6 +28,9 @@ interface Props {
 export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad, eager = false, whenMissing, onGiveUp }: Props) {
   const slot = useRef<HTMLSpanElement>(null)
   const [visible, setVisible] = useState(() => eager || typeof IntersectionObserver === 'undefined')
+  /** The first load's URL is settled once the photo is shown, with the photo ticket of that moment
+   *  (lib/google photoFirstLoadURL); a timed retry makes its own. */
+  const loadURL = (show: boolean, token: string) => token ? photoRetryURL(src, token) : show ? photoFirstLoadURL(src) : src
   // The load mode is decided when the photo first shows, from the session's photo mode
   // (lib/photoMode): plain straight away once the photo host is known to refuse CORS.
   const [cors, setCors] = useState<'anonymous' | undefined>(() => (crossOrigin ? photoCrossOrigin() : undefined))
@@ -39,7 +42,7 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad, ea
   // Starts from the retry URL that last worked for this photo, if one did (lib/google).
   const [retry, setRetry] = useState(() => {
     const token = workingRetryToken(src)
-    return { token, url: photoRetryURL(src, token) }
+    return { token, url: loadURL(visible, token) }
   })
   // A new URL (a refreshed result for the same place) gets a fresh try, even after a failure.
   const [shownSrc, setShownSrc] = useState(src)
@@ -50,7 +53,7 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad, ea
     setAttempt(0)
     setRetryDue(false)
     const token = workingRetryToken(src)
-    setRetry({ token, url: photoRetryURL(src, token) })
+    setRetry({ token, url: loadURL(visible, token) })
     setCors(crossOrigin ? photoCrossOrigin() : undefined)
   }
 
@@ -59,13 +62,14 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad, ea
     const observer = new IntersectionObserver((entries) => {
       if (entries.some((e) => e.isIntersecting)) {
         setCors(crossOrigin ? photoCrossOrigin() : undefined)
+        setRetry((r) => (r.token ? r : { token: '', url: photoFirstLoadURL(src) }))
         setVisible(true)
         observer.disconnect()
       }
     }, { rootMargin: '64px' })
     observer.observe(slot.current)
     return () => observer.disconnect()
-  }, [visible, crossOrigin])
+  }, [visible, crossOrigin, src])
 
   // A failure may be temporary (a 429 or 503 while limits reset or during rollout): try again
   // after 30–40 s, at most twice, each time with a fresh redirect (newRetryToken) and the

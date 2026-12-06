@@ -1,9 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   LEGACY_KEY, QUARANTINE_KEY, claimLegacy, clearImportable, clearPending, commitTo, discardQuarantine, forgetUser, importable, loadLocal, loadPending,
-  localKey, mergeImport, quarantined, reconcile, saveLocal, savePending, verifyQuarantine, visibleSnapshot, type Snapshot,
+  localKey, mergeImport, pushRemote, quarantined, rebasePending, reconcile, saveLocal, savePending, saveServerBase, loadServerBase, SyncConflict,
+  verifyQuarantine, visibleSnapshot, type Snapshot,
 } from './sync'
-import { tidiedAuthURL } from './supabase'
+import { supabase, tidiedAuthURL } from './supabase'
 
 const empty = (updatedAt: string): Snapshot => ({ favorites: [], recents: [], updatedAt })
 const fav = (id: string, latitude = 40, longitude = -73) => ({ id, title: id, subtitle: '', latitude, longitude })
@@ -128,7 +129,12 @@ describe('owner and places change together', () => {
     expect(commitTo(state, 'user-a', () => ({ favorites: [] }), '2026-12-01T00:00:00Z')).toBe(state)
     const next = commitTo(state, 'user-b', (s) => ({ favorites: [...s.favorites, fav('c', 45)] }), '2026-12-01T00:00:00Z')
     expect(next.snap.favorites.map((f) => f.id)).toEqual(['b', 'c'])
-    expect(next.snap.updatedAt).toBe('2026-12-01T00:00:00Z')
+    expect(next.snap.updatedAt).toBe('2026-12-01T00:00:00.000Z')
+  })
+  it('a change always moves the snapshot time forward, even with a clock behind the stored copy', () => {
+    const state = { owner: 'user-a', snap: withFav('a', '2026-12-05T00:00:00.000Z') }
+    const next = commitTo(state, 'user-a', () => ({ favorites: [] }), '2026-12-01T00:00:00Z')
+    expect(next.snap.updatedAt).toBe('2026-12-05T00:00:00.001Z')
   })
 })
 
@@ -217,5 +223,85 @@ describe('the first reconcile of a session (hydrate)', () => {
     expect(wasSynced('u2')).toBe(false)
     forgetUser('u1')
     expect(wasSynced('u1')).toBe(false)
+  })
+})
+
+describe('rebasing pending changes onto a newer server copy', () => {
+  const base: Snapshot = { favorites: [fav('a'), fav('b')], recents: [], updatedAt: '2026-12-01T00:00:00.000Z' }
+  it('keeps another device’s additions and deletions, and applies ours', () => {
+    const local: Snapshot = { favorites: [fav('a'), fav('b'), fav('mine', 44)], recents: [], updatedAt: '2026-12-02T00:00:00.000Z' }
+    const remote: Snapshot = { favorites: [fav('b'), fav('phone', 45)], recents: [], updatedAt: '2026-12-03T00:00:00.000Z' }
+    const out = rebasePending(base, local, remote, '2026-12-02T12:00:00.000Z')
+    expect(out.favorites.map((f) => f.id).sort()).toEqual(['b', 'mine', 'phone'])
+    expect(out.updatedAt).toBe('2026-12-03T00:00:00.001Z')
+  })
+  it('a place we deleted stays deleted; one we edited wins', () => {
+    const local: Snapshot = { favorites: [{ ...fav('b'), title: 'Renamed' }], recents: [], updatedAt: '2026-12-02T00:00:00.000Z' }
+    const remote: Snapshot = { favorites: [fav('a'), fav('b'), fav('phone', 45)], recents: [], updatedAt: '2026-12-03T00:00:00.000Z' }
+    const out = rebasePending(base, local, remote, '2026-12-04T00:00:00.000Z')
+    expect(out.favorites.map((f) => [f.id, f.title])).toEqual([['b', 'Renamed'], ['phone', 'phone']])
+    expect(out.updatedAt).toBe('2026-12-04T00:00:00.000Z')
+  })
+  it('without a recorded base nothing on the server is lost', () => {
+    const local: Snapshot = { favorites: [fav('mine', 44)], recents: [], updatedAt: '2026-12-02T00:00:00.000Z' }
+    const remote: Snapshot = { favorites: [fav('phone', 45)], recents: [], updatedAt: '2026-12-03T00:00:00.000Z' }
+    expect(rebasePending(null, local, remote, '2026-12-04T00:00:00.000Z').favorites.map((f) => f.id).sort()).toEqual(['mine', 'phone'])
+  })
+  it('an unchanged server copy takes the pending copy as is, order included', () => {
+    const local: Snapshot = { favorites: [fav('b'), fav('a')], recents: [], updatedAt: '2026-12-02T00:00:00.000Z' }
+    const remote = { ...base, updatedAt: '2026-12-01T00:00:00+00:00' }
+    expect(rebasePending(base, local, remote, '2026-12-02T00:00:01.000Z').favorites.map((f) => f.id)).toEqual(['b', 'a'])
+  })
+  it('the server base is per account and leaves with sign-out', () => {
+    saveServerBase('user-a', base)
+    expect(loadServerBase('user-b')).toBeNull()
+    forgetUser('user-a')
+    expect(loadServerBase('user-a')).toBeNull()
+  })
+  it('a pending copy is cleared only by an identical pushed copy', () => {
+    const snap = withFav('a', '2026-12-01T00:00:00.000Z')
+    savePending('user-a', snap)
+    clearPending('user-a', { ...snap, favorites: [fav('other')] })
+    expect(loadPending('user-a')).not.toBeNull()
+    clearPending('user-a', { ...snap })
+    expect(loadPending('user-a')).toBeNull()
+  })
+})
+
+describe('pushRemote', () => {
+  type Call = [string, ...unknown[]]
+  function fakeTable(rows: { updated_at: string }[] | null, error: unknown = null) {
+    const calls: Call[] = []
+    const chain = {
+      upsert: (...a: unknown[]) => (calls.push(['upsert', ...a]), chain),
+      update: (...a: unknown[]) => (calls.push(['update', ...a]), chain),
+      eq: (...a: unknown[]) => (calls.push(['eq', ...a]), chain),
+      select: (...a: unknown[]) => (calls.push(['select', ...a]), Promise.resolve({ data: rows, error })),
+    }
+    vi.spyOn(supabase, 'from').mockReturnValue(chain as never)
+    return calls
+  }
+  const snap = withFav('a', '2026-12-02T00:00:00.000Z')
+  it('updates only the version it reconciled, and accepts the echoed row', async () => {
+    const calls = fakeTable([{ updated_at: '2026-12-02T00:00:00+00:00' }])
+    await pushRemote('user-a', snap, '2026-12-01T00:00:00.123456+00:00')
+    expect(calls.map((c) => c[0])).toEqual(['update', 'eq', 'eq', 'select'])
+    expect(calls[2]).toEqual(['eq', 'updated_at', '2026-12-01T00:00:00.123456+00:00'])
+  })
+  it('a write the database skipped (no row back) is a conflict, not a success', async () => {
+    fakeTable([])
+    await expect(pushRemote('user-a', snap, '2026-12-01T00:00:00Z')).rejects.toBeInstanceOf(SyncConflict)
+  })
+  it('a first write only creates the row; an existing row makes it a conflict', async () => {
+    const calls = fakeTable([])
+    await expect(pushRemote('user-a', snap, null)).rejects.toBeInstanceOf(SyncConflict)
+    expect(calls[0][0]).toBe('upsert')
+    expect(calls[0][2]).toEqual({ ignoreDuplicates: true })
+  })
+  it('a row with another time is a conflict; a database error is passed on', async () => {
+    fakeTable([{ updated_at: '2026-12-09T00:00:00Z' }])
+    await expect(pushRemote('user-a', snap, '2026-12-01T00:00:00Z')).rejects.toBeInstanceOf(SyncConflict)
+    fakeTable(null, { message: 'down' })
+    await expect(pushRemote('user-a', snap, '2026-12-01T00:00:00Z')).rejects.toEqual({ message: 'down' })
   })
 })

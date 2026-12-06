@@ -13,6 +13,15 @@
   - **Content-Security-Policy** in `index.html`: scripts from this origin only (no inline scripts), fixed connect targets (Kova's own Supabase project only), images from named hosts only (Google's photo host, NYC DOT webcams, Kova and Mapbox), no frames or plugins. The page refuses to run inside another site's frame, in both `boot.js` and the app itself. Remote links must be https.
   - **Offline start** keeps icons and fonts: the service worker caches `/boot.js`.
   - Traffic reports keep only whether a report is yours, never other drivers' ids. `client_errors` has length caps, a fixed app list, and reports only as yourself.
+  - **Review round 3 (Sol, 7/10 on `46936c3`):**
+    - **A skipped sync write is never taken as synced.** Each push is a conditional write against the server copy this browser last reconciled (`updated_at` must still match; the first one only creates the row) and must echo back the row it wrote. A write the database skipped (another device wrote first, or the newest-wins trigger refused it) keeps the pending change, fetches the server copy again and applies only this browser's edits on top of it (three-way, against the last reconciled copy), so neither device's places are lost. Each change moves the snapshot time forward even with a clock behind the stored copy. The reconciled copy is kept per account and removed at sign-out.
+    - **Queued pushes check sync is still on** when they start, including the ones sign-out sends.
+    - **Spend carried over at rollout counts the old function's last calls.** `google_carry_legacy_spend()` adds only what the old version spent since its last run, so it can be run again after the deploy (Rollout step 3) without counting anything twice.
+    - **No new Auth lookups until the caller-IP header is pinned** in production (503), so forged forwarding headers can't multiply the per-network lookup quota. The anonymous IP probe still works.
+    - **MTA Bus Time no longer depends on the Google key or `GOOGLE_DISABLED`.**
+    - **The signed-out map position has its own key** (`kova.camera.v2.guest`); the old shared `kova.camera.v1`, which could hold a previous account's location, is deleted unread.
+    - **Photo tickets retry** after a failed fetch (5 s, 15 s, 1 min, then every 5 min, and on reconnect), and a lazy photo picks up the current ticket when it first comes on screen. A photo already loading keeps its URL.
+    - **The service worker never stores the sign-in redirect** (`?code=`), and stores pages without the URL they were fetched from. Cache version `kova-v3` drops copies stored before.
   - **Before deploying:** see `docs/google-cost.md` → Rollout (migrations first, then the function, then the web and app builds; rotate the old keys).
 
 - **Lower Google cost.**

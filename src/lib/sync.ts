@@ -24,6 +24,7 @@ const GUEST_KEY = 'kova.snapshot.v2.guest'
 const userKey = (id: string) => `kova.snapshot.v2.user.${id}`
 const pendingKey = (id: string) => `kova.pending.v2.user.${id}`
 const syncedKey = (id: string) => `kova.synced.v2.user.${id}`
+const serverKey = (id: string) => `kova.sync-base.v2.user.${id}`
 
 export const emptySnapshot = (): Snapshot => ({ favorites: [], recents: [], updatedAt: new Date(0).toISOString() })
 
@@ -113,7 +114,8 @@ export function visibleSnapshot(state: OwnedSnapshot, owner: Owner): Snapshot {
 /** Applies a change made by `who`; a change from an owner that is no longer current is dropped. */
 export function commitTo(state: OwnedSnapshot, who: Owner, update: (s: Snapshot) => Partial<Snapshot>, now: string): OwnedSnapshot {
   if (state.owner !== who) return state
-  return { owner: who, snap: { ...state.snap, ...update(state.snap), updatedAt: now } }
+  const updatedAt = new Date(Math.max(Date.parse(now), Date.parse(state.snap.updatedAt) + 1)).toISOString()
+  return { owner: who, snap: { ...state.snap, ...update(state.snap), updatedAt } }
 }
 
 export function loadLocal(owner: Owner): Snapshot {
@@ -136,13 +138,14 @@ export function savePending(owner: string, snapshot: Snapshot): void {
 /** Clears the pending change once `pushed` is on the server, unless a newer one replaced it. */
 export function clearPending(owner: string, pushed: Snapshot): void {
   const pending = loadPending(owner)
-  if (pending && pending.updatedAt === pushed.updatedAt) write(pendingKey(owner), null)
+  if (pending && JSON.stringify(pending) === JSON.stringify(pushed)) write(pendingKey(owner), null)
 }
 
 /** Removes this account's copy from the device (sign-out). */
 export function forgetUser(owner: string): void {
   write(userKey(owner), null)
   write(pendingKey(owner), null)
+  write(serverKey(owner), null)
   try {
     localStorage.removeItem(syncedKey(owner))
   } catch {
@@ -237,14 +240,48 @@ export async function fetchRemote(userID: string): Promise<Snapshot | null> {
   }
 }
 
-export async function pushRemote(userID: string, snapshot: Snapshot): Promise<void> {
-  const { error } = await supabase.from('sync_snapshots').upsert({
-    user_id: userID,
-    favorites: snapshot.favorites,
-    recents: snapshot.recents,
-    updated_at: snapshot.updatedAt,
-  })
+export function loadServerBase(owner: string): Snapshot | null {
+  return read(serverKey(owner))
+}
+
+export function saveServerBase(owner: string, snapshot: Snapshot | null): void {
+  write(serverKey(owner), snapshot)
+}
+
+function applyEdits<T extends { id: string }>(base: T[], local: T[], remote: T[]): T[] {
+  const before = new Map(base.map((entry) => [entry.id, entry]))
+  const edited = new Map(local.map((entry) => [entry.id, entry]))
+  const same = (a: T | undefined, b: T) => a && Object.entries(b).length === Object.entries(a).length
+    && Object.entries(b).every(([key, value]) => Object.hasOwn(a, key) && Reflect.get(a, key) === value)
+  const next = new Map(remote.map((entry) => [entry.id, entry]))
+  for (const entry of base) if (!edited.has(entry.id)) next.delete(entry.id)
+  for (const entry of local) if (!same(before.get(entry.id), entry)) next.set(entry.id, entry)
+  return [...next.values()]
+}
+
+/** Apply only the pending changes to a newer server copy, preserving other devices' edits. */
+export function rebasePending(base: Snapshot | null, local: Snapshot, remote: Snapshot, now: string): Snapshot {
+  const updatedAt = new Date(Math.max(Date.parse(now), Date.parse(local.updatedAt), Date.parse(remote.updatedAt) + 1)).toISOString()
+  // Nobody else wrote since our last reconcile: the pending copy goes as it is (order included).
+  if (base && Date.parse(base.updatedAt) === Date.parse(remote.updatedAt)) return { favorites: local.favorites, recents: local.recents, updatedAt }
+  const favorites = applyEdits(base?.favorites ?? [], local.favorites, remote.favorites)
+  const recents = applyEdits(base?.recents ?? [], local.recents, remote.recents)
+    .sort((a, b) => Date.parse(b.date) - Date.parse(a.date)).slice(0, 30)
+  return { favorites, recents, updatedAt }
+}
+
+export class SyncConflict extends Error {}
+
+export async function pushRemote(userID: string, snapshot: Snapshot, expected: string | null): Promise<void> {
+  const table = supabase.from('sync_snapshots')
+  const values = { favorites: snapshot.favorites, recents: snapshot.recents, updated_at: snapshot.updatedAt }
+  // Match the version we reconciled. A changed or inserted row is a conflict, never an ACK.
+  const write = expected === null
+    ? table.upsert({ user_id: userID, ...values }, { ignoreDuplicates: true })
+    : table.update(values).eq('user_id', userID).eq('updated_at', expected)
+  const { data, error } = await write.select('updated_at')
   if (error) throw error
+  if (data?.length !== 1 || Date.parse(data[0].updated_at) !== Date.parse(snapshot.updatedAt)) throw new SyncConflict('Server snapshot changed')
 }
 
 /** Merge a local and a remote snapshot: newest wins, mirroring SyncCoordinator.swift. */

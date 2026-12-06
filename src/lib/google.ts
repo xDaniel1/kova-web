@@ -134,40 +134,75 @@ let ticketWanted: string | null = null
 
 const utcDay = () => new Date().toISOString().slice(0, 10).replace(/-/g, '')
 
-/** The ticket for `user` (null: signed out, no ticket). Fetches one when there is none for today;
- *  a failure just leaves photos anonymous. */
-export async function setPhotoTicketUser(user: string | null): Promise<void> {
+/** The ticket for `user` (null: signed out, no ticket). Fetches one when there is none for today.
+ *  Resolves false when that failed (offline, the proxy busy) and is worth retrying: photos stay
+ *  anonymous meanwhile. True when there is nothing more to do (a ticket for today, signed out, or
+ *  the user changed while it ran). */
+export async function setPhotoTicketUser(user: string | null): Promise<boolean> {
   // Another account (or signing out): photo URLs made for the previous one, with its ticket, are
   // never reused. Signing in keeps the ticketless URLs already on screen (no second load).
   if (ticketWanted !== null && user !== ticketWanted) {
     photoURLs.clear()
     workingRetries.clear()
+    firstLoads.clear()
   }
   ticketWanted = user
   if (!user) {
     ticket = null
-    return
+    return true
   }
-  if (ticket?.user === user && ticket.day === utcDay()) return
+  if (ticket?.user === user && ticket.day === utcDay()) return true
   if (ticket?.user !== user) ticket = null
   try {
     const { data: { session } } = await supabase.auth.getSession()
-    if (session?.user.id !== user || ticketWanted !== user) return
+    if (ticketWanted !== user) return true
+    if (session?.user.id !== user) return false
     const headers = { ...baseHeaders(), Authorization: `Bearer ${session.access_token}` }
     const res = await fetch(`${BASE}/photo-ticket`, { method: 'POST', headers, body: '{}' })
-    if (!res.ok) return
+    if (!res.ok) return ticketWanted !== user
     const data = (await res.json()) as { ticket?: unknown; day?: unknown }
     // Only for the user it was asked for, if they are still the one signed in.
-    if (ticketWanted === user && typeof data.ticket === 'string' && /^\d{8}\.[0-9a-f]{64}\.[0-9a-f]{32}$/.test(data.ticket) && typeof data.day === 'string' && data.ticket.startsWith(`${data.day}.`)) {
+    if (ticketWanted !== user) return true
+    if (typeof data.ticket === 'string' && /^\d{8}\.[0-9a-f]{64}\.[0-9a-f]{32}$/.test(data.ticket) && typeof data.day === 'string' && data.ticket.startsWith(`${data.day}.`)) {
       // A new day's ticket replacing yesterday's: URLs made with the old one would load anonymously
       // once it lapses, so photos shown from now on get fresh URLs (one reload per day at most).
-      if (ticket && ticket.value !== data.ticket) photoURLs.clear()
+      if (ticket && ticket.value !== data.ticket) {
+        photoURLs.clear()
+        firstLoads.clear()
+      }
       ticket = { user, value: data.ticket, day: data.day }
+      return true
     }
+    return false
   } catch {
-    // Offline or the proxy is down: photos stay anonymous.
+    // Offline or the proxy is down: photos stay anonymous until a retry gets a ticket.
+    return ticketWanted !== user
   }
 }
+
+/** The URL a photo's first load uses, decided when its slot comes on screen rather than when the
+ *  list was drawn: a lazy photo whose URL was made before the ticket arrived (or with yesterday's)
+ *  loads with the current ticket, so it spends from the user's budget. A URL that some photo has
+ *  already started loading is never changed (that would load, and bill, it twice). */
+export function photoFirstLoadURL(url: string): string {
+  const known = firstLoads.get(url)
+  if (known) return known
+  let next = url
+  const at = url.indexOf('?')
+  if (ticket && at >= 0 && url.slice(0, at) === `${BASE}/places/photo`) {
+    const q = new URLSearchParams(url.slice(at + 1))
+    if (q.get('t') !== ticket.value) {
+      q.set('t', ticket.value)
+      next = `${url.slice(0, at)}?${q}`
+      for (const [key, value] of photoURLs) if (value === url) photoURLs.set(key, next)
+    }
+  }
+  if (firstLoads.size >= 2000) firstLoads.clear()
+  firstLoads.set(url, next)
+  firstLoads.set(next, next)
+  return next
+}
+const firstLoads = new Map<string, string>()
 
 /** For tests: the current photo ticket's value. */
 export function currentPhotoTicket(): string | null {

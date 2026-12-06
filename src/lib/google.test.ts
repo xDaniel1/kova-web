@@ -32,6 +32,34 @@ describe('photo URLs and photo tickets', () => {
     expect(new URL(g.photoURL(photo('one'), 400)).searchParams.get('t')).toBeNull()
   })
 
+  it('a failed ticket fetch reports that it is worth retrying; a later try gets the ticket', async () => {
+    const fetchMock = vi.fn(async () => new Response('busy', { status: 503 }))
+    vi.stubGlobal('fetch', fetchMock)
+    const g = await import('./google')
+    expect(await g.setPhotoTicketUser('user-a')).toBe(false)
+    expect(g.currentPhotoTicket()).toBeNull()
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('offline') }))
+    expect(await g.setPhotoTicketUser('user-a')).toBe(false)
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ ticket: TICKET, day: '20261205' }))))
+    expect(await g.setPhotoTicketUser('user-a')).toBe(true)
+    expect(g.currentPhotoTicket()).toBe(TICKET)
+    expect(await g.setPhotoTicketUser(null)).toBe(true)
+  })
+
+  it('a lazy photo whose URL was made before the ticket loads with the ticket; one already loading keeps its URL', async () => {
+    const g = await import('./google')
+    await g.setPhotoTicketUser(null)
+    const shown = g.photoURL(photo('shown'), 400)
+    expect(g.photoFirstLoadURL(shown)).toBe(shown) // on screen before any ticket
+    const lazy = g.photoURL(photo('lazy'), 400)
+    await g.setPhotoTicketUser('user-a')
+    expect(g.photoFirstLoadURL(shown)).toBe(shown)
+    const first = g.photoFirstLoadURL(lazy)
+    expect(new URL(first).searchParams.get('t')).toBe(TICKET)
+    expect(g.photoURL(photo('lazy'), 400)).toBe(first) // later renders use the same URL
+    expect(g.photoFirstLoadURL(lazy)).toBe(first)
+  })
+
   it('a ticket that arrives after the user changed is not used', async () => {
     let answer: (r: Response) => void = () => {}
     vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>((done) => { answer = done })))

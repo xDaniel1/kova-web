@@ -17,4 +17,11 @@ describe('service worker shell', () => {
     expect(refs).toContain('/boot.js')
     for (const ref of refs) expect(shell, ref).toContain(ref)
   })
+
+  it('never stores the sign-in redirect, and stores pages without their URL', () => {
+    const nav = sw.slice(sw.indexOf("req.mode === 'navigate'"))
+    expect(nav).toMatch(/searchParams\.has\('code'\)/)
+    expect(nav).toMatch(/!authCallback/)
+    expect(nav).toMatch(/c\.put\('\/', new Response\(/)
+  })
 })
