@@ -4,7 +4,9 @@
 
 export const CSP_DIRECTIVES: Record<string, string[]> = {
   'default-src': ["'self'"],
-  'script-src': ["'self'"],
+  // 'wasm-unsafe-eval' lets Mapbox GL's tile worker compile its WebAssembly decoder. It allows
+  // WebAssembly compilation only; JavaScript eval stays blocked.
+  'script-src': ["'self'", "'wasm-unsafe-eval'"],
   // Inline style attributes and the boot <style> in index.html; scripts stay strict.
   'style-src': ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
   'font-src': ["'self'", 'https://fonts.gstatic.com', 'data:'],

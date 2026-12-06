@@ -75,8 +75,21 @@ export async function mockGoogle(context: BrowserContext, { sortPhotos = false }
   if (!sortPhotos) await context.addInitScript(() => Object.defineProperty(navigator, 'connection', { configurable: true, value: { saveData: true } }))
 }
 
-export const test = base.extend<{ sortPhotos: boolean; googleMock: void }>({
+export const test = base.extend<{ sortPhotos: boolean; googleMock: void; cspGuard: void }>({
   sortPhotos: [false, { option: true }],
+  // The built page carries a Content-Security-Policy (scripts/csp.ts). Anything it blocks is
+  // reported by the browser and fails the test, so a new host or inline script is caught here.
+  cspGuard: [async ({ page }, use) => {
+    const violations: string[] = []
+    await page.addInitScript(() => {
+      document.addEventListener('securitypolicyviolation', (e) => console.error(`CSP violation: ${e.violatedDirective} ${e.blockedURI}`))
+    })
+    page.on('console', (m) => {
+      if (/CSP violation|Content Security Policy/.test(m.text())) violations.push(m.text())
+    })
+    await use()
+    expect(violations, 'Content-Security-Policy violations').toEqual([])
+  }, { auto: true }],
   googleMock: [async ({ context, browser, sortPhotos }, use) => {
     await mockGoogle(context, { sortPhotos })
     // Contexts a test opens itself (browser.newContext) are mocked too.
