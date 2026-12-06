@@ -1,0 +1,188 @@
+# Google proxy contract (web, iOS, Android)
+
+Every Google Maps Platform and Gemini call from a Kova client goes through the `google` edge
+function (`supabase/functions/google`). No client ships a Google or Gemini key. This page is the
+contract the clients build against; `docs/google-cost.md` covers prices and limits.
+
+Base URL: `{SUPABASE_URL}/functions/v1/google`
+
+## Headers (every request)
+
+| Header | Value |
+|---|---|
+| `apikey` | The project's anon / publishable key. Required (401 without it). |
+| `Authorization` | `Bearer <user access token>` when signed in, otherwise `Bearer <anon key>` (or leave it out). |
+| `x-kova-install` | A random UUID made once per install and kept (lower-case, `8-4-4-4-12` hex). Optional but expected; an invalid value is a 400. |
+| `x-kova-platform` | `ios`, `android` or `web`. Optional; any other value is a 400. |
+| `Content-Type` | `application/json` on POST. |
+
+- A bearer token that is neither the anon key nor a valid, unexpired user token is a **401**
+  `{"error":"invalid session"}`. Refresh the session and retry, or retry as anonymous.
+- Supabase anonymous-auth users count as anonymous.
+- Browsers must come from an allowed origin (`ALLOWED_ORIGINS`). Mobile clients send no `Origin`.
+- `GET /places/photo` also accepts `apikey` as a query parameter (an `<img>` can't set headers).
+
+## Responses
+
+- Google routes answer with Google's own JSON (status passed through) unless noted.
+- `400` `{"error": "..."}`: the request failed validation. Nothing was billed.
+- `401`: missing/wrong `apikey`, or a bad bearer token. `403`: origin not allowed, or the route
+  needs a signed-in user (`{"error":"sign in required"}`).
+- `429` with `Retry-After`: a rate limit or a daily budget. The body's `error` says which.
+- `502`: Google's reply couldn't be read. `503` with `Retry-After`: Google features are switched
+  off or the limits can't be checked.
+- Replies with Google content are `Cache-Control: private`. Clients may keep them on the device
+  only as long as Google's terms allow (place ids indefinitely, coordinates 30 days, nothing else).
+
+## Routes used by the web app (unchanged)
+
+| Route | Body |
+|---|---|
+| `POST /places/search` | `{ query, near? }` → `{ places: [details] }` |
+| `POST /places/list` | `{ query, center?, radius? }` |
+| `POST /places/nearby` | `{ latitude, longitude, radius?, types }` |
+| `POST /transit` | `{ origin, destination, departureTime?, arrivalTime? }` |
+| `GET /places/photo` | see below |
+| `GET /nyc/cameras` | NYC DOT camera list (no Google spend) |
+
+## Routes for iOS and Android
+
+The bodies are a strict subset of the Google request bodies, so a client mostly swaps the URL and
+the headers. The function **rebuilds** the Google request from the fields listed here; anything
+else in the body is a 400 (unknown fields are refused, not ignored). The field mask goes in the
+body as `fieldMask` (comma-separated, no spaces) and every field in it must be on that route's
+allowlist; the function sends it as `X-Goog-FieldMask`.
+
+Shared shapes:
+
+- `LatLng`: `{ "latitude": -90…90, "longitude": -180…180 }` (numbers).
+- `Circle`: `{ "circle": { "center": LatLng, "radius": 0 < r ≤ 50000 } }`.
+- `Waypoint`: `{ "location": { "latLng": LatLng } }`.
+- `languageCode`: a BCP-47 tag such as `en` or `en-US` (optional).
+- `regionCode`: two letters (optional).
+
+### `POST /places/autocomplete`
+
+```json
+{ "input": "1-200 chars", "locationBias?": Circle, "origin?": LatLng,
+  "sessionToken?": "[A-Za-z0-9_-]{1,64}", "includedPrimaryTypes?": ["cafe"],
+  "includedRegionCodes?": ["us"], "languageCode?": "en", "regionCode?": "us" }
+```
+
+- No `fieldMask`; the function always asks for
+  `suggestions.placePrediction.placeId,suggestions.placePrediction.text,suggestions.placePrediction.structuredFormat,suggestions.placePrediction.types,suggestions.placePrediction.distanceMeters`.
+- Reply: Google's `{ suggestions: [...] }`.
+- Pass the same `sessionToken` to the `POST /places/details` call that ends the session.
+
+### `POST /places/textsearch`
+
+```json
+{ "textQuery": "1-300 chars", "fieldMask": "places.id,places.displayName",
+  "locationBias?": Circle, "maxResultCount?": 1-20, "pageSize?": 1-20,
+  "languageCode?": "en", "regionCode?": "us", "rankPreference?": "RELEVANCE|DISTANCE" }
+```
+
+- `fieldMask` allowlist (each prefixed `places.`): `id`, `name`, `displayName`,
+  `primaryTypeDisplayName`, `primaryType`, `types`, `formattedAddress`, `shortFormattedAddress`,
+  `location`, `photos`, `businessStatus`, `rating`, `userRatingCount`, `priceLevel`,
+  `currentOpeningHours`, `currentOpeningHours.openNow`, `currentOpeningHours.periods`, `googleMapsUri`.
+- `fieldMask: "places.id"` alone is the free id-only search (still rate limited).
+- Reply: Google's `{ places: [...] }`.
+
+### `POST /places/nearbysearch`
+
+```json
+{ "includedTypes?": ["cafe"], "includedPrimaryTypes?": ["cafe"], "fieldMask": "places.id,…",
+  "locationRestriction": Circle, "maxResultCount?": 1-20,
+  "rankPreference?": "POPULARITY|DISTANCE", "languageCode?": "en", "regionCode?": "us" }
+```
+
+- Exactly one of `includedTypes` / `includedPrimaryTypes`, 1–10 types matching `[a-z_]{1,64}`.
+- Same `fieldMask` allowlist as text search.
+
+### `POST /places/details`
+
+```json
+{ "placeId": "ChIJ…", "fieldMask": "id,displayName,…", "languageCode?": "en", "sessionToken?": "…" }
+```
+
+- `fieldMask` allowlist (no prefix): `id`, `name`, `displayName`, `primaryTypeDisplayName`,
+  `primaryType`, `types`, `formattedAddress`, `shortFormattedAddress`, `location`,
+  `internationalPhoneNumber`, `nationalPhoneNumber`, `websiteUri`, `rating`, `userRatingCount`,
+  `priceLevel`, `priceRange`, `businessStatus`, `currentOpeningHours`, `regularOpeningHours`,
+  `photos`, `reviews`, `editorialSummary`, `googleMapsUri`, `paymentOptions`, `goodForChildren`,
+  `restroom`, `outdoorSeating`, `servesVegetarianFood`, `takeout`, `delivery`, `dineIn`.
+- Reply: Google's place object.
+- Enterprise and Atmosphere fields (ratings, hours, phone, reviews, the dining fields) make this an
+  **expensive** call: anonymous callers get only a small daily allowance of those (see Limits).
+
+### `GET /places/photo?name=places/{id}/photos/{ref}&maxWidth=400|800|1600`
+
+- 302 to Google's short-lived image URL (follow the redirect; the image host needs no key).
+- `maxWidth` is clamped to 100–1600. Use a few fixed widths: each width is a separately billed photo.
+
+### `POST /routes`
+
+```json
+{ "origin": Waypoint, "destination": Waypoint, "intermediates?": [Waypoint ×0-10],
+  "travelMode": "DRIVE|WALK|BICYCLE|TRANSIT", "fieldMask": "routes.duration,…",
+  "computeAlternativeRoutes?": bool, "polylineQuality?": "HIGH_QUALITY|OVERVIEW",
+  "languageCode?": "en-US", "units?": "METRIC|IMPERIAL",
+  "routingPreference?": "TRAFFIC_UNAWARE|TRAFFIC_AWARE|TRAFFIC_AWARE_OPTIMAL",
+  "extraComputations?": ["TRAFFIC_ON_POLYLINE"],
+  "routeModifiers?": { "avoidTolls?": bool, "avoidHighways?": bool, "avoidFerries?": bool },
+  "departureTime?": "RFC 3339", "arrivalTime?": "RFC 3339",
+  "transitPreferences?": { "routingPreference?": "LESS_WALKING|FEWER_TRANSFERS",
+                           "allowedTravelModes?": ["BUS","SUBWAY","TRAIN","LIGHT_RAIL","RAIL"] } }
+```
+
+- `routingPreference`, `extraComputations` and `routeModifiers` only with `DRIVE`;
+  `transitPreferences` and `arrivalTime` only with `TRANSIT`; not both times.
+- `fieldMask` allowlist: `routes.duration`, `routes.staticDuration`, `routes.distanceMeters`,
+  `routes.description`, `routes.routeLabels`, `routes.warnings`, `routes.polyline.encodedPolyline`,
+  `routes.legs.duration`, `routes.legs.distanceMeters`, `routes.legs.polyline.encodedPolyline`,
+  `routes.legs.steps.distanceMeters`, `routes.legs.steps.staticDuration`,
+  `routes.legs.steps.polyline.encodedPolyline`, `routes.legs.steps.navigationInstruction`,
+  `routes.legs.steps.travelMode`, `routes.legs.steps.transitDetails`,
+  `routes.travelAdvisory.speedReadingIntervals`, `routes.travelAdvisory.transitFare`.
+- Reply: Google's `{ routes: [...] }`.
+- Traffic-aware driving is an **expensive** call (anonymous allowance applies).
+
+### `POST /gemini` (signed-in users only)
+
+```json
+{ "model": "gemini-3.8-flash",
+  "system_instruction?": { "parts": [{ "text": "…" }] },
+  "contents": [{ "role": "user|model", "parts": [Part, …] }],
+  "tools?": [{ "functionDeclarations": [{ "name": "…", "description": "…", "parameters": {…} }] }],
+  "generationConfig?": { "temperature?": 0-2, "maxOutputTokens?": 1-1024 } }
+```
+
+- `systemInstruction` is accepted as a synonym for `system_instruction`.
+- `model` must be on the allowlist (`GEMINI_MODELS`, default `gemini-3.8-flash`,
+  `gemini-3.5-flash`, `gemini-3.1-flash-lite`). Anything else is a 400.
+- A `Part` is one of `{ "text" }`, `{ "functionCall": { "name", "args" } }` or
+  `{ "functionResponse": { "name", "response" } }`, each optionally with `thoughtSignature`. No
+  files, inline data, URLs, code execution or Google Search tools.
+- Limits: 1–40 contents, 1–20 parts each, 1–32 function declarations, whole body ≤ 128 KB.
+  `maxOutputTokens` above `GEMINI_MAX_OUTPUT_TOKENS` (default 1024) is clamped, not refused.
+- Anonymous callers get **403** `{"error":"sign in required"}`.
+- Reply: Gemini's `generateContent` JSON (status passed through).
+- Clients keep their own model fallback: on a 429/5xx for one model, try the next allowed one.
+
+## Limits (summary)
+
+Spend is reserved at list price before each billed call and released when Google answers with an
+error. Each call must fit **every** bucket that applies to it, per UTC day:
+
+| Bucket | Applies to | Default |
+|---|---|---|
+| Global | everyone | `GOOGLE_DAILY_BUDGET_USD` = 20 |
+| Global, anonymous share | anonymous callers | global × (1 − `GOOGLE_SIGNED_IN_RESERVED_SHARE`), share default 0.4 |
+| Per IP (pinned header, IPv6 /64) | everyone | `GOOGLE_IP_DAILY_BUDGET_USD` = 3 |
+| Per user (JWT `sub`) | signed-in | `GOOGLE_USER_DAILY_BUDGET_USD` = 3 |
+| Per install (`x-kova-install`) | callers sending it | `GOOGLE_INSTALL_DAILY_BUDGET_USD` = 2 |
+| Anonymous expensive, per IP | anonymous, expensive calls | `GOOGLE_ANON_EXPENSIVE_DAILY_USD` = 0.75 |
+
+Plus per-minute request caps: `GOOGLE_IP_PER_MINUTE` (120) per IP and
+`GOOGLE_USER_PER_MINUTE` (60) per signed-in user. `/gemini` is signed-in only.
