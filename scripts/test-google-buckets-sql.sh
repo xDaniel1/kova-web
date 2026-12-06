@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# Checks the bucket migration (per-user/install/IP/global spend) and the client_errors hardening
+# against a throwaway local Postgres (needs initdb, pg_ctl and psql on PATH). Nothing touches the
+# Supabase project. Run: bash scripts/test-google-buckets-sql.sh
+set -euo pipefail
+export LC_ALL=C LANG=C
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BASE="$ROOT/supabase/migrations/20261128120000_google_proxy_cache_and_limits.sql"
+BUCKETS="$ROOT/supabase/migrations/20261205120000_google_proxy_buckets.sql"
+ERRORS="$ROOT/supabase/migrations/20261205130000_client_errors_hardening.sql"
+DIR="$(mktemp -d)"
+PORT="${PGTEST_PORT:-55440}"
+trap 'pg_ctl -D "$DIR/db" stop -m immediate >/dev/null 2>&1 || true; [ -n "${KEEP:-}" ] || rm -rf "$DIR"' EXIT
+initdb -D "$DIR/db" -U postgres -A trust >/dev/null 2>&1
+pg_ctl -D "$DIR/db" -o "-p $PORT -c listen_addresses=127.0.0.1 -c unix_socket_directories=''" -l "$DIR/log" -w start >/dev/null || { cat "$DIR/log"; exit 1; }
+P() { psql -h 127.0.0.1 -p "$PORT" -U postgres -v ON_ERROR_STOP=1 -qAt "$@"; }
+fail() { echo "FAIL: $*"; exit 1; }
+check() { [ "$2" = "$3" ] || fail "$1: expected '$3', got '$2'"; echo "ok - $1"; }
+H() { printf '%s' "$1" | shasum -a 256 | cut -c1-64; } # a 64-hex id, like the function's HMACs
+IP1="ip:$(H a)"; IP2="ip:$(H b)"; U1="user:$(H u1)"; I1="install:$(H i1)"; X1="anonx:$(H a)"
+keys() { local IFS=,; echo "array['$(echo "$*" | sed "s/,/','/g")']"; }
+# google_reserve verdict without the day
+R() { echo "split_part(google_reserve($1), ':', 1)"; }
+spend() { P -c "select coalesce((select count from google_counters where bucket = 'spend:$1:' || to_char(now() at time zone 'utc', 'YYYYMMDD')), 0);"; }
+
+P -c "create role anon; create role authenticated; create role service_role bypassrls; grant usage on schema public to service_role, anon, authenticated;"
+P -f "$BASE" >/dev/null
+P -f "$BUCKETS" >/dev/null
+P -f "$BUCKETS" >/dev/null 2>&1 || fail "bucket migration is not re-runnable"
+echo "ok - bucket migration applies twice"
+TODAY="$(P -c "select to_char(now() at time zone 'utc', 'YYYYMMDD');")"
+
+check "per-minute limit per key" "$(P -c "select string_agg(google_take_minute('$IP1', 2)::text, ',') from generate_series(1,3);")" "true,true,false"
+check "users have their own minute count" "$(P -c "select google_take_minute('$U1', 2)::text;")" "true"
+P -c "select google_take_minute('ip:raw-address', 2);" >/dev/null 2>&1 && fail "take_minute accepted a raw key"
+echo "ok - take_minute refuses a key that isn't kind:hmac"
+
+check "a reservation reports its UTC day" "$(P -c "select google_reserve($(keys global "$IP1"), array[100,50], 10, 100);")" "ok:$TODAY"
+check "  ...and is counted in every bucket" "$(spend global),$(spend "$IP1")" "10,10"
+P -c "delete from google_counters where bucket like 'spend:%';"
+
+# Order: global, anon, ip, user/install, anonx (the handler's order). Budgets: 100, 60, 50, 40.
+B="$(keys global anon "$IP1" "$X1"), array[100,60,50,40]"
+check "the smallest bucket refuses first and names its position (anonx = 4)" \
+  "$(P -c "select concat_ws(',', $(R "$B, 20, 100"), $(R "$B, 20, 100"), $(R "$B, 20, 100"));")" "ok,ok,over4"
+check "  ...and a refused call reserves nothing anywhere" "$(spend global),$(spend anon),$(spend "$IP1"),$(spend "$X1")" "40,40,40,40"
+check "another network's anonx bucket is separate" "$(P -c "select $(R "$(keys global anon "$IP2" "anonx:$(H b)"), array[100,60,50,40], 20, 1000");")" "ok"
+check "the anonymous share stops anonymous callers (anon = 2)" "$(P -c "select $(R "$(keys global anon "ip:$(H c)"), array[100,60,50], 10, 1000");")" "over2"
+check "  ...while a signed-in caller (no anon bucket) still fits" "$(P -c "select $(R "$(keys global "ip:$(H c)" "$U1"), array[100,50,40], 10, 1000");")" "ok"
+P -c "delete from google_counters where bucket like 'spend:%';"
+
+check "the 50% alert is sent once a day" "$(P -c "select concat_ws(',', $(R "$(keys global "$IP1"), array[100,100], 30, 100"), $(R "$(keys global "$IP1"), array[100,100], 30, 100"), $(R "$(keys global "$IP1"), array[100,100], 30, 100"));")" "ok,half,ok"
+P -c "select google_release($(keys global "$IP1"), 30, '$TODAY');" >/dev/null
+check "a release gives spend back to every bucket" "$(spend global),$(spend "$IP1")" "60,60"
+P -c "select google_release($(keys global "$IP1"), 999, '$TODAY');" >/dev/null
+check "a release never goes below zero" "$(spend global),$(spend "$IP1")" "0,0"
+P -c "select google_release($(keys global), 1, 'x; drop table google_counters');" >/dev/null 2>&1 && fail "release accepted a malformed day"
+echo "ok - release refuses a malformed day"
+
+check "fits: 0 when everything fits" "$(P -c "select google_fits($(keys global "$IP1"), array[100,50], 50);")" "0"
+P -c "select google_reserve($(keys global "$IP1"), array[100,50], 40, 100);" >/dev/null
+check "fits: names the first full bucket" "$(P -c "select google_fits($(keys global "$IP1"), array[100,50], 11);")" "2"
+check "fits reserves nothing" "$(spend global)" "40"
+
+for bad in "array['global','global'], array[1,1], 1, 1" "array['global'], array[1,2], 1, 1" "array['ip:x'], array[1], 1, 1" "array['global'], array[1], 0, 1" "array['global'], array[1], 5000, 1" "array[]::text[], array[]::int[], 1, 1"; do
+  P -c "select google_reserve($bad);" >/dev/null 2>&1 && fail "google_reserve accepted ($bad)"
+done
+echo "ok - google_reserve refuses duplicate, mismatched, raw or out-of-range input"
+
+P -c "delete from google_counters where bucket like 'spend:%';"
+# 40 concurrent callers over 8 IPs, 7 mills each, global 175: exactly 25 fit, never more.
+for i in $(seq 1 40); do P -c "select google_reserve(array['global','ip:$(H "c$((i % 8))")'], array[175,1000], 7, 175);" & done > "$DIR/concurrent"; wait
+check "concurrent callers never overshoot the global budget" "$(spend global)" "175"
+check "  ...and exactly 25 got through" "$(grep -c '^ok\|^half' "$DIR/concurrent")" "25"
+
+for f in "google_take_minute('$IP1',1)" "google_reserve(array['global'],array[1],1,1)" "google_release(array['global'],1,'$TODAY')" "google_fits(array['global'],array[1],1)"; do
+  P -c "set role anon; select $f;" >/dev/null 2>&1 && fail "anon can call $f"
+  P -c "set role authenticated; select $f;" >/dev/null 2>&1 && fail "authenticated can call $f"
+done
+echo "ok - only service_role can call the bucket functions"
+
+# ── client_errors ──────────────────────────────────────────────────────────────────────────────
+P <<'SQL' >/dev/null
+create schema auth;
+create table auth.users (id uuid primary key);
+create function auth.uid() returns uuid language sql stable as $$ select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $$;
+grant usage on schema auth to anon, authenticated;
+create function public.is_admin() returns boolean language sql stable as $$ select false $$;
+insert into auth.users values ('11111111-1111-1111-1111-111111111111'), ('22222222-2222-2222-2222-222222222222');
+SQL
+P -f "$ROOT/supabase/client_errors.sql" >/dev/null 2>&1 || true # the reference shape (policies may already exist)
+P -c "drop table public.client_errors cascade;"
+# The table as first created by hand, then the hardening migration on top.
+P <<'SQL' >/dev/null
+create table public.client_errors (
+    id bigint generated always as identity primary key, app text not null default 'web', message text not null,
+    stack text, url text, user_agent text, user_id uuid references auth.users (id) on delete set null,
+    created_at timestamptz not null default now());
+alter table public.client_errors enable row level security;
+create policy "Anyone can file an error report" on public.client_errors for insert to anon, authenticated
+    with check (length(message) <= 2000 and (stack is null or length(stack) <= 8000));
+grant insert on public.client_errors to anon, authenticated;
+insert into public.client_errors (app, message) values ('legacy-app', repeat('x', 3000));
+SQL
+P -f "$ERRORS" >/dev/null
+P -f "$ERRORS" >/dev/null 2>&1 || fail "client_errors migration is not re-runnable"
+echo "ok - client_errors migration applies over old rows, twice"
+AS() { echo "set role $1; select set_config('request.jwt.claim.sub', '$2', false);"; }
+ins() { P -c "$(AS "$1" "$2") insert into public.client_errors ($3) values ($4);" >/dev/null 2>&1; }
+ins anon "" "app, message" "'web', 'boom'" || fail "anon can't file a plain report"
+ins authenticated 11111111-1111-1111-1111-111111111111 "app, message, user_id" "'ios', 'boom', '11111111-1111-1111-1111-111111111111'" || fail "a user can't file as themselves"
+ins authenticated 11111111-1111-1111-1111-111111111111 "app, message, user_id" "'web', 'boom', null" || fail "a user can't file without an id"
+echo "ok - reports as yourself (or nobody) are accepted"
+ins authenticated 11111111-1111-1111-1111-111111111111 "app, message, user_id" "'web', 'boom', '22222222-2222-2222-2222-222222222222'" && fail "a user filed as someone else"
+ins anon "" "app, message, user_id" "'web', 'boom', '11111111-1111-1111-1111-111111111111'" && fail "anon filed as a user"
+ins anon "" "app, message" "'evil', 'boom'" && fail "an unknown app was accepted"
+ins anon "" "app, message" "'web', ''" && fail "an empty message was accepted"
+ins anon "" "app, message" "'web', repeat('x', 2001)" && fail "a 2001-character message was accepted"
+ins anon "" "app, message, url" "'web', 'x', repeat('u', 2049)" && fail "a long url was accepted"
+ins anon "" "app, message, user_agent" "'web', 'x', repeat('a', 513)" && fail "a long user agent was accepted"
+ins anon "" "app, message, created_at" "'web', 'x', '2000-01-01'" && fail "a caller set created_at"
+P -c "$(AS anon '') select count(*) from public.client_errors;" >/dev/null 2>&1 && fail "anon can read reports"
+echo "ok - other ids, unknown apps, oversize text, extra columns and reads are refused"
+echo "all bucket and client_errors checks passed"
