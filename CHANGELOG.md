@@ -8,6 +8,7 @@
   - The hour is remembered only after Tower accepts the check-in, so a failed one is retried on the next return. Automated browsers still never check in.
   - A page that opens hidden (a background tab, a prerender) checks in only once it is shown. The schedule lives in `src/hooks/remoteRefresh.ts`, tested without a browser.
 - **CI runs on Node 24**, as local development does. Node 22 has no `navigator.locks`, so the account-sync tests coming with #43 would fall back to memory-only storage there and leak into each other (#44).
+- **Repo:** generated coverage reports and TypeScript build info are no longer tracked (both are ignored). The U.S. coverage baseline table and the audit's state fixture move to `docs/coverage/`; the November 11 JSON snapshots are removed and remain in Git history (linked from that README).
 - **Lower Google cost.**
   - **Place panel:** looks places up with a free id-only search and then one Details call. Before, it used an Atmosphere Text Search.
   - **Lists:** ask for Pro fields only, so results rows no longer show stars or hours. The place panel still does.

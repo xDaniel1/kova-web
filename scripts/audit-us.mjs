@@ -1,8 +1,9 @@
 // Live, opt-in provider audit. One representative city per state is a baseline,
 // not proof of rural, transit, address or indoor coverage. Never run on every PR.
-import { readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { dirname } from 'node:path'
 import { randomUUID } from 'node:crypto'
-const fixtures = JSON.parse(await readFile(new URL('../coverage/us-states.json', import.meta.url), 'utf8'))
+const fixtures = JSON.parse(await readFile(new URL('../docs/coverage/us-states.json', import.meta.url), 'utf8'))
 let token = process.env.VITE_MAPBOX_TOKEN
 if (!token) {
   const env = await readFile(new URL('../.env.local', import.meta.url), 'utf8').catch(() => '')
@@ -73,6 +74,7 @@ for (const state of states) {
   console.log(`${state.code} ${state.city}: ${['search', 'driving', 'walking', 'places'].map(k => `${k}=${row[k].status}`).join(' ')}`)
 }
 const failed = results.filter(row => ['search', 'driving', 'walking', 'places'].some(k => row[k].status !== 'pass'))
+await mkdir(dirname(output), { recursive: true })
 await writeFile(output, JSON.stringify({ checkedAt: new Date().toISOString(), scope: smallTowns ? 'One small-town provider sample per state. No claim of comprehensive rural, transit or indoor coverage.' : 'Representative capital-city provider checks only. No claim of statewide, rural, transit or indoor coverage.', statesChecked: results.length, statesWithGaps: failed.length, results }, null, 2) + '\n')
 console.log(`Wrote ${output}: ${results.length} jurisdictions checked; ${failed.length} with gaps`)
 if (failed.length) process.exitCode = 1
