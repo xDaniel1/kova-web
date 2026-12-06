@@ -49,15 +49,20 @@ const str = (v: unknown, fallback = ''): string => (typeof v === 'string' ? v : 
 const bool = (v: unknown, fallback: boolean): boolean => (typeof v === 'boolean' ? v : fallback)
 const level = (v: unknown): Level => (v === 'warning' || v === 'critical' ? v : 'info')
 const version = (v: unknown): string | null => (typeof v === 'string' && v.trim() !== '' ? v.trim() : null)
-export function webURL(v: unknown): string | null {
-  if (typeof v !== 'string') return null
+/** An https link that is safe to put in an href: https only (no http, javascript:, data: or
+ *  mailto:), a real host, and no user:password part. Anything else is null. */
+export function safeURL(v: unknown): string | null {
+  if (typeof v !== 'string' || v.length > 2048) return null
   try {
     const u = new URL(v)
-    return u.protocol === 'https:' || u.protocol === 'http:' ? u.toString() : null
+    if (u.protocol !== 'https:' || !u.hostname || u.username || u.password) return null
+    return u.toString()
   } catch {
     return null
   }
 }
+/** Links from remote config and messages (announcement, store and message URLs). */
+export const webURL = safeURL
 const isoDate = (v: unknown): string | null => (typeof v === 'string' && !Number.isNaN(Date.parse(v)) ? v : null)
 
 /** Builds a config from `[{key, value}]` rows. Unknown keys are ignored; each key decodes alone. */

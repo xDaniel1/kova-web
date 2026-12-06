@@ -1,4 +1,4 @@
-import type { Announcement, RemoteMessage } from '../lib/remote'
+import { safeURL, type Announcement, type RemoteMessage } from '../lib/remote'
 import { VERSION_LABEL } from '../lib/version'
 import { Icon } from './Icon'
 import { LogoMark } from './Logo'
@@ -33,13 +33,15 @@ export function Maintenance({ message, checking, onRetry }: { message: string; c
 }
 
 export function AnnouncementBanner({ a, onDismiss }: { a: Announcement; onDismiss: () => void }) {
+  // Checked again here, not only when the config is parsed: a cached copy could predate the check.
+  const href = safeURL(a.url)
   return (
     <div className={`announce ${a.level}`} role="status">
       <Icon name={LEVEL_ICON[a.level]} fill />
       <div className="announce-text">
         {a.title && <strong>{a.title}</strong>}
         {a.body && <span>{a.body}</span>}
-        {a.url && <a href={a.url} target="_blank" rel="noreferrer">Learn more</a>}
+        {href && <a href={href} target="_blank" rel="noopener noreferrer">Learn more</a>}
       </div>
       <button className="icon-btn small" onClick={onDismiss} aria-label="Dismiss announcement"><Icon name="close" size={18} /></button>
     </div>
@@ -61,6 +63,7 @@ export function UpdateNudge({ message, onDismiss }: { message: string; onDismiss
 }
 
 export function MessageCard({ m, onDone }: { m: RemoteMessage; onDone: () => void }) {
+  const href = safeURL(m.url)
   return (
     <div className="message-scrim" role="dialog" aria-modal="true" aria-labelledby="msg-title">
       <div className={`message-card ${m.level}`}>
@@ -68,7 +71,7 @@ export function MessageCard({ m, onDone }: { m: RemoteMessage; onDone: () => voi
         <h2 id="msg-title">{m.title}</h2>
         <p>{m.body}</p>
         <div className="message-actions">
-          {m.url && <a className="gate-secondary" href={m.url} target="_blank" rel="noreferrer">Learn more</a>}
+          {href && <a className="gate-secondary" href={href} target="_blank" rel="noopener noreferrer">Learn more</a>}
           <button className="gate-primary" onClick={onDone} autoFocus>Got it</button>
         </div>
       </div>

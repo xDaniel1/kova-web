@@ -1,8 +1,9 @@
 /// <reference types="vitest/config" />
-import { defineConfig } from 'vite'
+import { defineConfig, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import { execSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
+import { stripCsp } from './scripts/csp'
 
 const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')) as { version: string }
 function commit(): string {
@@ -14,9 +15,13 @@ function commit(): string {
   }
 }
 
+// index.html carries the Content-Security-Policy (scripts/csp.ts). The dev server's hot reload
+// needs an inline script the policy forbids, so `vite dev` serves the page without it.
+const devWithoutCsp: Plugin = { name: 'kova-dev-without-csp', apply: 'serve', transformIndexHtml: (html) => stripCsp(html) }
+
 // Served from the root of app.kovamaps.com (custom domain), so base stays "/".
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), devWithoutCsp],
   base: '/',
   // Shared Kova version (package.json), CI run number as the build, and the commit.
   define: {

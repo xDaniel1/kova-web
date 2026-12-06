@@ -77,6 +77,14 @@ describe('messages', () => {
   it('only accepts http(s) links', () => {
     expect(webURL('https://kovamaps.com')).toBe('https://kovamaps.com/')
     expect(webURL('mailto:x@y.z')).toBeNull()
+    // https only, for announcement, message and store links
+    expect(webURL('http://kovamaps.com')).toBeNull()
+    expect(webURL('javascript:alert(1)')).toBeNull()
+    expect(webURL('JaVaScRiPt:alert(1)')).toBeNull()
+    expect(webURL('data:text/html,<script>alert(1)</script>')).toBeNull()
+    expect(webURL('https://user:pw@evil.example/')).toBeNull()
+    expect(webURL('//evil.example')).toBeNull()
+    expect(webURL(`https://kovamaps.com/${'a'.repeat(3000)}`)).toBeNull()
   })
 })
 
