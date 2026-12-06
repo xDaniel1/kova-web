@@ -1,4 +1,5 @@
 import { config } from './config'
+import { supabase } from './supabase'
 import type { Place } from './types'
 
 // Everything here goes through the Supabase Edge Function in supabase/functions/google, which
@@ -6,11 +7,43 @@ import type { Place } from './types'
 
 const BASE = `${config.supabase.url}/functions/v1/google`
 
+const INSTALL_KEY = 'kova.install'
+let sessionInstall: string | null = null
+
+/** A random id for this browser, kept so the proxy can give it a budget of its own (x-kova-install).
+ *  Not tied to the account; a private window gets a fresh one per session. */
+export function installId(): string {
+  const fresh = () => (typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : '00000000-0000-4000-8000-000000000000'.replace(/0/g, () => Math.floor(Math.random() * 16).toString(16)))
+  try {
+    const kept = localStorage.getItem(INSTALL_KEY)
+    if (kept && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(kept)) return kept
+    const id = fresh().toLowerCase()
+    localStorage.setItem(INSTALL_KEY, id)
+    return id
+  } catch {
+    return (sessionInstall ??= fresh().toLowerCase())
+  }
+}
+
+/** Headers for the proxy: the public key, the signed-in user's token when there is one (so the
+ *  user spends from their own budget), and this browser's install id. */
+export async function proxyHeaders(): Promise<Record<string, string>> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json', apikey: config.supabase.anonKey, 'x-kova-platform': 'web', 'x-kova-install': installId() }
+  try {
+    const { data } = await supabase.auth.getSession()
+    const token = data.session?.access_token
+    if (token) headers.Authorization = `Bearer ${token}`
+  } catch {
+    // signed out or storage blocked: anonymous
+  }
+  return headers
+}
+
 async function call<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
   const res = await fetch(BASE + path, {
     method: 'POST',
     signal,
-    headers: { 'Content-Type': 'application/json', apikey: config.supabase.anonKey },
+    headers: await proxyHeaders(),
     body: JSON.stringify(body),
   })
   if (!res.ok) {
