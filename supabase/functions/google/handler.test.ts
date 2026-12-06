@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createHandler, type Config, type Reservation, type Store } from './handler'
+import { createHandler, type Bucket, type Config, type Reservation, type Store } from './handler'
 import { CACHE_TTL_SECONDS, COST_MILLS, DETAIL_FIELDS, LIST_FIELDS, SEARCH_ID_FIELDS } from './policy'
 
 // Offline: Google is a fake fetch and Postgres is an in-memory store. Nothing here hits a network.
@@ -13,51 +13,60 @@ const PLACE_ID = 'ChIJOwg_06VPwokRYv534QaPC8g'
 const NEW_ID = 'ChIJnewIdAfterGoogleMovedIt'
 
 function config(over: Partial<Config['limits']> = {}): Config {
-  return { googleKey: 'g', anonKey: ANON, bundleId: 'b', origins: [ORIGIN], ipKey: 'test-secret', limits: { disabled: false, perIpPerMinute: 5, dailyBudgetMills: 1000, ipDailyBudgetMills: 1000, ...over } }
+  return {
+    googleKey: 'g', anonKeys: [ANON], bundleId: 'b', origins: [ORIGIN], ipKey: 'test-secret',
+    limits: {
+      disabled: false, perIpPerMinute: 5, perUserPerMinute: 100, dailyBudgetMills: 1000, ipDailyBudgetMills: 1000,
+      userDailyBudgetMills: 1000, installDailyBudgetMills: 1000, anonExpensiveDailyMills: 1000, signedInReservedShare: 0, ...over,
+    },
+  }
 }
 
+/** In-memory Postgres: daily spend per bucket key, minute counts per key. */
 class MemoryStore implements Store {
-  ip = new Map<string, number>()
-  daily = 0
-  ipDaily = new Map<string, number>()
+  minute = new Map<string, number>()
+  spend = new Map<string, number>()
   cache = new Map<string, unknown>()
   puts: { route: string; body: unknown; ttl: number }[] = []
   failLimits = false
-  async takeIp(hash: string, limit: number) {
-    if (this.failLimits) throw new Error('db down')
-    const n = (this.ip.get(hash) ?? 0) + 1
-    this.ip.set(hash, n)
-    return n <= limit
-  }
   alerted = false
   day = '20261128'
   releases: string[] = []
-  async reserveDaily(hash: string, mills: number, ipBudget: number, budget: number): Promise<Reservation> {
+  reserved: Bucket[][] = []
+  checks = 0
+  failBudgetCheck = false
+  /** Global spend today. */
+  get daily() { return this.spend.get('global') ?? 0 }
+  /** Per-IP spend today, by bucket key. */
+  get ipDaily() { return new Map([...this.spend].filter(([k]) => k.startsWith('ip:'))) }
+  /** Per-IP minute counts. */
+  get ip() { return new Map([...this.minute].filter(([k]) => k.startsWith('ip:'))) }
+  async takeMinute(key: string, limit: number) {
     if (this.failLimits) throw new Error('db down')
-    const ip = this.ipDaily.get(hash) ?? 0
-    if (ip + mills > ipBudget) return { verdict: 'ip', day: this.day }
-    if (this.daily + mills > budget) return { verdict: 'daily', day: this.day }
-    this.ipDaily.set(hash, ip + mills)
-    this.daily += mills
-    if (!this.alerted && this.daily * 2 >= budget) {
+    const n = (this.minute.get(key) ?? 0) + 1
+    this.minute.set(key, n)
+    return n <= limit
+  }
+  async reserve(buckets: Bucket[], mills: number, alertBudget: number): Promise<Reservation> {
+    if (this.failLimits) throw new Error('db down')
+    const over = buckets.findIndex((b) => (this.spend.get(b.key) ?? 0) + mills > b.budget)
+    if (over >= 0) return { verdict: 'over', over, day: this.day }
+    for (const b of buckets) this.spend.set(b.key, (this.spend.get(b.key) ?? 0) + mills)
+    this.reserved.push(buckets)
+    if (!this.alerted && this.daily * 2 >= alertBudget) {
       this.alerted = true
       return { verdict: 'half', day: this.day }
     }
     return { verdict: 'ok', day: this.day }
   }
-  checks = 0
-  failBudgetCheck = false
-  async budgetFits(hash: string, mills: number, ipBudget: number, budget: number) {
+  async fits(buckets: Bucket[], mills: number) {
     if (this.failLimits || this.failBudgetCheck) throw new Error('db down')
     this.checks++
-    if ((this.ipDaily.get(hash) ?? 0) + mills > ipBudget) return 'ip' as const
-    if (this.daily + mills > budget) return 'daily' as const
-    return 'ok' as const
+    return buckets.findIndex((b) => (this.spend.get(b.key) ?? 0) + mills > b.budget)
   }
-  async releaseDaily(hash: string, mills: number, day: string) {
+  async release(keys: string[], mills: number, day: string) {
     this.releases.push(day)
-    this.ipDaily.set(hash, Math.max(0, (this.ipDaily.get(hash) ?? 0) - mills))
-    this.daily = Math.max(0, this.daily - mills)
+    for (const k of keys) this.spend.set(k, Math.max(0, (this.spend.get(k) ?? 0) - mills))
   }
   async cacheGet(key: string) { return this.cache.get(key) }
   async cachePut(key: string, route: string, body: unknown, ttl: number) {
@@ -587,12 +596,267 @@ describe('lists, shelves and photos', () => {
     expect(g.calls.map((c) => c.mask)).toEqual([LIST_FIELDS, LIST_FIELDS])
   })
 
-  it('a photo redirect may be kept by the browser only, and isn’t varied by Origin', async () => {
+  it('a photo redirect may be kept by the browser only, names the allowed origin, and isn’t varied by Origin', async () => {
     const res = await createHandler({ config: config(), store: new MemoryStore(), fetch: standardGoogle().f })(request('/places/photo?name=places/abc/photos/def&maxWidth=400'))
     expect(res.status).toBe(302)
     expect(res.headers.get('Cache-Control')).toBe('private, max-age=86400')
+    // Never `*`: only the web app's origin may read the redirect.
+    expect(res.headers.get('Access-Control-Allow-Origin')).toBe(ORIGIN)
     // One cached redirect serves a CORS load and a plain retry alike, so a retry costs nothing.
-    expect(res.headers.get('Access-Control-Allow-Origin')).toBe('*')
     expect(res.headers.get('Vary')).toBeNull()
+    const plain = await createHandler({ config: config(), store: new MemoryStore(), fetch: standardGoogle().f })(request('/places/photo?name=places/abc/photos/def', undefined, { origin: '' }))
+    expect(plain.headers.get('Access-Control-Allow-Origin')).toBe(ORIGIN)
+  })
+
+  it('with several allowed origins, the photo redirect echoes the caller’s and varies by Origin', async () => {
+    const other = 'https://beta.kovamaps.com'
+    const res = await createHandler({ config: { ...config(), origins: [ORIGIN, other] }, store: new MemoryStore(), fetch: standardGoogle().f })(request('/places/photo?name=places/abc/photos/def', undefined, { origin: other }))
+    expect(res.headers.get('Access-Control-Allow-Origin')).toBe(other)
+    expect(res.headers.get('Vary')).toBe('Origin')
+  })
+})
+
+// ── iOS and Android routes, sessions and per-caller budgets (docs/google-proxy.md) ──────────────
+
+const USER_TOKEN = 'user-token'
+const ANON_USER_TOKEN = 'anonymous-user-token'
+const INSTALL = '3f2b8c1e-9d4a-4b6f-8e2d-1a2b3c4d5e6f'
+const verifyUser = async (token: string) =>
+  token === USER_TOKEN ? { id: 'user-1', anonymous: false }
+    : token === 'user-2' ? { id: 'user-2', anonymous: false }
+      : token === ANON_USER_TOKEN ? { id: 'anon-1', anonymous: true }
+        : null
+const signedIn = (token = USER_TOKEN) => ({ authorization: `Bearer ${token}` })
+const mobile = (headers: Record<string, string> = {}) => ({ origin: '', 'x-kova-platform': 'ios', 'x-kova-install': INSTALL, ...headers })
+
+const anyGoogle = () => fakeGoogle((url) => {
+  if (url.includes('places:autocomplete')) return { body: { suggestions: [] } }
+  if (url.includes('places:searchText') || url.includes('places:searchNearby')) return { body: { places: [{ id: PLACE_ID }] } }
+  if (url.includes('routes.googleapis.com')) return { body: { routes: [{ duration: '60s' }] } }
+  if (url.includes('generativelanguage.googleapis.com')) return { body: { candidates: [{ content: { parts: [{ text: 'hi' }] } }] } }
+  if (url.includes(`/places/${PLACE_ID}`)) return { body: details(PLACE_ID) }
+  return { status: 404, body: {} }
+})
+const gemini = { model: 'gemini-3.8-flash', contents: [{ role: 'user', parts: [{ text: 'coffee near me?' }] }] }
+const geminiConfig = (over: Partial<Config['limits']> = {}): Config => ({ ...config({ perIpPerMinute: 100, ...over }), geminiKey: 'gk', gemini: { models: ['gemini-3.8-flash'], maxOutputTokens: 1024 } })
+const placeDetails = (fieldMask = 'id,displayName,rating,reviews') => ({ placeId: PLACE_ID, fieldMask })
+const drive = { origin: { location: { latLng: { latitude: 40, longitude: -73 } } }, destination: { location: { latLng: { latitude: 40.1, longitude: -73 } } }, travelMode: 'DRIVE', routingPreference: 'TRAFFIC_AWARE_OPTIMAL', fieldMask: 'routes.duration,routes.polyline.encodedPolyline' }
+
+describe('mobile routes', () => {
+  it('each route reaches only its fixed Google host, with the caller’s allowed mask', async () => {
+    const g = anyGoogle()
+    const handle = createHandler({ config: geminiConfig(), store: new MemoryStore(), fetch: g.f, verifyUser })
+    const cases: [string, unknown, string, string | null][] = [
+      ['/places/autocomplete', { input: 'cof', sessionToken: 'abc' }, 'https://places.googleapis.com/v1/places:autocomplete', 'suggestions.placePrediction.placeId,suggestions.placePrediction.text,suggestions.placePrediction.structuredFormat,suggestions.placePrediction.types,suggestions.placePrediction.distanceMeters'],
+      ['/places/textsearch', { textQuery: 'coffee', fieldMask: 'places.id,places.displayName' }, 'https://places.googleapis.com/v1/places:searchText', 'places.id,places.displayName'],
+      ['/places/nearbysearch', { includedTypes: ['cafe'], fieldMask: 'places.id,places.rating', locationRestriction: { circle: { center: { latitude: 40, longitude: -73 }, radius: 2000 } } }, 'https://places.googleapis.com/v1/places:searchNearby', 'places.id,places.rating'],
+      ['/places/details', placeDetails(), `https://places.googleapis.com/v1/places/${PLACE_ID}`, 'id,displayName,rating,reviews'],
+      ['/routes', drive, 'https://routes.googleapis.com/directions/v2:computeRoutes', 'routes.duration,routes.polyline.encodedPolyline'],
+      ['/gemini', gemini, 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent', null],
+    ]
+    for (const [path, body, url, mask] of cases) {
+      const res = await handle(request(path, body, mobile(signedIn())))
+      expect(res.status, path).toBe(200)
+      const call = g.calls.at(-1)!
+      expect(call.url, path).toBe(url)
+      expect(call.mask, path).toBe(mask)
+    }
+  })
+
+  it('bills by the field mask and options asked for', async () => {
+    const store = new MemoryStore()
+    const handle = createHandler({ config: geminiConfig(), store, fetch: anyGoogle().f, verifyUser })
+    const spent = async (path: string, body: unknown) => {
+      const before = store.daily
+      expect((await handle(request(path, body, mobile(signedIn())))).status, path).toBe(200)
+      return store.daily - before
+    }
+    expect(await spent('/places/textsearch', { textQuery: 'coffee', fieldMask: 'places.id' })).toBe(0) // free id-only search
+    expect(await spent('/places/textsearch', { textQuery: 'coffee', fieldMask: 'places.id,places.location' })).toBe(COST_MILLS.textPro)
+    expect(await spent('/places/textsearch', { textQuery: 'coffee', fieldMask: 'places.id,places.rating' })).toBe(COST_MILLS.textEnterprise)
+    expect(await spent('/places/details', placeDetails('id,displayName'))).toBe(COST_MILLS.detailsPro)
+    expect(await spent('/places/details', placeDetails('id,rating'))).toBe(COST_MILLS.detailsEnterprise)
+    expect(await spent('/places/details', placeDetails())).toBe(COST_MILLS.detailsAtmosphere)
+    expect(await spent('/routes', { ...drive, routingPreference: undefined })).toBe(COST_MILLS.routesEssentials)
+    expect(await spent('/routes', { ...drive, routingPreference: 'TRAFFIC_AWARE' })).toBe(COST_MILLS.routesPro)
+    expect(await spent('/routes', drive)).toBe(COST_MILLS.routesEnterprise)
+    expect(await spent('/places/autocomplete', { input: 'x' })).toBe(COST_MILLS.autocomplete)
+    expect(await spent('/gemini', gemini)).toBe(COST_MILLS.gemini)
+  })
+
+  it('refuses masks, fields and values outside the contract before any spend or Google call', async () => {
+    const store = new MemoryStore()
+    const g = anyGoogle()
+    const handle = createHandler({ config: geminiConfig(), store, fetch: g.f, verifyUser })
+    const bad: [string, unknown][] = [
+      ['/places/textsearch', { textQuery: 'coffee', fieldMask: 'places.*' }],
+      ['/places/textsearch', { textQuery: 'coffee', fieldMask: 'places.id,places.reviews' }],
+      ['/places/textsearch', { textQuery: 'coffee', fieldMask: 'id' }],
+      ['/places/textsearch', { textQuery: 'coffee', fieldMask: 'places.id', key: 'x' }],
+      ['/places/textsearch', { textQuery: 'coffee', fieldMask: 'places.id', maxResultCount: 50 }],
+      ['/places/details', { placeId: '../../x', fieldMask: 'id' }],
+      ['/places/details', { placeId: PLACE_ID, fieldMask: 'id,generativeSummary' }],
+      ['/places/details', { placeId: PLACE_ID }],
+      ['/places/nearbysearch', { includedTypes: ['cafe'], includedPrimaryTypes: ['cafe'], fieldMask: 'places.id', locationRestriction: { circle: { center: { latitude: 40, longitude: -73 }, radius: 10 } } }],
+      ['/places/nearbysearch', { includedTypes: ['cafe'], fieldMask: 'places.id', locationRestriction: { circle: { center: { latitude: 40, longitude: -73 }, radius: 90_000 } } }],
+      ['/places/autocomplete', { input: '' }],
+      ['/places/autocomplete', { input: 'x', sessionToken: 'a b' }],
+      ['/routes', { ...drive, travelMode: 'TWO_WHEELER' }],
+      ['/routes', { ...drive, fieldMask: 'routes.*' }],
+      ['/routes', { ...drive, travelMode: 'WALK' }], // routingPreference is DRIVE-only
+      ['/routes', { ...drive, intermediates: Array(11).fill(drive.origin) }],
+      ['/routes', { ...drive, origin: { address: 'x' } }],
+      ['/gemini', { ...gemini, model: 'gemini-ultra' }],
+      ['/gemini', { ...gemini, tools: [{ googleSearch: {} }] }],
+      ['/gemini', { ...gemini, contents: [{ role: 'user', parts: [{ fileData: { fileUri: 'gs://x' } }] }] }],
+      ['/gemini', { ...gemini, contents: [{ role: 'system', parts: [{ text: 'x' }] }] }],
+      ['/gemini', { ...gemini, safetySettings: [] }],
+    ]
+    for (const [path, body] of bad) expect((await handle(request(path, body, mobile(signedIn())))).status, `${path} ${JSON.stringify(body)}`).toBe(400)
+    expect(store.daily).toBe(0)
+    expect(g.calls).toHaveLength(0)
+  })
+
+  it('Gemini: signed-in only, output tokens clamped, upstream body rebuilt', async () => {
+    const bodies: unknown[] = []
+    const f = (async (_u: RequestInfo | URL, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body)))
+      expect(new Headers(init?.headers).get('x-goog-api-key')).toBe('gk')
+      return new Response(JSON.stringify({ candidates: [] }))
+    }) as typeof fetch
+    const handle = createHandler({ config: geminiConfig(), store: new MemoryStore(), fetch: f, verifyUser })
+    expect((await handle(request('/gemini', gemini, mobile()))).status).toBe(403)
+    expect((await handle(request('/gemini', gemini, mobile(signedIn(ANON_USER_TOKEN))))).status).toBe(403)
+    expect(bodies).toHaveLength(0)
+    const res = await handle(request('/gemini', { ...gemini, systemInstruction: { parts: [{ text: 'be brief' }] }, generationConfig: { temperature: 0.4, maxOutputTokens: 50_000 } }, mobile(signedIn())))
+    expect(res.status).toBe(200)
+    expect(bodies[0]).toEqual({ system_instruction: { parts: [{ text: 'be brief' }] }, contents: gemini.contents, generationConfig: { maxOutputTokens: 1024, temperature: 0.4 } })
+  })
+
+  it('Gemini without a key is a 500 for that route only; an oversized body is a 413', async () => {
+    const handle = createHandler({ config: { ...geminiConfig(), geminiKey: '' }, store: new MemoryStore(), fetch: anyGoogle().f, verifyUser })
+    expect((await handle(request('/gemini', gemini, mobile(signedIn())))).status).toBe(500)
+    expect((await handle(request('/places/details', placeDetails(), mobile(signedIn())))).status).toBe(200)
+    const huge = { ...gemini, contents: [{ role: 'user', parts: [{ text: 'x'.repeat(130 * 1024) }] }] }
+    expect((await handle(request('/gemini', huge, mobile(signedIn())))).status).toBe(413)
+    expect((await handle(request('/places/textsearch', { textQuery: 'x', fieldMask: 'places.id', pad: 'y'.repeat(20_000) }, mobile()))).status).toBe(413)
+  })
+
+  it('Google redirects are never followed by the proxy', async () => {
+    const inits: (RequestInit | undefined)[] = []
+    const f = (async (_u: RequestInfo | URL, init?: RequestInit) => { inits.push(init); return new Response('{"places":[]}') }) as typeof fetch
+    await createHandler({ config: config(), store: new MemoryStore(), fetch: f, verifyUser })(request('/places/textsearch', { textQuery: 'x', fieldMask: 'places.id,places.location' }, mobile()))
+    expect(inits[0]?.redirect).toBe('manual')
+  })
+})
+
+describe('sessions and client headers', () => {
+  it('a bad or expired user token is a 401; the public key as bearer is anonymous', async () => {
+    const g = anyGoogle()
+    const handle = createHandler({ config: config(), store: new MemoryStore(), fetch: g.f, verifyUser })
+    expect((await handle(request('/places/details', placeDetails(), mobile({ authorization: 'Bearer expired' })))).status).toBe(401)
+    expect((await handle(request('/places/details', placeDetails(), mobile({ authorization: `Bearer ${ANON}` })))).status).toBe(200)
+    expect(g.calls).toHaveLength(1)
+  })
+
+  it('fails closed (503) when the session can’t be checked', async () => {
+    const g = anyGoogle()
+    const handle = createHandler({ config: config(), store: new MemoryStore(), fetch: g.f, verifyUser: async () => { throw new Error('auth down') } })
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    expect((await handle(request('/places/details', placeDetails(), mobile(signedIn())))).status).toBe(503)
+    expect(g.calls).toHaveLength(0)
+  })
+
+  it('bad x-kova-install or x-kova-platform values are refused', async () => {
+    const handle = createHandler({ config: config(), store: new MemoryStore(), fetch: anyGoogle().f, verifyUser })
+    expect((await handle(request('/places/details', placeDetails(), mobile({ 'x-kova-install': 'ABC' })))).status).toBe(400)
+    expect((await handle(request('/places/details', placeDetails(), mobile({ 'x-kova-platform': 'windows' })))).status).toBe(400)
+  })
+
+  it('any configured public key is accepted as apikey; others are not', async () => {
+    const handle = createHandler({ config: { ...config(), anonKeys: ['legacy-anon-jwt', ANON] }, store: new MemoryStore(), fetch: anyGoogle().f, verifyUser })
+    expect((await handle(request('/places/details', placeDetails(), mobile({ apikey: 'legacy-anon-jwt' })))).status).toBe(200)
+    expect((await handle(request('/places/details', placeDetails(), mobile({ apikey: ANON })))).status).toBe(200)
+    expect((await handle(request('/places/details', placeDetails(), mobile({ apikey: `${ANON}x` })))).status).toBe(401)
+    expect((await createHandler({ config: { ...config(), anonKeys: [''] }, store: new MemoryStore(), fetch: anyGoogle().f })(request('/places/details', placeDetails(), mobile({ apikey: '' })))).status).toBe(401)
+  })
+
+  it('CORS allows the client headers', async () => {
+    const res = await createHandler({ config: config(), store: new MemoryStore(), fetch: anyGoogle().f })(new Request('https://x.supabase.co/google/places/details', { method: 'OPTIONS', headers: { origin: ORIGIN } }))
+    expect(res.headers.get('Access-Control-Allow-Headers')).toContain('x-kova-install')
+    expect(res.headers.get('Access-Control-Allow-Headers')).toContain('x-kova-platform')
+  })
+})
+
+describe('per-caller budgets', () => {
+  const nearby = (headers: Record<string, string>) => request('/places/nearbysearch', { includedTypes: ['cafe'], fieldMask: 'places.id', locationRestriction: { circle: { center: { latitude: 40, longitude: -73 }, radius: 2000 } } }, mobile(headers))
+
+  it('one signed-in user spends only their own budget; another user still gets through', async () => {
+    const store = new MemoryStore()
+    const handle = createHandler({ config: config({ userDailyBudgetMills: 2 * COST_MILLS.nearbyPro, perIpPerMinute: 100 }), store, fetch: anyGoogle().f, verifyUser })
+    const statuses = []
+    for (let i = 0; i < 3; i++) statuses.push((await handle(nearby({ ...signedIn(), 'x-kova-install': INSTALL }))).status)
+    expect(statuses).toEqual([200, 200, 429])
+    const res = await handle(nearby({ ...signedIn(), 'x-kova-install': INSTALL }))
+    expect((await res.json()).limit).toBe('user')
+    expect((await handle(nearby({ ...signedIn('user-2'), 'x-kova-install': 'aaaaaaaa-9d4a-4b6f-8e2d-1a2b3c4d5e6f' }))).status).toBe(200)
+  })
+
+  it('one install spends only its own budget', async () => {
+    const handle = createHandler({ config: config({ installDailyBudgetMills: COST_MILLS.nearbyPro, perIpPerMinute: 100 }), store: new MemoryStore(), fetch: anyGoogle().f, verifyUser })
+    expect((await handle(nearby({}))).status).toBe(200)
+    const res = await handle(nearby({}))
+    expect(res.status).toBe(429)
+    expect((await res.json()).limit).toBe('install')
+    expect((await handle(nearby({ 'x-kova-install': 'bbbbbbbb-9d4a-4b6f-8e2d-1a2b3c4d5e6f' }))).status).toBe(200)
+  })
+
+  it('anonymous callers can’t use the share kept for signed-in users', async () => {
+    const store = new MemoryStore()
+    // Global $0.064 with half reserved: anonymous callers together get one Pro search.
+    const handle = createHandler({ config: config({ dailyBudgetMills: 2 * COST_MILLS.nearbyPro, signedInReservedShare: 0.5, perIpPerMinute: 100 }), store, fetch: anyGoogle().f, verifyUser })
+    expect((await handle(nearby({}))).status).toBe(200)
+    const anon = await handle(nearby({ 'x-real-ip': '198.51.100.9', 'x-kova-install': 'cccccccc-9d4a-4b6f-8e2d-1a2b3c4d5e6f' }))
+    expect(anon.status).toBe(429)
+    expect((await anon.json()).limit).toBe('anon')
+    expect((await handle(nearby(signedIn()))).status).toBe(200)
+  })
+
+  it('anonymous callers get a small allowance of expensive calls per network; signed-in users don’t use it', async () => {
+    const store = new MemoryStore()
+    const handle = createHandler({ config: config({ anonExpensiveDailyMills: COST_MILLS.detailsAtmosphere, perIpPerMinute: 100 }), store, fetch: anyGoogle().f, verifyUser })
+    expect((await handle(request('/places/details', placeDetails(), mobile()))).status).toBe(200)
+    const second = await handle(request('/places/details', placeDetails(), mobile({ 'x-kova-install': 'dddddddd-9d4a-4b6f-8e2d-1a2b3c4d5e6f' })))
+    expect(second.status).toBe(429)
+    expect((await second.json()).limit).toBe('anonx')
+    // Cheap calls still work for that network, and a signed-in user there isn't held to it.
+    expect((await handle(request('/places/details', placeDetails('id,displayName'), mobile()))).status).toBe(200)
+    expect((await handle(request('/places/details', placeDetails(), mobile(signedIn())))).status).toBe(200)
+    // The web place panel (Enterprise + Atmosphere details) is expensive too.
+    const web = await handle(search('Empire State Building'))
+    expect(web.status).toBe(429)
+  })
+
+  it('a signed-in user has a per-minute cap of their own', async () => {
+    const handle = createHandler({ config: config({ perUserPerMinute: 1, perIpPerMinute: 100 }), store: new MemoryStore(), fetch: anyGoogle().f, verifyUser })
+    expect((await handle(nearby(signedIn()))).status).toBe(200)
+    expect((await handle(nearby({ ...signedIn(), 'x-real-ip': '198.51.100.3' }))).status).toBe(429)
+  })
+
+  it('an error reply gives the reservation back to every bucket it was taken from', async () => {
+    const store = new MemoryStore()
+    const f = (async () => new Response('{"error":{}}', { status: 500 })) as typeof fetch
+    const handle = createHandler({ config: config({ perIpPerMinute: 100 }), store, fetch: f, verifyUser })
+    expect((await handle(request('/places/details', placeDetails(), mobile()))).status).toBe(500)
+    expect(store.reserved[0].map((b) => b.kind)).toEqual(['global', 'anon', 'ip', 'install', 'anonx'])
+    expect([...store.spend.values()].every((v) => v === 0)).toBe(true)
+  })
+
+  it('buckets are keyed by HMACs, never raw ids', async () => {
+    const store = new MemoryStore()
+    await createHandler({ config: config(), store, fetch: anyGoogle().f, verifyUser })(nearby(signedIn()))
+    for (const key of store.spend.keys()) expect(key).toMatch(/^(global|anon|(ip|user|install|anonx):[0-9a-f]{64})$/)
+    expect([...store.spend.keys()].join(' ')).not.toContain('user-1')
+    expect([...store.spend.keys()].join(' ')).not.toContain(INSTALL)
   })
 })

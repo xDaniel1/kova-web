@@ -29,6 +29,15 @@ These are edge function secrets:
 | `GOOGLE_DISABLED` | off | `1` or `true` makes every Google route return **503**. NYC cameras keep working. This is the kill switch. |
 | `GOOGLE_DAILY_BUDGET_USD` | 20 | Google spend per UTC day, across all callers, at list price. Over it: **429** until UTC midnight. |
 | `GOOGLE_IP_DAILY_BUDGET_USD` | 3 | The same, for one caller IP (IPv6: one /64), so one script can't use up the whole day. Known limit: a caller with many /64s (a /48 from a tunnel broker has 65,536) can still reach the global cap. Spend never passes it, but Google features then return 429 for everyone until UTC midnight. Lower the global cap or set `GOOGLE_DISABLED` if that happens. |
+| `GOOGLE_USER_DAILY_BUDGET_USD` | 3 | Google spend per UTC day for one signed-in user (JWT `sub`). Over it: **429** `limit: "user"`. |
+| `GOOGLE_INSTALL_DAILY_BUDGET_USD` | 2 | The same for one install (`x-kova-install`). Install ids are chosen by the client, so this only stops a runaway honest client; the IP and user budgets are the real bounds. |
+| `GOOGLE_ANON_EXPENSIVE_DAILY_USD` | 1 | Expensive calls (Enterprise/Atmosphere Places fields, traffic-aware routes, the web place panel, Gemini) by **anonymous** callers from one IP. About 40 place views. Signed-in users don't use this bucket. |
+| `GOOGLE_SIGNED_IN_RESERVED_SHARE` | 0.4 | Share of `GOOGLE_DAILY_BUDGET_USD` that only signed-in users may spend. Anonymous callers together stop at the rest (429 `limit: "anon"`). 0–0.9. |
+| `GOOGLE_USER_PER_MINUTE` | 60 | Requests per signed-in user per clock minute, on top of the per-IP cap. |
+| `GEMINI_API_KEY` | unset | Server-side Gemini key for `POST /gemini` (signed-in users only). Without it that route answers 500. |
+| `GEMINI_MODELS` | `gemini-3.8-flash,gemini-3.5-flash,gemini-3.1-flash-lite` | Models `/gemini` may call. Anything else is a 400. |
+| `GEMINI_MAX_OUTPUT_TOKENS` | 1024 | Larger `maxOutputTokens` requests are clamped to this (at most 8192). |
+| `KOVA_PUBLIC_KEYS` | unset | Extra public keys accepted as `apikey` / anonymous bearer, comma-separated (for example the legacy anon JWT a shipped app still sends). `SUPABASE_ANON_KEY` and `SUPABASE_PUBLISHABLE_KEY` are always accepted. |
 | `GOOGLE_IP_PER_MINUTE` | 120 | Requests per caller IP per clock minute. Over it: **429**, `Retry-After: 60`. The window is fixed, so up to twice this can pass across a minute boundary. |
 | `GOOGLE_IP_HEADER` | unset | **Set this during rollout** (step 4) to the one header that carries the caller's IP and can't be forged. While it is unset, billed Google calls return **503**, because the fallback headers (`cf-connecting-ip`, then `x-real-ip`, then the **last** `x-forwarded-for` entry) might be forgeable. Unbilled replies, such as the 400s the rollout probe uses, still answer. |
 | `GOOGLE_IP_UNPINNED_OK` | unset | Local `supabase functions serve` only: `1` allows billed calls with no pinned header. Never set it in production. |
@@ -138,7 +147,9 @@ These are edge function secrets:
 
 Apply the migration **before** deploying the function. The new function fails closed: without the migration, every Google route returns 503.
 
-1. `supabase db push`, or run `supabase/migrations/20261128120000_google_proxy_cache_and_limits.sql` in the SQL editor.
+1. `supabase db push`, or run `supabase/migrations/20261128120000_google_proxy_cache_and_limits.sql` and then `supabase/migrations/20261205120000_google_proxy_buckets.sql` in the SQL editor.
+   - The second migration adds the bucket functions (`google_reserve`, `google_release`, `google_fits`, `google_take_minute`) that the function has used since the mobile routes were added. Spend counted by the old functions (`day:` rows) isn't carried over, so the day of the switch starts from zero.
+   - Check: `select public.google_take_minute('ip:' || repeat('0', 64), 120);` returns `true`; then `delete from google_counters where bucket like 'min:ip:0000%';`.
    - Check: `select public.google_take_ip('rollout-check', 120);` returns `true`.
    - Then `delete from google_counters where bucket like 'ip:rollout-check:%';`.
 2. Optional: set the limits, for example `supabase secrets set GOOGLE_DAILY_BUDGET_USD=20 GOOGLE_IP_DAILY_BUDGET_USD=3`. The defaults apply without this.
@@ -155,7 +166,7 @@ Apply the migration **before** deploying the function. The new function fails cl
    - The script was checked against a local server running the real handler. With an ingress that overwrites only `x-real-ip`, it flags `cf-connecting-ip` as forgeable when nothing is pinned, and passes once `GOOGLE_IP_HEADER=x-real-ip` is set.
 5. Check, once the header is pinned:
    - Open a place on https://app.kovamaps.com. Its panel should show a rating.
-   - `select bucket, count from google_counters where bucket like 'day:%';` shows the spend counted (one place view is 25 for Details plus 7 per photo, so 32 or more), which proves the deployed function reaches the limiter.
+   - `select bucket, count from google_counters where bucket like 'spend:global:%';` shows the spend counted (one place view is 25 for Details plus 7 per photo, so 32 or more), which proves the deployed function reaches the limiter.
 6. Merge the PR. The first `live-google` job confirms the live path.
 
 **To roll back:** redeploy the previous function. The tables can stay.

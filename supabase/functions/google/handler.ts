@@ -2,21 +2,34 @@
 // run it offline (handler.test.ts). index.ts wires it to Deno, Supabase and the real fetch.
 
 import {
-  CACHE_TTL_SECONDS, COST_MILLS, DETAIL_FIELDS, LIST_FIELDS, SEARCH_ID_FIELDS, asObject, clientIp, isLatLng, isPlaceId,
-  isHttpsUrl, isPlaceTypes, isQuery, isTimestamp, photoMediaUrl, searchCacheKey, secondsToUtcMidnight, hmacHex, type Limits, type Route, type Sku,
+  CACHE_TTL_SECONDS, COST_MILLS, DETAIL_FIELDS, EXPENSIVE_SKUS, LIST_FIELDS, SEARCH_ID_FIELDS, SIGNED_IN_ONLY_SKUS, asObject, clientIp,
+  isInstallId, isLatLng, isPlaceId, isPlatform, isHttpsUrl, isPlaceTypes, isQuery, isTimestamp, photoMediaUrl, safeEqual, searchCacheKey,
+  secondsToUtcMidnight, hmacHex, type Limits, type Route, type Sku,
 } from './policy.ts'
+import {
+  GEMINI_MAX_BODY_BYTES, buildAutocomplete, buildDetails, buildGemini, buildNearbySearch, buildRoutes, buildTextSearch, type BuildResult,
+} from './requests.ts'
+
+/** What a daily spend bucket is for; a 429 says which one was full. */
+export type BucketKind = 'global' | 'anon' | 'ip' | 'user' | 'install' | 'anonx'
+
+/**
+ * One daily spend bucket. Keys are 'global', 'anon', or '<kind>:<64 hex>' where the hex is an
+ * HMAC of the IP bucket, user id or install id (never the raw value).
+ */
+export interface Bucket { key: string; budget: number; kind: BucketKind }
 
 /** Postgres side: limits and cache. Limit calls throw when the database can't answer. */
 export interface Store {
-  /** Counts one request for this IP this minute; false when over `limit`. */
-  takeIp(ipHash: string, limit: number): Promise<boolean>
-  /** Reserves `mills` of today's spend for this IP and for everyone. Nothing is reserved when
-   *  either budget would be passed: 'ip' or 'daily' says which. */
-  reserveDaily(ipHash: string, mills: number, ipBudget: number, budget: number): Promise<Reservation>
+  /** Counts one request for this key ('ip:…' or 'user:…') this minute; false when over `limit`. */
+  takeMinute(key: string, limit: number): Promise<boolean>
+  /** Reserves `mills` of today's spend in every bucket, or in none when any would be passed
+   *  (`over` is that bucket's index). `alertBudget` is the global budget, for the 50% alert. */
+  reserve(buckets: Bucket[], mills: number, alertBudget: number): Promise<Reservation>
   /** Gives back a reservation for a call Google answered with an error. Never throws. */
-  releaseDaily(ipHash: string, mills: number, day: string): Promise<void>
-  /** Read-only: whether `mills` more would still fit both of today's budgets. Reserves nothing. */
-  budgetFits(ipHash: string, mills: number, ipBudget: number, budget: number): Promise<'ok' | 'ip' | 'daily'>
+  release(keys: string[], mills: number, day: string): Promise<void>
+  /** Read-only: the index of the first bucket `mills` more would pass, or -1 when all fit. */
+  fits(buckets: Bucket[], mills: number): Promise<number>
   cacheGet(key: string): Promise<unknown | undefined>
   cachePut(key: string, route: Route, body: unknown, ttlSeconds: number): Promise<void>
   cacheDelete(key: string): Promise<void>
@@ -24,13 +37,22 @@ export interface Store {
 
 /** A reservation's outcome and the UTC day (YYYYMMDD) it was counted on. */
 export interface Reservation {
-  verdict: 'ok' | 'half' | 'ip' | 'daily'
+  verdict: 'ok' | 'half' | 'over'
+  /** With 'over': the index of the bucket that was full. */
+  over?: number
   day: string
 }
 
+/** A verified caller. `anonymous` is Supabase anonymous auth (counts as not signed in). */
+export interface VerifiedUser { id: string; anonymous: boolean }
+
 export interface Config {
   googleKey: string
-  anonKey: string
+  /** Gemini API key (GEMINI_API_KEY); /gemini answers 500 without it. */
+  geminiKey?: string
+  gemini?: { models: string[]; maxOutputTokens: number }
+  /** The project's public keys (anon JWT and/or publishable key): any one is a valid `apikey`. */
+  anonKeys: string[]
   bundleId: string
   origins: string[]
   limits: Limits
@@ -39,7 +61,7 @@ export interface Config {
   /** Production: refuse billed calls (503) until ipHeader is pinned, so forged forwarding headers
    *  can't spread one caller over many buckets. Off only for local serve (GOOGLE_IP_UNPINNED_OK=1). */
   requirePinnedIp?: boolean
-  /** Secret key for the caller-IP buckets (the service-role key in production). */
+  /** Secret key for the caller buckets (the service-role key in production). */
   ipKey: string
 }
 
@@ -48,6 +70,9 @@ export interface Deps {
   /** null when the service-role settings are missing: Google routes then refuse (fail closed). */
   store: Store | null
   fetch: typeof fetch
+  /** Checks a user access token: the user, null when the token is invalid or expired. Throws when
+   *  it can't tell (auth down), which refuses the request (503). Missing: every token is invalid. */
+  verifyUser?: (token: string) => Promise<VerifiedUser | null>
 }
 
 const TRANSIT_FIELDS = [
@@ -63,6 +88,25 @@ const ROUTES: Record<string, Route> = {
   'POST /places/list': 'list',
   'POST /places/nearby': 'nearby',
   'POST /transit': 'transit',
+  // iOS and Android (docs/google-proxy.md)
+  'POST /places/autocomplete': 'autocomplete',
+  'POST /places/textsearch': 'textsearch',
+  'POST /places/nearbysearch': 'nearbysearch',
+  'POST /places/details': 'details',
+  'POST /routes': 'routes',
+  'POST /gemini': 'gemini',
+}
+
+/** Largest request body each route accepts. */
+const MAX_BODY_BYTES = 16 * 1024
+
+const OVER_MESSAGES: Record<BucketKind, string> = {
+  global: 'Google features are paused for today',
+  anon: 'Google features are paused for today. Sign in to keep using them.',
+  ip: 'Too many Google requests from this network today',
+  user: 'You have reached today’s limit for Google features',
+  install: 'This device has reached today’s limit for Google features',
+  anonx: 'Sign in to see more place details and live-traffic routes today',
 }
 
 // Google content may only be kept on the user's own device, so every cacheable reply is
@@ -82,7 +126,7 @@ class Refused extends Error {
   }
 }
 
-export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: Request) => Promise<Response> {
+export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: Deps): (req: Request) => Promise<Response> {
   let loggedIpSource = false
   let loggedMissingPin = false
   let loggedPinGone = false
@@ -101,12 +145,13 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
       .map((c) => ({ id: c.id, name: typeof c.name === 'string' ? c.name : undefined, latitude: c.latitude, longitude: c.longitude, isOnline: 'true', imageUrl: c.imageUrl }))
     return JSON.stringify(cameras)
   }
-  const cors = (origin: string | null): HeadersInit => ({
+  const cors = (origin: string | null): Record<string, string> => ({
     'Access-Control-Allow-Origin': origin && config.origins.includes(origin) ? origin : config.origins[0],
-    'Access-Control-Allow-Headers': 'apikey, authorization, content-type',
+    'Access-Control-Allow-Headers': 'apikey, authorization, content-type, x-kova-install, x-kova-platform',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     'Vary': 'Origin',
   })
+  const anonKeys = config.anonKeys.filter(Boolean)
 
   return async (req) => {
     const origin = req.headers.get('origin')
@@ -115,7 +160,9 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
 
     const url = new URL(req.url)
     const apikey = req.headers.get('apikey') ?? url.searchParams.get('apikey')
-    if (!config.anonKey || apikey !== config.anonKey) return json({ error: 'unauthorized' }, 401, h)
+    // Compared in constant time, against every key (no early exit on the first match).
+    const keyOk = anonKeys.reduce((ok, k) => safeEqual(apikey, k) || ok, false)
+    if (!keyOk) return json({ error: 'unauthorized' }, 401, h)
     if (origin && !config.origins.includes(origin)) return json({ error: 'origin not allowed' }, 403, h)
 
     // Path after the function name, e.g. /google/places/search → /places/search
@@ -124,11 +171,13 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
 
     const unavailable = () => json({ error: 'Google features are unavailable right now' }, 503, h, 0, { 'Retry-After': '60' })
 
+    // Who is calling. Set below for Google routes only.
     let ipHash = ''
-    const overBudget = (verdict: 'ip' | 'daily') => {
-      const message = verdict === 'ip' ? 'Too many Google requests from this network today' : 'Google features are paused for today'
-      return new Refused(json({ error: message }, 429, h, 0, { 'Retry-After': String(secondsToUtcMidnight()) }))
-    }
+    let userHash: string | null = null
+    let installHash: string | null = null
+
+    const overBudget = (kind: BucketKind) =>
+      new Refused(json({ error: OVER_MESSAGES[kind], limit: kind }, 429, h, 0, { 'Retry-After': String(secondsToUtcMidnight()) }))
     const requirePin = () => {
       if (config.requirePinnedIp && !config.ipHeader) {
         if (!loggedMissingPin) {
@@ -139,33 +188,50 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
       }
     }
 
+    /** The daily buckets a `sku` call by this caller must fit, in a fixed order. */
+    const bucketsFor = (sku: Sku): Bucket[] => {
+      const l = config.limits
+      const list: Bucket[] = [{ key: 'global', budget: l.dailyBudgetMills, kind: 'global' }]
+      // Anonymous callers together may use only part of the global budget; the rest is kept for
+      // signed-in users.
+      if (!userHash) list.push({ key: 'anon', budget: Math.floor(l.dailyBudgetMills * (1 - l.signedInReservedShare)), kind: 'anon' })
+      list.push({ key: `ip:${ipHash}`, budget: l.ipDailyBudgetMills, kind: 'ip' })
+      if (userHash) list.push({ key: `user:${userHash}`, budget: l.userDailyBudgetMills, kind: 'user' })
+      if (installHash) list.push({ key: `install:${installHash}`, budget: l.installDailyBudgetMills, kind: 'install' })
+      if (!userHash && EXPENSIVE_SKUS.has(sku)) list.push({ key: `anonx:${ipHash}`, budget: l.anonExpensiveDailyMills, kind: 'anonx' })
+      return list
+    }
+
     /** Reserves one billed call's cost right before it's made. Fails closed. */
-    const reserve = async (sku: Sku): Promise<string> => {
+    const reserve = async (sku: Sku): Promise<{ day: string; keys: string[] }> => {
       requirePin()
+      const buckets = bucketsFor(sku)
       let r: Reservation
       try {
-        r = await store!.reserveDaily(ipHash, COST_MILLS[sku], config.limits.ipDailyBudgetMills, config.limits.dailyBudgetMills)
+        r = await store!.reserve(buckets, COST_MILLS[sku], config.limits.dailyBudgetMills)
       } catch (e) {
         console.error('google daily reserve failed', (e as Error).message)
         throw new Refused(unavailable())
       }
       // Sent once a day (Postgres keeps the flag): hook a log alert to it.
       if (r.verdict === 'half') console.warn(`GOOGLE_SPEND_ALERT: today's Google spend passed 50% of $${config.limits.dailyBudgetMills / 1000}`)
-      if (r.verdict === 'ok' || r.verdict === 'half') return r.day
-      throw overBudget(r.verdict)
+      if (r.verdict === 'ok' || r.verdict === 'half') return { day: r.day, keys: buckets.map((b) => b.key) }
+      throw overBudget(buckets[r.over ?? 0]?.kind ?? 'global')
     }
 
-    /** Read-only check that a `sku` call would still fit the budgets; reserves nothing. Fails closed. */
-    const ensureFits = async (sku: Sku): Promise<void> => {
+    /** Read-only check that `mills` more would still fit this caller's budgets (as a `sku` call);
+     *  reserves nothing. Fails closed. */
+    const ensureFits = async (sku: Sku, mills: number = COST_MILLS[sku]): Promise<void> => {
       requirePin()
-      let verdict: 'ok' | 'ip' | 'daily'
+      const buckets = bucketsFor(sku)
+      let over: number
       try {
-        verdict = await store!.budgetFits(ipHash, COST_MILLS[sku], config.limits.ipDailyBudgetMills, config.limits.dailyBudgetMills)
+        over = await store!.fits(buckets, mills)
       } catch (e) {
         console.error('google budget check failed', (e as Error).message)
         throw new Refused(unavailable())
       }
-      if (verdict !== 'ok') throw overBudget(verdict)
+      if (over >= 0) throw overBudget(buckets[over]?.kind ?? 'global')
     }
 
     /** A Google reply's JSON object. An error reply passes its body through; a successful reply
@@ -182,22 +248,22 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
       return data ?? {}
     }
 
-    /** One Google call. `sku` is what it bills; null for the free id-only search. */
-    const google = async (target: string, init: RequestInit & { fieldMask?: string }, sku: Sku | null): Promise<Response> => {
-      const day = sku ? await reserve(sku) : null
-      const headers: Record<string, string> = {
-        'X-Goog-Api-Key': config.googleKey,
-        'X-Ios-Bundle-Identifier': config.bundleId,
-        'Content-Type': 'application/json',
-      }
+    /** One Google call. `sku` is what it bills; null for the free id-only search. Upstream hosts
+     *  are fixed by the callers (never taken from a request). */
+    const google = async (target: string, init: RequestInit & { fieldMask?: string }, sku: Sku | null, api: 'maps' | 'gemini' = 'maps'): Promise<Response> => {
+      const held = sku ? await reserve(sku) : null
+      const headers: Record<string, string> = api === 'gemini'
+        ? { 'x-goog-api-key': config.geminiKey ?? '', 'Content-Type': 'application/json' }
+        : { 'X-Goog-Api-Key': config.googleKey, 'X-Ios-Bundle-Identifier': config.bundleId, 'Content-Type': 'application/json' }
       if (init.fieldMask) headers['X-Goog-FieldMask'] = init.fieldMask
       // Google bills successful calls only, so a reply that is an error gives its reservation back,
       // to the day it was taken from. A call that never answers keeps it: Google may have billed
       // it before the connection dropped.
-      // A Google call that hangs is given up after 10 s; like any call without an answer, it keeps
-      // its reservation.
-      const res = await fetchImpl(target, { ...init, headers, signal: AbortSignal.timeout(10_000) })
-      if (sku && day && !res.ok) await store!.releaseDaily(ipHash, COST_MILLS[sku], day)
+      // A Google call that hangs is given up after 10 s (Gemini: 30 s); like any call without an
+      // answer, it keeps its reservation.
+      const { fieldMask: _mask, ...rest } = init
+      const res = await fetchImpl(target, { ...rest, headers, redirect: 'manual', signal: AbortSignal.timeout(api === 'gemini' ? 30_000 : 10_000) })
+      if (sku && held && !res.ok) await store!.release(held.keys, COST_MILLS[sku], held.day)
       return res
     }
 
@@ -208,6 +274,27 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
         console.error('google limits unavailable: SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY missing')
         return unavailable()
       }
+      // Optional client headers: wrong values are refused rather than ignored, so a client bug shows.
+      const install = req.headers.get('x-kova-install')
+      if (install !== null && !isInstallId(install)) return json({ error: 'x-kova-install must be a lower-case UUID' }, 400, h)
+      const platform = req.headers.get('x-kova-platform')
+      if (platform !== null && !isPlatform(platform)) return json({ error: 'x-kova-platform must be ios, android or web' }, 400, h)
+
+      // The caller's session: a user access token, or the public key / nothing for anonymous.
+      const bearer = /^Bearer\s+(\S+)$/i.exec(req.headers.get('authorization') ?? '')?.[1]
+      if (bearer && !anonKeys.reduce((ok, k) => safeEqual(bearer, k) || ok, false)) {
+        let user: VerifiedUser | null
+        try {
+          user = verifyUser ? await verifyUser(bearer) : null
+        } catch (e) {
+          console.error('google: session check failed', (e as Error).message)
+          return unavailable()
+        }
+        if (!user) return json({ error: 'invalid session' }, 401, h)
+        if (!user.anonymous && user.id) userHash = await hmacHex(config.ipKey, `kova-google-user:${user.id}`)
+      }
+      if (install) installHash = await hmacHex(config.ipKey, `kova-google-install:${install}`)
+
       try {
         const { ip, source } = clientIp(req.headers, config.ipHeader)
         // Which header supplied the caller's IP (never the IP itself), once per instance: the
@@ -230,8 +317,12 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
         // For the rollout check (scripts/check-ip-header.sh): every reply says which header set the
         // caller's bucket, and gives a short one-way tag of that bucket. Neither reveals an address.
         Object.assign(h, { 'X-Kova-Ip-Source': source, 'X-Kova-Ip-Bucket': ipHash.slice(0, 12) })
-        const allowed = await store.takeIp(ipHash, config.limits.perIpPerMinute)
-        if (!allowed) return json({ error: 'Too many requests. Try again in a minute.' }, 429, h, 0, { 'Retry-After': '60' })
+        if (!(await store.takeMinute(`ip:${ipHash}`, config.limits.perIpPerMinute))) {
+          return json({ error: 'Too many requests. Try again in a minute.' }, 429, h, 0, { 'Retry-After': '60' })
+        }
+        if (userHash && !(await store.takeMinute(`user:${userHash}`, config.limits.perUserPerMinute))) {
+          return json({ error: 'Too many requests. Try again in a minute.' }, 429, h, 0, { 'Retry-After': '60' })
+        }
       } catch (e) {
         console.error('google rate limit failed', (e as Error).message)
         return unavailable()
@@ -239,8 +330,19 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
     }
 
     // Every body is checked before any spend is reserved.
-    const body = req.method === 'POST' ? asObject(await req.json().catch(() => null)) : null
-    if (route && req.method === 'POST' && !body) return json({ error: 'JSON object body required' }, 400, h)
+    let body: Record<string, unknown> | null = null
+    if (route && req.method === 'POST') {
+      const max = route === 'gemini' ? GEMINI_MAX_BODY_BYTES : MAX_BODY_BYTES
+      if (Number(req.headers.get('content-length') ?? 0) > max) return json({ error: 'request body too large' }, 413, h)
+      const text = await req.text().catch(() => '')
+      if (new TextEncoder().encode(text).length > max) return json({ error: 'request body too large' }, 413, h)
+      try {
+        body = asObject(JSON.parse(text))
+      } catch {
+        body = null
+      }
+      if (!body) return json({ error: 'JSON object body required' }, 400, h)
+    }
     const b = body ?? {}
 
     try {
@@ -325,12 +427,12 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
         const data = await replyBody(r)
         if (!r.ok) return json(data, r.status, h)
         if (!isHttpsUrl(data.photoUri)) return json({ error: 'unreadable Google reply' }, 502, h)
-        // The same redirect for every caller (no credentials; the key is already in the URL), so it
-        // is not varied by Origin: a page's CORS load and a plain retry may then share one cached
-        // redirect (the browser may still separate them by credentials mode; the client doesn't
-        // rely on it).
-        const { Vary: _vary, ...redirectHeaders } = h as Record<string, string>
-        return new Response(null, { status: 302, headers: { ...redirectHeaders, 'Access-Control-Allow-Origin': '*', Location: data.photoUri, 'Cache-Control': 'private, max-age=86400' } })
+        // The redirect is the same for every caller. It names the allowed origin (never `*`), and
+        // with a single allowed origin (production) it isn't varied by Origin, so a page's CORS
+        // load and a plain retry may share one cached redirect.
+        const redirectHeaders: Record<string, string> = { ...h }
+        if (config.origins.length === 1) delete redirectHeaders.Vary
+        return new Response(null, { status: 302, headers: { ...redirectHeaders, Location: data.photoUri, 'Cache-Control': 'private, max-age=86400' } })
       }
 
       if (route === 'list') {
@@ -375,6 +477,27 @@ export function createHandler({ config, store, fetch: fetchImpl }: Deps): (req: 
         else if (departureTime) transit.departureTime = departureTime
         const r = await google('https://routes.googleapis.com/directions/v2:computeRoutes', { method: 'POST', body: JSON.stringify(transit), fieldMask: TRANSIT_FIELDS }, 'transit')
         return json(await replyBody(r, 'routes'), r.status, h)
+      }
+
+      // iOS and Android: the request is rebuilt from the allowed fields (requests.ts).
+      const builders: Partial<Record<Route, (b: Record<string, unknown>) => BuildResult>> = {
+        autocomplete: buildAutocomplete,
+        textsearch: buildTextSearch,
+        nearbysearch: buildNearbySearch,
+        details: buildDetails,
+        routes: buildRoutes,
+        gemini: (body) => buildGemini(body, config.gemini?.models ?? [], config.gemini?.maxOutputTokens ?? 1024),
+      }
+      const build = route ? builders[route] : undefined
+      if (build) {
+        const built = build(b)
+        if (!built.ok) return json({ error: built.error }, 400, h)
+        if (built.sku && SIGNED_IN_ONLY_SKUS.has(built.sku) && !userHash) return json({ error: 'sign in required' }, 403, h)
+        if (built.api === 'gemini' && !config.geminiKey) return json({ error: 'GEMINI_API_KEY not configured' }, 500, h)
+        // The free id-only search still stops once this caller's budgets are used up.
+        if (!built.sku) await ensureFits('textPro', 1)
+        const r = await google(built.target, { method: built.method, body: built.body, fieldMask: built.fieldMask }, built.sku, built.api)
+        return json(await replyBody(r, built.list), r.status, h)
       }
 
       return json({ error: 'not found' }, 404, h)

@@ -28,7 +28,10 @@ Base URL: `{SUPABASE_URL}/functions/v1/google`
 - `400` `{"error": "..."}`: the request failed validation. Nothing was billed.
 - `401`: missing/wrong `apikey`, or a bad bearer token. `403`: origin not allowed, or the route
   needs a signed-in user (`{"error":"sign in required"}`).
-- `429` with `Retry-After`: a rate limit or a daily budget. The body's `error` says which.
+- `429` with `Retry-After`: a rate limit or a daily budget. A daily budget's body also has
+  `limit`: `global`, `anon`, `ip`, `user`, `install` or `anonx` (anonymous expensive calls; signing
+  in lifts it). Show a "sign in for more" hint on `anon` and `anonx`.
+- `413`: the body is over the route's size cap (16 KB; `/gemini` 128 KB).
 - `502`: Google's reply couldn't be read. `503` with `Retry-After`: Google features are switched
   off or the limits can't be checked.
 - Replies with Google content are `Cache-Control: private`. Clients may keep them on the device
@@ -182,7 +185,7 @@ error. Each call must fit **every** bucket that applies to it, per UTC day:
 | Per IP (pinned header, IPv6 /64) | everyone | `GOOGLE_IP_DAILY_BUDGET_USD` = 3 |
 | Per user (JWT `sub`) | signed-in | `GOOGLE_USER_DAILY_BUDGET_USD` = 3 |
 | Per install (`x-kova-install`) | callers sending it | `GOOGLE_INSTALL_DAILY_BUDGET_USD` = 2 |
-| Anonymous expensive, per IP | anonymous, expensive calls | `GOOGLE_ANON_EXPENSIVE_DAILY_USD` = 0.75 |
+| Anonymous expensive, per IP | anonymous, expensive calls | `GOOGLE_ANON_EXPENSIVE_DAILY_USD` = 1 |
 
 Plus per-minute request caps: `GOOGLE_IP_PER_MINUTE` (120) per IP and
 `GOOGLE_USER_PER_MINUTE` (60) per signed-in user. `/gemini` is signed-in only.

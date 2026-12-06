@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
   CACHE_TTL_SECONDS, DEFAULT_ORIGINS, DETAIL_FIELDS, LIST_FIELDS, SEARCH_ID_FIELDS, allowedOrigins, clientIp,
-  hasEnterpriseFields, ipBucket, isPlaceId, isTimestamp, limitsFrom, searchCacheKey, secondsToUtcMidnight,
+  geminiFrom, hasEnterpriseFields, ipBucket, isInstallId, isPlaceId, isPlatform, isTimestamp, limitsFrom, safeEqual, searchCacheKey,
+  secondsToUtcMidnight,
 } from './policy'
 
 describe('field masks', () => {
@@ -45,14 +46,47 @@ describe('cache rules follow Google’s terms', () => {
   })
 })
 
+describe('secrets and client headers', () => {
+  it('safeEqual compares whole strings', () => {
+    expect(safeEqual('abc', 'abc')).toBe(true)
+    expect(safeEqual('abc', 'abd')).toBe(false)
+    expect(safeEqual('abc', 'abcd')).toBe(false)
+    expect(safeEqual('', '')).toBe(true)
+    expect(safeEqual(null, 'abc')).toBe(false)
+    expect(safeEqual('abc', undefined)).toBe(false)
+  })
+  it('install ids are lower-case UUIDs; platforms are ios, android or web', () => {
+    expect(isInstallId('3f2b8c1e-9d4a-4b6f-8e2d-1a2b3c4d5e6f')).toBe(true)
+    expect(isInstallId('3F2B8C1E-9D4A-4B6F-8E2D-1A2B3C4D5E6F')).toBe(false)
+    expect(isInstallId('not-a-uuid')).toBe(false)
+    expect(isPlatform('ios')).toBe(true)
+    expect(isPlatform('windows')).toBe(false)
+  })
+  it('Gemini settings: allowlist from GEMINI_MODELS, output capped', () => {
+    const env = (vars: Record<string, string>) => (n: string) => vars[n]
+    expect(geminiFrom(env({}), ['m-1'])).toEqual({ models: ['m-1'], maxOutputTokens: 1024 })
+    expect(geminiFrom(env({ GEMINI_MODELS: 'a-1, b-2 ,Bad Model', GEMINI_MAX_OUTPUT_TOKENS: '99999' }), ['m-1'])).toEqual({ models: ['a-1', 'b-2'], maxOutputTokens: 8192 })
+  })
+})
+
 describe('limits and origins', () => {
   const env = (vars: Record<string, string>) => (n: string) => vars[n]
   it('defaults', () => {
-    expect(limitsFrom(env({}))).toEqual({ disabled: false, perIpPerMinute: 120, dailyBudgetMills: 20_000, ipDailyBudgetMills: 3_000 })
+    expect(limitsFrom(env({}))).toEqual({
+      disabled: false, perIpPerMinute: 120, perUserPerMinute: 60, dailyBudgetMills: 20_000, ipDailyBudgetMills: 3_000,
+      userDailyBudgetMills: 3_000, installDailyBudgetMills: 2_000, anonExpensiveDailyMills: 1_000, signedInReservedShare: 0.4,
+    })
   })
   it('kill switch and overrides', () => {
     expect(limitsFrom(env({ GOOGLE_DISABLED: 'true', GOOGLE_IP_PER_MINUTE: '30', GOOGLE_DAILY_BUDGET_USD: '7.5', GOOGLE_IP_DAILY_BUDGET_USD: '0.25' })))
-      .toEqual({ disabled: true, perIpPerMinute: 30, dailyBudgetMills: 7_500, ipDailyBudgetMills: 250 })
+      .toMatchObject({ disabled: true, perIpPerMinute: 30, dailyBudgetMills: 7_500, ipDailyBudgetMills: 250 })
+    expect(limitsFrom(env({
+      GOOGLE_USER_PER_MINUTE: '10', GOOGLE_USER_DAILY_BUDGET_USD: '1', GOOGLE_INSTALL_DAILY_BUDGET_USD: '0.5',
+      GOOGLE_ANON_EXPENSIVE_DAILY_USD: '0.2', GOOGLE_SIGNED_IN_RESERVED_SHARE: '0',
+    }))).toMatchObject({ perUserPerMinute: 10, userDailyBudgetMills: 1_000, installDailyBudgetMills: 500, anonExpensiveDailyMills: 200, signedInReservedShare: 0 })
+    // A share outside 0–0.9 falls back to the default rather than locking anonymous callers out.
+    expect(limitsFrom(env({ GOOGLE_SIGNED_IN_RESERVED_SHARE: '1' })).signedInReservedShare).toBe(0.4)
+    expect(limitsFrom(env({ GOOGLE_SIGNED_IN_RESERVED_SHARE: 'x' })).signedInReservedShare).toBe(0.4)
     expect(limitsFrom(env({ GOOGLE_DISABLED: '1' })).disabled).toBe(true)
     expect(limitsFrom(env({ GOOGLE_DISABLED: '0' })).disabled).toBe(false)
     expect(limitsFrom(env({ GOOGLE_DAILY_BUDGET_USD: '-5', GOOGLE_IP_PER_MINUTE: 'lots' }))).toMatchObject({ perIpPerMinute: 120, dailyBudgetMills: 20_000 })

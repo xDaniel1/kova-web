@@ -24,6 +24,7 @@ export function hasEnterpriseFields(mask: string): boolean {
 }
 
 export type Route = 'search' | 'list' | 'nearby' | 'photo' | 'transit'
+  | 'autocomplete' | 'textsearch' | 'nearbysearch' | 'details' | 'routes' | 'gemini'
 
 const DAY = 86_400
 /**
@@ -39,29 +40,76 @@ export const CACHE_TTL_SECONDS: Record<Route, number> = {
   nearby: 0,
   photo: 0,
   transit: 0,
+  autocomplete: 0,
+  textsearch: 0,
+  nearbysearch: 0,
+  details: 0,
+  routes: 0,
+  gemini: 0,
 }
 
 /**
  * What one Google call on each route costs, in mills (thousandths of a US dollar), which is the
  * list price per 1,000 calls above the free tier. Spend limits are counted in these units, so the
  * daily budget is in dollars rather than a call count that means different money per SKU.
+ * Where a SKU's price isn't certain the higher one is used: overcounting only tightens a budget.
  */
 export const COST_MILLS = {
-  details: 25, // Place Details Enterprise + Atmosphere (reviews, editorialSummary)
+  details: 25, // web place panel: Place Details Enterprise + Atmosphere (reviews, editorialSummary)
   photo: 7, // Place Details Photos
   list: 32, // Text Search Pro
   nearby: 32, // Nearby Search Pro
   transit: 5, // Routes: Compute Routes Essentials
+  // Mobile routes (requests.ts): priced by the field mask or options asked for.
+  autocomplete: 3, // Autocomplete Requests (per request; sessions that end in Details are cheaper)
+  detailsEssentials: 5,
+  detailsPro: 17,
+  detailsEnterprise: 20,
+  detailsAtmosphere: 25,
+  textPro: 32,
+  textEnterprise: 35,
+  textAtmosphere: 40,
+  nearbyPro: 32,
+  nearbyEnterprise: 35,
+  nearbyAtmosphere: 40,
+  routesEssentials: 5,
+  routesPro: 10, // traffic-aware, route modifiers, traffic on polyline
+  routesEnterprise: 15, // TRAFFIC_AWARE_OPTIMAL
+  // Gemini Flash generateContent, at most ~16k input + 1,024 output tokens (the body cap and the
+  // output clamp), rounded up.
+  gemini: 10,
 } as const
 export type Sku = keyof typeof COST_MILLS
+
+/**
+ * Calls that cost the most: an anonymous caller gets only a small daily allowance of these per
+ * network (GOOGLE_ANON_EXPENSIVE_DAILY_USD); signed-in users spend from their own budget.
+ */
+export const EXPENSIVE_SKUS: ReadonlySet<Sku> = new Set<Sku>([
+  'details', 'detailsEnterprise', 'detailsAtmosphere', 'textEnterprise', 'textAtmosphere',
+  'nearbyEnterprise', 'nearbyAtmosphere', 'routesPro', 'routesEnterprise', 'gemini',
+])
+
+/** Routes only signed-in (non-anonymous) users may call. */
+export const SIGNED_IN_ONLY_SKUS: ReadonlySet<Sku> = new Set<Sku>(['gemini'])
 
 export interface Limits {
   disabled: boolean
   perIpPerMinute: number
+  /** One signed-in user, requests per minute. */
+  perUserPerMinute: number
   /** All callers together, per UTC day, in mills. */
   dailyBudgetMills: number
   /** One caller IP, per UTC day, in mills: so one script can't spend the whole day's budget. */
   ipDailyBudgetMills: number
+  /** One signed-in user (JWT sub), per UTC day, in mills. */
+  userDailyBudgetMills: number
+  /** One install (x-kova-install), per UTC day, in mills. */
+  installDailyBudgetMills: number
+  /** Expensive calls (EXPENSIVE_SKUS) by anonymous callers from one IP, per UTC day, in mills. */
+  anonExpensiveDailyMills: number
+  /** Share of the global budget only signed-in users may use (0–0.9). */
+  signedInReservedShare: number
 }
 
 function positive(v: string | undefined, fallback: number): number {
@@ -69,14 +117,54 @@ function positive(v: string | undefined, fallback: number): number {
   return Number.isFinite(n) && n > 0 ? n : fallback
 }
 
+function share(v: string | undefined, fallback: number): number {
+  const n = Number(v)
+  return v !== undefined && v.trim() !== '' && Number.isFinite(n) && n >= 0 && n <= 0.9 ? n : fallback
+}
+
 /** Limits from the environment. GOOGLE_DISABLED=1 (or true) is the kill switch. */
 export function limitsFrom(env: (name: string) => string | undefined): Limits {
+  const usd = (name: string, fallback: number) => Math.round(positive(env(name), fallback) * 1000)
   return {
     disabled: /^(1|true|yes|on)$/i.test(env('GOOGLE_DISABLED')?.trim() ?? ''),
     perIpPerMinute: Math.floor(positive(env('GOOGLE_IP_PER_MINUTE'), 120)),
-    dailyBudgetMills: Math.round(positive(env('GOOGLE_DAILY_BUDGET_USD'), 20) * 1000),
-    ipDailyBudgetMills: Math.round(positive(env('GOOGLE_IP_DAILY_BUDGET_USD'), 3) * 1000),
+    perUserPerMinute: Math.floor(positive(env('GOOGLE_USER_PER_MINUTE'), 60)),
+    dailyBudgetMills: usd('GOOGLE_DAILY_BUDGET_USD', 20),
+    ipDailyBudgetMills: usd('GOOGLE_IP_DAILY_BUDGET_USD', 3),
+    userDailyBudgetMills: usd('GOOGLE_USER_DAILY_BUDGET_USD', 3),
+    installDailyBudgetMills: usd('GOOGLE_INSTALL_DAILY_BUDGET_USD', 2),
+    anonExpensiveDailyMills: usd('GOOGLE_ANON_EXPENSIVE_DAILY_USD', 1),
+    signedInReservedShare: share(env('GOOGLE_SIGNED_IN_RESERVED_SHARE'), 0.4),
   }
+}
+
+/** Gemini settings: the model allowlist (GEMINI_MODELS, comma-separated) and the output cap. */
+export function geminiFrom(env: (name: string) => string | undefined, defaults: readonly string[]): { models: string[]; maxOutputTokens: number } {
+  const listed = (env('GEMINI_MODELS') ?? '').split(',').map((s) => s.trim()).filter((s) => /^[a-z0-9.-]{1,64}$/.test(s))
+  const max = Math.floor(positive(env('GEMINI_MAX_OUTPUT_TOKENS'), 1024))
+  return { models: listed.length ? listed : [...defaults], maxOutputTokens: Math.min(max, 8192) }
+}
+
+/** Compares two secrets in time that doesn't depend on where they first differ. */
+export function safeEqual(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (typeof a !== 'string' || typeof b !== 'string') return false
+  const x = new TextEncoder().encode(a)
+  const y = new TextEncoder().encode(b)
+  // Always walk the longer input so the time doesn't reveal the expected length's prefix match.
+  const n = Math.max(x.length, y.length)
+  let diff = x.length ^ y.length
+  for (let i = 0; i < n; i++) diff |= (x[i] ?? 0) ^ (y[i] ?? 0)
+  return diff === 0
+}
+
+/** An install id: a lower-case UUID (x-kova-install). */
+export function isInstallId(v: unknown): v is string {
+  return typeof v === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(v)
+}
+
+export const PLATFORMS = ['ios', 'android', 'web'] as const
+export function isPlatform(v: unknown): v is (typeof PLATFORMS)[number] {
+  return typeof v === 'string' && (PLATFORMS as readonly string[]).includes(v)
 }
 
 /** Seconds until the daily budgets reset (UTC midnight), for Retry-After. */
