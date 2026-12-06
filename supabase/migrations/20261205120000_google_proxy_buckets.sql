@@ -73,7 +73,7 @@ begin
        or coalesce(array_length(p_keys, 1), 0) not between 1 and 8
        or array_length(p_keys, 1) is distinct from array_length(p_budgets, 1)
        or (select count(distinct k) from unnest(p_keys) k) <> array_length(p_keys, 1)
-       or exists (select 1 from unnest(p_keys) k where k !~ '^(global|anon|(ip|ipu|user|install|anonx):[0-9a-f]{64})$')
+       or exists (select 1 from unnest(p_keys) k where k !~ '^(global|anon|(ip|ipu|user|install|anonx|bus):[0-9a-f]{64})$')
        or exists (select 1 from unnest(p_budgets) b where b is null or b < 0) then
         raise exception 'bad buckets';
     end if;
@@ -128,7 +128,7 @@ begin
         raise exception 'bad release';
     end if;
     for k in select x from unnest(p_keys) x order by x loop
-        if k !~ '^(global|anon|(ip|ipu|user|install|anonx):[0-9a-f]{64})$' then
+        if k !~ '^(global|anon|(ip|ipu|user|install|anonx|bus):[0-9a-f]{64})$' then
             raise exception 'bad key';
         end if;
         update public.google_counters set count = greatest(0, count - p_mills) where bucket = 'spend:' || k || ':' || p_day;
@@ -157,7 +157,7 @@ begin
         raise exception 'bad charge';
     end if;
     for k in select x from unnest(p_keys) x order by x loop
-        if k !~ '^(global|anon|(ip|ipu|user|install|anonx):[0-9a-f]{64})$' then
+        if k !~ '^(global|anon|(ip|ipu|user|install|anonx|bus):[0-9a-f]{64})$' then
             raise exception 'bad key';
         end if;
         insert into public.google_counters as c (bucket, count, expires_at)

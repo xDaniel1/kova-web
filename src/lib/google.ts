@@ -127,12 +127,12 @@ const photoURLs = new Map<string, string>()
 
 // An <img> can't send the user's token, so a signed-in user's photo URLs carry a photo ticket
 // instead (the proxy's POST /photo-ticket): the photos then spend from that user's budget, not the
-// anonymous share. One ticket per user per UTC day, so photo URLs stay the same all day and the
-// browser's cached redirects keep working. The ticket names no user id (it holds a keyed hash).
-let ticket: { user: string; value: string; day: string } | null = null
+// anonymous share. One ticket per user per 4-hour UTC window, so photo URLs stay the same within
+// it and the browser's cached redirects keep working, while a ticket copied out of a URL is only
+// good for a few hours. The ticket names no user id (it holds a keyed hash).
+let ticket: { user: string; value: string; expiresAt: number } | null = null
 let ticketWanted: string | null = null
 
-const utcDay = () => new Date().toISOString().slice(0, 10).replace(/-/g, '')
 
 /** The ticket for `user` (null: signed out, no ticket). Fetches one when there is none for today.
  *  Resolves false when that failed (offline, the proxy busy) and is worth retrying: photos stay
@@ -151,7 +151,7 @@ export async function setPhotoTicketUser(user: string | null): Promise<boolean> 
     ticket = null
     return true
   }
-  if (ticket?.user === user && ticket.day === utcDay()) return true
+  if (ticket?.user === user && Date.now() < ticket.expiresAt) return true
   if (ticket?.user !== user) ticket = null
   try {
     const { data: { session } } = await supabase.auth.getSession()
@@ -160,17 +160,19 @@ export async function setPhotoTicketUser(user: string | null): Promise<boolean> 
     const headers = { ...baseHeaders(), Authorization: `Bearer ${session.access_token}` }
     const res = await fetch(`${BASE}/photo-ticket`, { method: 'POST', headers, body: '{}' })
     if (!res.ok) return ticketWanted !== user
-    const data = (await res.json()) as { ticket?: unknown; day?: unknown }
+    const data = (await res.json()) as { ticket?: unknown; window?: unknown; expiresAt?: unknown }
     // Only for the user it was asked for, if they are still the one signed in.
     if (ticketWanted !== user) return true
-    if (typeof data.ticket === 'string' && /^\d{8}\.[0-9a-f]{64}\.[0-9a-f]{32}$/.test(data.ticket) && typeof data.day === 'string' && data.ticket.startsWith(`${data.day}.`)) {
-      // A new day's ticket replacing yesterday's: URLs made with the old one would load anonymously
-      // once it lapses, so photos shown from now on get fresh URLs (one reload per day at most).
+    const expiresAt = typeof data.expiresAt === 'string' ? Date.parse(data.expiresAt) : NaN
+    if (typeof data.ticket === 'string' && /^\d{10}\.[0-9a-f]{64}\.[0-9a-f]{32}$/.test(data.ticket) && typeof data.window === 'string' && data.ticket.startsWith(`${data.window}.`)
+      && expiresAt > Date.now() && expiresAt <= Date.now() + 5 * 3_600_000) {
+      // The next window's ticket replacing the last: URLs made with the old one would load
+      // anonymously once it lapses, so photos shown from now on get fresh URLs.
       if (ticket && ticket.value !== data.ticket) {
         photoURLs.clear()
         firstLoads.clear()
       }
-      ticket = { user, value: data.ticket, day: data.day }
+      ticket = { user, value: data.ticket, expiresAt }
       return true
     }
     return false
@@ -203,6 +205,11 @@ export function photoFirstLoadURL(url: string): string {
   return next
 }
 const firstLoads = new Map<string, string>()
+
+/** When the current photo ticket stops being issued (ms since epoch), or null without one. */
+export function photoTicketExpiry(): number | null {
+  return ticket?.expiresAt ?? null
+}
 
 /** For tests: the current photo ticket's value. */
 export function currentPhotoTicket(): string | null {

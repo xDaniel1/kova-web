@@ -24,7 +24,16 @@ const GUEST_KEY = 'kova.snapshot.v2.guest'
 const userKey = (id: string) => `kova.snapshot.v2.user.${id}`
 const pendingKey = (id: string) => `kova.pending.v2.user.${id}`
 const syncedKey = (id: string) => `kova.synced.v2.user.${id}`
-const serverKey = (id: string) => `kova.sync-base.v2.user.${id}`
+/** The shared server-base key of build 5b3b741: one per account for every tab, which let a
+ *  stale tab rebase onto another tab's base. Only removed now. */
+const legacyServerKey = (id: string) => `kova.sync-base.v2.user.${id}`
+/** The server copy the pending change was made against: `{ pendingAt, base }`, where pendingAt is
+ *  the pending copy's updatedAt (a record that doesn't match the pending copy is ignored). */
+const pendingBaseKey = (id: string) => `kova.pending-base.v2.user.${id}`
+/** A pending change kept after a sign-out the user didn't ask for (expired session, signed out
+ *  everywhere): `{ heldAt, pending, base }`, offered again when the same account signs in. */
+const heldKey = (id: string) => `kova.held.v2.user.${id}`
+const HELD_FOR_MS = 30 * 86_400_000
 
 export const emptySnapshot = (): Snapshot => ({ favorites: [], recents: [], updatedAt: new Date(0).toISOString() })
 
@@ -51,6 +60,26 @@ function read(key: string): Snapshot | null {
     return null // Private mode or blocked storage.
   }
 }
+
+function readJSON(key: string): Record<string, unknown> | null {
+  try {
+    const v = JSON.parse(localStorage.getItem(key) ?? 'null') as unknown
+    return v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : null
+  } catch {
+    return null
+  }
+}
+
+function writeJSON(key: string, value: unknown): void {
+  try {
+    if (value === null) localStorage.removeItem(key)
+    else localStorage.setItem(key, JSON.stringify(value))
+  } catch {
+    // Storage blocked: the in-memory copy is still correct for this session.
+  }
+}
+
+const asSnapshot = (v: unknown): Snapshot | null => (v ? parse(JSON.stringify(v)) : null)
 
 function write(key: string, snapshot: Snapshot | null): void {
   try {
@@ -131,21 +160,67 @@ export function loadPending(owner: string): Snapshot | null {
   return read(pendingKey(owner))
 }
 
-export function savePending(owner: string, snapshot: Snapshot): void {
+/**
+ * Saves the pending change. Its base (the server copy it was made against, for rebasePending):
+ * - `{ base, replace: true }`: exactly `base` (the change was just rebased onto that server copy);
+ * - otherwise a pending change already waiting keeps its base, since the edits it holds (from
+ *   any tab) accumulated since then; with none waiting, `base` (this tab's last server copy).
+ */
+export function savePending(owner: string, snapshot: Snapshot, opts: { base?: Snapshot | null; replace?: boolean } = {}): void {
+  const base = opts.replace ? opts.base ?? null : loadPending(owner) ? loadPendingBase(owner) : opts.base ?? null
   write(pendingKey(owner), snapshot)
+  writeJSON(pendingBaseKey(owner), { pendingAt: snapshot.updatedAt, base })
+}
+
+/** The server copy the pending change was made against, or null (unknown: a rebase then keeps
+ *  everything on the server and adds the pending places, never deleting). */
+export function loadPendingBase(owner: string): Snapshot | null {
+  const rec = readJSON(pendingBaseKey(owner))
+  const pending = loadPending(owner)
+  if (!rec || !pending || rec.pendingAt !== pending.updatedAt) return null
+  return asSnapshot(rec.base)
 }
 
 /** Clears the pending change once `pushed` is on the server, unless a newer one replaced it. */
 export function clearPending(owner: string, pushed: Snapshot): void {
   const pending = loadPending(owner)
-  if (pending && JSON.stringify(pending) === JSON.stringify(pushed)) write(pendingKey(owner), null)
+  if (pending && JSON.stringify(pending) === JSON.stringify(pushed)) {
+    write(pendingKey(owner), null)
+    writeJSON(pendingBaseKey(owner), null)
+  }
 }
 
-/** Removes this account's copy from the device (sign-out). */
-export function forgetUser(owner: string): void {
+/** Sign-out the user didn't start: keeps the account's unsent change (with its base) aside, so
+ *  it can be offered again when the same account signs in. Nothing when nothing is pending. */
+export function holdPending(owner: string, now = Date.now()): void {
+  const pending = loadPending(owner)
+  if (pending) writeJSON(heldKey(owner), { heldAt: now, pending, base: loadPendingBase(owner) })
+}
+
+/** The change held for this account, if any and not older than 30 days (an older one is dropped). */
+export function heldPending(owner: string, now = Date.now()): { pending: Snapshot; base: Snapshot | null } | null {
+  const rec = readJSON(heldKey(owner))
+  const pending = asSnapshot(rec?.pending)
+  if (!rec || !pending || typeof rec.heldAt !== 'number' || now - rec.heldAt > HELD_FOR_MS) {
+    if (rec) writeJSON(heldKey(owner), null)
+    return null
+  }
+  return { pending, base: asSnapshot(rec.base) }
+}
+
+/** Drops the held change (restored as pending, or discarded by the user). */
+export function clearHeld(owner: string): void {
+  writeJSON(heldKey(owner), null)
+}
+
+/** Removes this account's copy from the device (sign-out). A held change (holdPending) stays only
+ *  when `keepHeld` (a sign-out the user didn't ask for). */
+export function forgetUser(owner: string, { keepHeld = false } = {}): void {
+  if (!keepHeld) writeJSON(heldKey(owner), null)
   write(userKey(owner), null)
   write(pendingKey(owner), null)
-  write(serverKey(owner), null)
+  writeJSON(pendingBaseKey(owner), null)
+  writeJSON(legacyServerKey(owner), null)
   try {
     localStorage.removeItem(syncedKey(owner))
   } catch {
@@ -240,14 +315,6 @@ export async function fetchRemote(userID: string): Promise<Snapshot | null> {
   }
 }
 
-export function loadServerBase(owner: string): Snapshot | null {
-  return read(serverKey(owner))
-}
-
-export function saveServerBase(owner: string, snapshot: Snapshot | null): void {
-  write(serverKey(owner), snapshot)
-}
-
 function applyEdits<T extends { id: string }>(base: T[], local: T[], remote: T[]): T[] {
   const before = new Map(base.map((entry) => [entry.id, entry]))
   const edited = new Map(local.map((entry) => [entry.id, entry]))
@@ -280,6 +347,8 @@ export async function pushRemote(userID: string, snapshot: Snapshot, expected: s
     ? table.upsert({ user_id: userID, ...values }, { ignoreDuplicates: true })
     : table.update(values).eq('user_id', userID).eq('updated_at', expected)
   const { data, error } = await write.select('updated_at')
+  // The database refused it as stale (sync_snapshots_newest_wins): another device wrote first.
+  if (error && (error as { code?: string }).code === '40001') throw new SyncConflict('Server snapshot is newer')
   if (error) throw error
   if (data?.length !== 1 || Date.parse(data[0].updated_at) !== Date.parse(snapshot.updatedAt)) throw new SyncConflict('Server snapshot changed')
 }
@@ -288,4 +357,24 @@ export async function pushRemote(userID: string, snapshot: Snapshot, expected: s
 export function reconcile(local: Snapshot, remote: Snapshot | null): Snapshot {
   if (!remote) return local
   return Date.parse(remote.updatedAt) >= Date.parse(local.updatedAt) ? remote : local
+}
+
+/** Set just before a sign-out the user asked for, so every tab of this browser can tell it from
+ *  one they didn't ask for (only the time is kept, no account id). */
+const SIGN_OUT_KEY = 'kova.user-signed-out.v2'
+export function markUserSignOut(now = Date.now()): void {
+  try {
+    localStorage.setItem(SIGN_OUT_KEY, String(now))
+  } catch {
+    // Storage blocked: this tab still knows (its own sign-out goes through signOutClean).
+  }
+}
+/** Whether a sign-out happening now was asked for by the user (in any tab, in the last minute). */
+export function userSignedOut(now = Date.now()): boolean {
+  try {
+    const at = Number(localStorage.getItem(SIGN_OUT_KEY))
+    return Number.isFinite(at) && at > 0 && now - at >= 0 && now - at < 60_000
+  } catch {
+    return false
+  }
 }

@@ -81,6 +81,9 @@ describe('secrets and client headers', () => {
     const price = { inPerM: 0.5, outPerM: 3 }
     expect(geminiMaxMills({ ...price, inputTokens: 10_000 }, 9216)).toBe(Math.ceil((10_000 * 0.5 + 9216 * 3) / 1e6 * 1000))
     expect(geminiMaxMills({ inPerM: 1000, outPerM: 1000, inputTokens: 1_000_000 }, 16_384)).toBe(1_016_384)
+    // From the request's size: bytes + 4096 framing tokens, capped at the context.
+    expect(geminiMaxMills({ ...price, inputTokens: 10_000 }, 9216, 1000)).toBe(Math.ceil(((1000 + 4096) * 0.5 + 9216 * 3) / 1e6 * 1000))
+    expect(geminiMaxMills({ ...price, inputTokens: 10_000 }, 9216, 1_000_000)).toBe(geminiMaxMills({ ...price, inputTokens: 10_000 }, 9216))
     expect(geminiUsedMills(price, { promptTokenCount: 2000, candidatesTokenCount: 100, thoughtsTokenCount: 900 })).toBe(Math.ceil((2000 * 0.5 + 1000 * 3) / 1e6 * 1000))
     expect(geminiUsedMills(price, undefined)).toBeNull()
     expect(geminiUsedMills(price, { candidatesTokenCount: 5 })).toBeNull()
@@ -91,7 +94,7 @@ describe('limits and origins', () => {
   const env = (vars: Record<string, string>) => (n: string) => vars[n]
   it('defaults', () => {
     expect(limitsFrom(env({}))).toEqual({
-      disabled: false, perIpPerMinute: 120, signedInIpPerMinute: 600, ipLookupsPerMinute: 60, perUserPerMinute: 120, signedInIpDailyBudgetMills: 15_000, dailyBudgetMills: 20_000, ipDailyBudgetMills: 3_000,
+      disabled: false, perIpPerMinute: 120, signedInIpPerMinute: 600, ipLookupsPerMinute: 60, busIpDaily: 2000, perUserPerMinute: 120, signedInIpDailyBudgetMills: 15_000, dailyBudgetMills: 20_000, ipDailyBudgetMills: 3_000,
       userDailyBudgetMills: 3_000, installDailyBudgetMills: 2_000, anonExpensiveDailyMills: 1_000, signedInReservedShare: 0.4,
     })
   })
@@ -157,13 +160,17 @@ describe('photo tickets', () => {
   it('are valid on their day and the first hour after, and only with the right key', async () => {
     const { photoTicket, checkPhotoTicket } = await import('./policy')
     const user = 'a'.repeat(64)
-    const t = await photoTicket('k', user, '20261205')
-    expect(await checkPhotoTicket('k', t, new Date('2026-12-05T12:00:00Z'))).toBe(user)
-    expect(await checkPhotoTicket('k', t, new Date('2026-12-06T00:30:00Z'))).toBe(user)
-    expect(await checkPhotoTicket('k', t, new Date('2026-12-06T01:30:00Z'))).toBeNull()
-    expect(await checkPhotoTicket('k', t, new Date('2026-12-04T23:00:00Z'))).toBeNull()
-    expect(await checkPhotoTicket('other', t, new Date('2026-12-05T12:00:00Z'))).toBeNull()
-    expect(await checkPhotoTicket('k', t.replace(user, 'b'.repeat(64)), new Date('2026-12-05T12:00:00Z'))).toBeNull()
+    const t = await photoTicket('k', user, '2026120508') // 08:00–12:00 UTC
+    expect(await checkPhotoTicket('k', t, new Date('2026-12-05T08:00:00Z'))).toBe(user)
+    expect(await checkPhotoTicket('k', t, new Date('2026-12-05T11:59:00Z'))).toBe(user)
+    expect(await checkPhotoTicket('k', t, new Date('2026-12-05T12:10:00Z'))).toBe(user) // 15 min grace
+    expect(await checkPhotoTicket('k', t, new Date('2026-12-05T12:20:00Z'))).toBeNull()
+    expect(await checkPhotoTicket('k', t, new Date('2026-12-05T07:59:00Z'))).toBeNull()
+    expect(await checkPhotoTicket('other', t, new Date('2026-12-05T09:00:00Z'))).toBeNull()
+    expect(await checkPhotoTicket('k', t.replace(user, 'b'.repeat(64)), new Date('2026-12-05T09:00:00Z'))).toBeNull()
+    expect(await checkPhotoTicket('k', `20261205.${user}.${'0'.repeat(32)}`, new Date('2026-12-05T09:00:00Z'))).toBeNull() // old day format
+    const { ticketWindow } = await import('./policy')
+    expect(ticketWindow(new Date('2026-12-05T23:30:00Z'))).toEqual({ window: '2026120520', endsAt: new Date('2026-12-06T00:00:00Z') })
     expect(await checkPhotoTicket('k', null)).toBeNull()
     expect(await checkPhotoTicket('k', 'junk')).toBeNull()
   })

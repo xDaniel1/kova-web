@@ -22,6 +22,17 @@
     - **The signed-out map position has its own key** (`kova.camera.v2.guest`); the old shared `kova.camera.v1`, which could hold a previous account's location, is deleted unread.
     - **Photo tickets retry** after a failed fetch (5 s, 15 s, 1 min, then every 5 min, and on reconnect), and a lazy photo picks up the current ticket when it first comes on screen. A photo already loading keeps its URL.
     - **The service worker never stores the sign-in redirect** (`?code=`), and stores pages without the URL they were fetched from. Cache version `kova-v3` drops copies stored before.
+  - **Review round 4 (Opus, 7/10 on `5b3b741`):**
+    - **Two tabs of one account no longer undo each other's changes.** A tab reloads the account's places when another tab changes them, so its next change starts from the current copy. The server copy a pending change was made against is stored with that change (and kept while more edits from any tab add to it), instead of one shared base that a stale tab could rebase onto. Pushes from all tabs of an account take turns (`navigator.locks`).
+    - **A sign-out the user didn't ask for** (session expired, signed out everywhere) no longer drops an unsent change: it is kept aside for 30 days and offered when the same account signs in again. A sign-out the user asked for (in any tab) still sends it first or asks before dropping it. Nothing of the account is shown while signed out.
+    - **Gemini reserves from the request's size,** not the model's full 1M-token context: the request's bytes plus 4,096 framing tokens, and the output ceiling. A short prompt holds about $0.15 instead of $2.76, so a few overlapping calls can't fill the day's budget. A shared budget that is full while Gemini calls are in flight answers `Retry-After: 60`, not midnight.
+    - **`sync_snapshots` refuses instead of skipping:** a stale write fails with SQLSTATE 40001 and a time more than 5 minutes ahead of the database clock with 23514 (rows already in the future are brought back to now). The web treats 40001 as a conflict (fetch, merge, push again). iOS and Android keep working; a stale upsert now fails instead of landing, and they should handle 40001 the same way.
+    - **Photo tickets last 4 hours** (one per UTC window, plus 15 minutes), not a day.
+    - **Photo retries:** a photo that needed the no-CORS fallback gets one timed retry instead of two, and the comment now says which failed loads are billed.
+    - **MTA Bus Time has a daily allowance per network** (`GOOGLE_BUS_IP_DAILY`, 2,000).
+    - **Website links on the place panel** are shown only for valid http(s) addresses (a malformed one no longer breaks the panel, and `javascript:` or `data:` links are never shown).
+    - **Docs:** the legacy spend carry is coarse (only the global and per-network totals carry over), and `ALLOWED_ORIGINS` stops other websites' pages, not scripts or apps.
+    - **CI:** the deploy workflow runs the SQL checks before building, so a deploy waits for them.
   - **Before deploying:** see `docs/google-cost.md` → Rollout (migrations first, then the function, then the web and app builds; rotate the old keys).
 
 - **Lower Google cost.**

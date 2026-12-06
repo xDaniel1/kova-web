@@ -16,7 +16,7 @@ function config(over: Partial<Config['limits']> = {}): Config {
   return {
     googleKey: 'g', anonKeys: [ANON], bundleId: 'b', origins: [ORIGIN], ipKey: 'test-secret',
     limits: {
-      disabled: false, perIpPerMinute: 5, signedInIpPerMinute: 100, ipLookupsPerMinute: 100, perUserPerMinute: 100, dailyBudgetMills: 1000, ipDailyBudgetMills: 1000, signedInIpDailyBudgetMills: 1000,
+      disabled: false, perIpPerMinute: 5, signedInIpPerMinute: 100, ipLookupsPerMinute: 100, busIpDaily: 1000, perUserPerMinute: 100, dailyBudgetMills: 1000, ipDailyBudgetMills: 1000, signedInIpDailyBudgetMills: 1000,
       userDailyBudgetMills: 1000, installDailyBudgetMills: 1000, anonExpensiveDailyMills: 1000, signedInReservedShare: 0, ...over,
     },
   }
@@ -695,7 +695,8 @@ describe('mobile routes', () => {
     expect(await spent('/routes', transit)).toBe(COST_MILLS.routesPro)
     expect(await spent('/places/autocomplete', { input: 'x' })).toBe(COST_MILLS.autocomplete)
     // The fake reply has no usageMetadata, so the whole upper bound stays reserved.
-    expect(await spent('/gemini', gemini)).toBe(Math.ceil((65_536 * 0.5 + (1024 + 8192) * 3) / 1e6 * 1000))
+    // Sized from the request: its bytes plus the framing allowance, never the model's full context.
+    expect(await spent('/gemini', gemini)).toBe(30)
   })
 
   it('refuses masks, fields and values outside the contract before any spend or Google call', async () => {
@@ -757,12 +758,44 @@ describe('mobile routes', () => {
     expect(store.reserved[0]).toBeDefined()
   })
 
-  it('Gemini requires room for the upstream input ceiling even for a short prompt', async () => {
+  it('Gemini requires room for its request’s input bound and the output ceiling', async () => {
     const store = new MemoryStore()
-    const handle = createHandler({ config: geminiConfig({ userDailyBudgetMills: 60 }), store, fetch: anyGoogle().f, verifyUser })
+    const handle = createHandler({ config: geminiConfig({ userDailyBudgetMills: 29 }), store, fetch: anyGoogle().f, verifyUser })
     const res = await handle(request('/gemini', gemini, mobile(signedIn())))
-    expect(res.status).toBe(429) // the model's input and output ceilings cost 61 mills
+    expect(res.status).toBe(429) // (bytes + 4096 framing) input and 9216 output tokens cost 30 mills
     expect((await res.json()).limit).toBe('user')
+    // A user budget that is full while their own Gemini calls settle: try again in a minute.
+    expect(res.headers.get('Retry-After')).toBe('60')
+  })
+
+  it('a long conversation reserves more than a short one, and never more than the model’s context', async () => {
+    const long = { ...gemini, contents: [{ role: 'user', parts: [{ text: 'x'.repeat(100_000) }] }] }
+    const store = new MemoryStore()
+    const handle = createHandler({ config: geminiConfig(), store, fetch: (async () => new Promise<Response>(() => {})) as typeof fetch, verifyUser })
+    void handle(request('/gemini', long, mobile(signedIn())))
+    await vi.waitFor(() => expect(store.daily).toBeGreaterThan(0))
+    expect(store.daily).toBe(Math.ceil((65_536 * 0.5 + (1024 + 8192) * 3) / 1e6 * 1000)) // capped at 65,536 tokens
+  })
+
+  it('eight overlapping Gemini calls hold only a small part of the day’s budget', async () => {
+    const store = new MemoryStore()
+    const cfg = { ...geminiConfig({ dailyBudgetMills: 20_000, userDailyBudgetMills: 3_000, signedInIpDailyBudgetMills: 20_000 }), gemini: { models: ['gemini-3.5-flash'], maxOutputTokens: 1024, maxThinkingTokens: 8192, pricing: { 'gemini-3.5-flash': { inPerM: 2.5, outPerM: 15, inputTokens: 1_048_576 } } } }
+    const handle = createHandler({ config: cfg, store, fetch: (async () => new Promise<Response>(() => {})) as typeof fetch, verifyUser })
+    for (let i = 0; i < 8; i++) void handle(request('/gemini', { ...gemini, model: 'gemini-3.5-flash' }, mobile(signedIn())))
+    await vi.waitFor(() => expect(store.reserved).toHaveLength(8))
+    expect(store.daily).toBeLessThan(2_000) // was 8 × $2.76 = $22: the whole $20 day
+  })
+
+  it('a global budget full of in-flight Gemini reservations says “in a minute”; a spent one says “tomorrow”', async () => {
+    const store = new MemoryStore()
+    const handle = createHandler({ config: geminiConfig({ dailyBudgetMills: 40 }), store, fetch: (async () => new Promise<Response>(() => {})) as typeof fetch, verifyUser })
+    void handle(request('/gemini', gemini, mobile(signedIn())))
+    await vi.waitFor(() => expect(store.reserved).toHaveLength(1))
+    const busy = await handle(request('/places/details', placeDetails(), mobile(signedIn())))
+    expect(busy.status).toBe(429)
+    expect(busy.headers.get('Retry-After')).toBe('60')
+    const spent = createHandler({ config: config({ dailyBudgetMills: 1 }), store: new MemoryStore(), fetch: anyGoogle().f, verifyUser })
+    expect(Number((await spent(request('/places/details', placeDetails(), mobile()))).headers.get('Retry-After'))).toBeGreaterThan(60)
   })
 
   it('a streamed body over the cap is refused without reading it all', async () => {
@@ -1035,8 +1068,10 @@ describe('Gemini settles on real usage', () => {
   it('the limit sent to Gemini (answer + thinking) is what the reservation covers', async () => {
     const store = new MemoryStore()
     let sent: Record<string, unknown> = {}
+    let bytes = 0
     const f = (async (_: RequestInfo | URL, init?: RequestInit) => {
       sent = JSON.parse(String(init?.body))
+      bytes = new TextEncoder().encode(String(init?.body)).length
       return new Response(JSON.stringify({ candidates: [] }))
     }) as typeof fetch
     await createHandler({ config: geminiConfig(), store, fetch: f, verifyUser })(request('/gemini', gemini, mobile(signedIn())))
@@ -1044,7 +1079,7 @@ describe('Gemini settles on real usage', () => {
     expect(gen.maxOutputTokens).toBe(1024 + 8192)
     expect(gen.thinkingConfig.thinkingLevel).toBe('LOW')
     // No usage in the reply: the whole reservation is kept, and it covers every billable token.
-    expect(store.daily).toBe(Math.ceil((65_536 * 0.5 + gen.maxOutputTokens * 3) / 1e6 * 1000))
+    expect(store.daily).toBe(Math.ceil(((bytes + 4096) * 0.5 + gen.maxOutputTokens * 3) / 1e6 * 1000))
   })
 })
 
@@ -1055,10 +1090,13 @@ describe('photo tickets (web photos spend from the signed-in user’s budget)', 
     expect((await handle(request('/photo-ticket', {}, signedIn(ANON_USER_TOKEN)))).status).toBe(403)
     const res = await handle(request('/photo-ticket', {}, signedIn()))
     expect(res.status).toBe(200)
-    const { ticket, day } = await res.json()
-    expect(ticket).toMatch(/^\d{8}\.[0-9a-f]{64}\.[0-9a-f]{32}$/)
+    const { ticket, window, expiresAt } = await res.json()
+    expect(ticket).toMatch(/^\d{10}\.[0-9a-f]{64}\.[0-9a-f]{32}$/)
     expect(ticket).not.toContain('user-1')
-    expect(ticket.startsWith(day)).toBe(true)
+    expect(ticket.startsWith(`${window}.`)).toBe(true)
+    const left = Date.parse(expiresAt) - Date.now()
+    expect(left).toBeGreaterThan(0)
+    expect(left).toBeLessThanOrEqual(4 * 3_600_000)
   })
 
   it('a photo with a valid ticket spends from that user’s buckets; a bad ticket is just anonymous', async () => {
@@ -1181,6 +1219,17 @@ describe('MTA Bus Time (POST /mta/bus-arrivals)', () => {
     const res = await createHandler({ config: busConfig(), store: new MemoryStore(), fetch: down, verifyUser })(ask({ line: 'M15', stopId: '1' }))
     expect(res.status).toBe(502)
     expect(JSON.stringify(await res.json())).not.toContain('mta-secret')
+  })
+  it('has a daily allowance per network (cached answers count too), separate from Google spend', async () => {
+    const store = new MemoryStore()
+    const handle = createHandler({ config: { ...config({ perIpPerMinute: 100, busIpDaily: 2 }), busTimeKey: 'k' }, store, fetch: busGoogle().f, verifyUser })
+    const statuses = []
+    for (let i = 0; i < 3; i++) statuses.push((await handle(ask({ line: 'M15+', stopId: '308209' }))).status)
+    expect(statuses).toEqual([200, 200, 429])
+    const refused = await handle(ask({ line: 'M15+', stopId: '308209' }))
+    expect((await refused.json()).limit).toBe('bus')
+    expect(Number(refused.headers.get('Retry-After'))).toBeGreaterThan(60)
+    expect(store.daily).toBe(0)
   })
   it('does not depend on the Google key or the Google kill switch', async () => {
     const g = busGoogle()

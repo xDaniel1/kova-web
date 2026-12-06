@@ -35,6 +35,8 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad, ea
   // (lib/photoMode): plain straight away once the photo host is known to refuse CORS.
   const [cors, setCors] = useState<'anonymous' | undefined>(() => (crossOrigin ? photoCrossOrigin() : undefined))
   const [retried, setRetried] = useState(false)
+  /** Some attempt of this photo has fallen back to a load without CORS (a second proxy call). */
+  const [usedFallback, setUsedFallback] = useState(false)
   const [missing, setMissing] = useState(false)
   const [attempt, setAttempt] = useState(0)
   const [retryDue, setRetryDue] = useState(false)
@@ -50,6 +52,7 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad, ea
     setShownSrc(src)
     setMissing(false)
     setRetried(false)
+    setUsedFallback(false)
     setAttempt(0)
     setRetryDue(false)
     const token = workingRetryToken(src)
@@ -72,15 +75,20 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad, ea
   }, [visible, crossOrigin, src])
 
   // A failure may be temporary (a 429 or 503 while limits reset or during rollout): try again
-  // after 30–40 s, at most twice, each time with a fresh redirect (newRetryToken) and the
-  // session's photo mode at that moment. A retry that comes due while the photo is off screen
-  // waits until it's back on screen: a photo nobody is looking at isn't fetched (each retry
-  // that works is a billed call). Failed photo calls aren't billed.
+  // after 30–40 s, each time with a fresh redirect (newRetryToken) and the session's photo mode at
+  // that moment. A retry that comes due while the photo is off screen waits until it's back on
+  // screen: a photo nobody is looking at isn't fetched.
+  // Billing: the proxy pays for a photo when Google answers its media call with the image's
+  // address, before the browser fetches the image itself. So a load that the proxy refused
+  // (429/503) costs nothing, but one that failed afterwards (the image host refused CORS, or the
+  // image didn't load) was billed. A photo that has needed the no-CORS fallback (two proxy calls in
+  // one attempt) gets one timed retry; otherwise two.
+  const maxRetries = usedFallback ? 1 : 2
   useEffect(() => {
-    if (!missing || attempt >= 2) return
+    if (!missing || attempt >= maxRetries) return
     const t = setTimeout(() => setRetryDue(true), 30_000 + Math.random() * 10_000) // spread out
     return () => clearTimeout(t)
-  }, [missing, attempt])
+  }, [missing, attempt, maxRetries])
   useEffect(() => {
     // Also for the eager hero: its first load doesn't wait, but a retry does wait until it's seen.
     if (!missing || !slot.current) return
@@ -99,7 +107,7 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad, ea
     setMissing(false)
   }, [missing, retryDue, onScreen, crossOrigin, src])
   // Out of retries: let the owner react (the place panel may refresh expired photo names).
-  const gaveUp = missing && attempt >= 2
+  const gaveUp = missing && attempt >= maxRetries
   useEffect(() => {
     if (gaveUp) onGiveUp?.()
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -116,6 +124,7 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad, ea
     if (cors) corsPhotoFailed()
     if (cors && retryPhotoWithoutCors()) {
       setRetried(true)
+      setUsedFallback(true)
       setCors(undefined)
     } else {
       setMissing(true) // a quiet empty tile instead of the browser's broken-image icon

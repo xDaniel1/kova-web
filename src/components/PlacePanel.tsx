@@ -4,6 +4,7 @@ import { useEffect, useRef, useState, type SyntheticEvent } from 'react'
 import { lookupPlace, photoURL, type PlaceDetails } from '../lib/google'
 import { CATEGORY_LABELS, CATEGORY_ORDER, knownCategories, sortLoadedPhoto, type PhotoCategory } from '../lib/photoSorter'
 import type { FavoritePlace, Place } from '../lib/types'
+import { websiteLink } from '../lib/format'
 import { Icon } from './Icon'
 import { PRICE, Stars, openLine } from './Stars'
 import { VisiblePhoto } from './VisiblePhoto'
@@ -94,6 +95,7 @@ export function PlacePanel(p: Props) {
   }
 
   const d = details === 'loading' ? null : details
+  const website = websiteLink(d?.websiteUri)
   const photos = d?.photos ?? []
   const name = favorite?.customTitle || d?.displayName?.text || place.title
   const address = d?.formattedAddress || place.subtitle
@@ -265,8 +267,8 @@ export function PlacePanel(p: Props) {
                 )}
               </li>
             )}
-            {d?.websiteUri && (
-              <li><a href={d.websiteUri} target="_blank" rel="noreferrer"><Icon name="public" /><span>{new URL(d.websiteUri).hostname.replace(/^www\./, '')}</span></a></li>
+            {website && (
+              <li><a href={website.href} target="_blank" rel="noopener noreferrer"><Icon name="public" /><span>{website.label}</span></a></li>
             )}
             {d?.internationalPhoneNumber && (
               <li><a href={`tel:${d.internationalPhoneNumber.replace(/\s/g, '')}`}><Icon name="call" /><span>{d.internationalPhoneNumber}</span></a></li>

@@ -22,3 +22,18 @@ export function formatArrival(seconds: number, now: Date = new Date()): string {
   const eta = new Date(now.getTime() + seconds * 1000)
   return eta.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
 }
+
+/** A place's website as a link: only http(s) URLs with a host and no credentials, else null.
+ *  Google's data is not trusted to be well formed (a bad URL would otherwise throw while drawing
+ *  the panel, and a javascript: or data: link would run in this page). */
+export function websiteLink(raw: string | undefined | null): { href: string; label: string } | null {
+  if (!raw) return null
+  let u: URL
+  try {
+    u = new URL(raw)
+  } catch {
+    return null
+  }
+  if ((u.protocol !== 'https:' && u.protocol !== 'http:') || !u.hostname || u.username || u.password) return null
+  return { href: u.href, label: u.hostname.replace(/^www\./, '') }
+}

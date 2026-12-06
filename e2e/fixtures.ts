@@ -65,7 +65,7 @@ async function fulfill(route: Route) {
     const bearer = req.headers()['authorization'] ?? ''
     const signedIn = /^Bearer\s+\S+\.\S+\.\S+$/.test(bearer)
     return signedIn
-      ? route.fulfill({ json: { ticket: `20261205.${'a'.repeat(64)}.${'b'.repeat(32)}`, day: '20261205' }, headers: CORS })
+      ? route.fulfill({ json: { ticket: `2026120508.${'a'.repeat(64)}.${'b'.repeat(32)}`, window: '2026120508', expiresAt: new Date(Date.now() + 3_600_000).toISOString() }, headers: CORS })
       : route.fulfill({ status: 403, json: { error: 'sign in required' }, headers: CORS })
   }
   // Anything new must get a mock here rather than reach Google.

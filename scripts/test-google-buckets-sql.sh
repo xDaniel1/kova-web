@@ -163,10 +163,25 @@ echo "ok - other ids, unknown apps, oversize text, extra columns and reads are r
 P -c "create table public.sync_snapshots (user_id uuid primary key, favorites jsonb not null default '[]', recents jsonb not null default '[]', updated_at timestamptz not null);"
 P -f "$ROOT/supabase/migrations/20261205140000_sync_snapshots_newest_wins.sql" >/dev/null
 P -f "$ROOT/supabase/migrations/20261205140000_sync_snapshots_newest_wins.sql" >/dev/null 2>&1 || fail "sync_snapshots migration is not re-runnable"
-UP() { P -c "insert into public.sync_snapshots (user_id, favorites, updated_at) values ('11111111-1111-1111-1111-111111111111', '[\"$1\"]', '$2') on conflict (user_id) do update set favorites = excluded.favorites, updated_at = excluded.updated_at;"; }
-UP new 2026-12-02T00:00:00Z
-UP old 2026-12-01T00:00:00Z
-check "an older upsert doesn't replace a newer snapshot" "$(P -c "select favorites->>0 from public.sync_snapshots;")" "new"
-UP newer 2026-12-03T00:00:00Z
-check "a newer upsert does" "$(P -c "select favorites->>0 from public.sync_snapshots;")" "newer"
+U1ID=11111111-1111-1111-1111-111111111111
+# Upsert at now() + $2 (an interval); prints the SQLSTATE of a refusal, or "ok".
+STATE() { local out; out="$("$@" 2>&1)" && { echo ok; return; }; printf '%s' "$out" | grep -oE 'ERROR: +[0-9A-Z]{5}' | grep -oE '[0-9A-Z]{5}$' | head -1; }
+UP() { STATE P -v VERBOSITY=verbose -c "insert into public.sync_snapshots (user_id, favorites, updated_at) values ('$U1ID', '[\"$1\"]', now() + interval '$2') on conflict (user_id) do update set favorites = excluded.favorites, updated_at = excluded.updated_at;"; }
+FAV() { P -c "select favorites->>0 from public.sync_snapshots where user_id = '$U1ID';"; }
+check "a first write is accepted" "$(UP new '-1 hour')" "ok"
+check "an older upsert is refused as stale (40001), not silently skipped" "$(UP old '-2 hours'),$(FAV)" "40001,new"
+check "a newer upsert replaces it" "$(UP newer '-30 minutes'),$(FAV)" "ok,newer"
+check "the same time again (a retry) is accepted" "$(P -c "update public.sync_snapshots set favorites = '[\"retry\"]' where user_id = '$U1ID';" >/dev/null && FAV)" "retry"
+check "a time more than 5 minutes ahead is refused (23514)" "$(UP future '10 minutes'),$(FAV)" "23514,retry"
+check "  ...also for a first insert" "$(STATE P -v VERBOSITY=verbose -c "insert into public.sync_snapshots (user_id, updated_at) values ('22222222-2222-2222-2222-222222222222', now() + interval '1 day');")" "23514"
+check "a time within 5 minutes ahead (a slightly fast clock) is accepted" "$(UP soon '2 minutes'),$(FAV)" "ok,soon"
+# The web client's conditional update: matches only the version it reconciled.
+check "a conditional update on a stale version touches no row" "$(P -c "with u as (update public.sync_snapshots set favorites = '[\"web\"]', updated_at = now() where user_id = '$U1ID' and updated_at = now() - interval '1 day' returning 1) select count(*) from u;")" "0"
+# Rows a fast clock stamped in the future before the check existed are brought back by the migration.
+P -c "alter table public.sync_snapshots disable trigger sync_snapshots_newest_wins; update public.sync_snapshots set updated_at = now() + interval '3 days'; alter table public.sync_snapshots enable trigger sync_snapshots_newest_wins;"
+P -f "$ROOT/supabase/migrations/20261205140000_sync_snapshots_newest_wins.sql" >/dev/null 2>&1
+check "the migration clamps future rows to now" "$(P -c "select (updated_at <= now() + interval '5 minutes')::text from public.sync_snapshots where user_id = '$U1ID';")" "true"
+check "  ...so a correct device can write again" "$(UP fixed '1 minute'),$(FAV)" "ok,fixed"
+# Bus Time's daily allowance is its own bucket kind.
+check "bus allowance buckets are accepted by google_reserve" "$(P -c "select split_part(google_reserve(array['bus:$(H a)'], array[1], 1, 100), ':', 1) || ',' || split_part(google_reserve(array['bus:$(H a)'], array[1], 1, 100), ':', 1);")" "ok,over1"
 echo "all bucket, client_errors and sync_snapshots checks passed"

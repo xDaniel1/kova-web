@@ -28,6 +28,11 @@ Base URL: `{SUPABASE_URL}/functions/v1/google`
   keep the session and retry later.
 - Supabase anonymous-auth users count as anonymous.
 - Browsers must come from an allowed origin (`ALLOWED_ORIGINS`). Mobile clients send no `Origin`.
+  **This is not access control.** `Origin` only stops other websites' pages from using the proxy
+  in their visitors' browsers (and CORS only governs what a browser lets a page read). A script,
+  server or app can send any `Origin`, or none, and the publishable `apikey` is public. What limits
+  such callers is the spend and rate limits below (per network, install, user and globally), the
+  signed-in-only routes (Gemini), and the kill switch.
 - `GET /places/photo` also accepts `apikey` and a photo ticket `t` as query parameters (an
   `<img>` can't set headers; see `POST /photo-ticket`). Mobile clients send their headers instead.
 
@@ -68,7 +73,7 @@ Base URL: `{SUPABASE_URL}/functions/v1/google`
 | `POST /places/nearby` | `{ latitude, longitude, radius?, types }` |
 | `POST /transit` | `{ origin, destination, departureTime?, arrivalTime? }` |
 | `GET /places/photo` | see below |
-| `POST /photo-ticket` | `{}` → `{ ticket, day }` (signed in; see below) |
+| `POST /photo-ticket` | `{}` → `{ ticket, window, expiresAt }` (signed in; see below) |
 | `GET /nyc/cameras` | NYC DOT camera list (no Google spend) |
 
 ## Routes for iOS and Android
@@ -159,11 +164,12 @@ This is the Places Photos media call for every client.
 
 ### `POST /photo-ticket` (signed-in users only)
 
-- Body `{}`. Answers `{ "ticket": "<YYYYMMDD>.<64 hex>.<32 hex>", "day": "YYYYMMDD" }`, or 403
-  for anonymous callers. No Google call and no spend.
-- The ticket is valid on its UTC day and for the first hour of the next, and only for photos. It
-  holds a keyed hash of the user, never the user id. Fetch one at sign-in and again after UTC
-  midnight; one per day keeps photo URLs stable for the browser cache.
+- Body `{}`. Answers `{ "ticket": "<YYYYMMDDHH>.<64 hex>.<32 hex>", "window": "YYYYMMDDHH",
+  "expiresAt": "<ISO time>" }`, or 403 for anonymous callers. No Google call and no spend.
+- The ticket is valid for its 4-hour UTC window (00, 04, … 20 h) and 15 minutes after, and only for
+  photos, so one copied out of a URL or log is useful for a few hours at most. It holds a keyed hash
+  of the user, never the user id. Fetch one at sign-in and again just after `expiresAt`; one per
+  window keeps photo URLs stable for the browser cache within it.
 
 ### `POST /routes`
 
@@ -209,10 +215,15 @@ This is the Places Photos media call for every client.
 - `systemInstruction` is accepted as a synonym for `system_instruction`.
 - `model` must be on the allowlist (`GEMINI_MODELS`, default `gemini-3.8-flash`,
   `gemini-3.5-flash`, `gemini-3.1-flash-lite`). Anything else is a 400.
-- Before generation, the proxy reserves the cost of the model's full accepted input context and
-  the output limit it sends to Google, using the configured price ceilings. It releases unused
-  spend using the reply's `usageMetadata`. The caller must have enough remaining quota for the
-  entire reservation, including on a short prompt.
+- Before generation, the proxy reserves an upper bound on the call's cost at the configured price
+  ceilings: input tokens bounded by the request's UTF-8 size plus 4,096 tokens of framing (the
+  proxy takes text and function-call parts only, and a text token is at least one byte; capped at
+  the model's context), and the output limit it sends to Google. It releases unused spend using
+  the reply's `usageMetadata`. The caller must have room for the whole reservation (about $0.15 for
+  a short prompt on `gemini-3.5-flash`, $0.50 at the 128 KB body limit).
+- A 429 for a shared budget (`global`, `anon`, `user`) while Gemini reservations are in flight, or
+  for a Gemini call, has `Retry-After: 60`: most of those reservations come back within a minute.
+  Other 429s for a daily budget say when it resets (UTC midnight).
 - A `Part` is one of `{ "text" }`, `{ "functionCall": { "name", "args" } }` or
   `{ "functionResponse": { "name", "response" } }`, each optionally with `thoughtSignature`. No
   files, inline data, URLs, code execution or Google Search tools.
@@ -257,6 +268,8 @@ minute limits apply, and answers are shared between callers for 30 s.
   has no MTA key, or when the caller limits can't be checked (also before `GOOGLE_IP_HEADER` is
   pinned in production). Either way the app keeps its scheduled times, as it does today without a key.
 - Bus Time doesn't depend on Google: `GOOGLE_DISABLED` and a missing `GOOGLE_API_KEY` don't stop it.
+- Each network also has a daily allowance of Bus Time requests (`GOOGLE_BUS_IP_DAILY`, 2,000;
+  cached answers count). Over it: **429** `limit: "bus"` with `Retry-After` until UTC midnight.
 
 ## Limits (summary)
 
@@ -288,8 +301,8 @@ anonymous callers spend from separate buckets, so neither can use up the other's
   sessions bypass that lookup quota. Each signed-in user also has `GOOGLE_USER_PER_MINUTE` (120).
   New sessions on a busy network may see 429 until its lookup quota resets. Until `GOOGLE_IP_HEADER`
   is pinned in production, a new lookup is refused with 503 (the network can't be trusted yet).
-- **The global cap is checked before every billed call.** Gemini reserves the model's documented
-  input ceiling and a provider-enforced output ceiling before it can generate. If Google reports
+- **The global cap is checked before every billed call.** Gemini reserves a bound on its input
+  (from the request's size) and the provider-enforced output ceiling before it can generate. If Google reports
   usage beyond those limits, the proxy logs an alert and records the discrepancy as spend.
 
 ## Shipping order

@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   LEGACY_KEY, QUARANTINE_KEY, claimLegacy, clearImportable, clearPending, commitTo, discardQuarantine, forgetUser, importable, loadLocal, loadPending,
-  localKey, mergeImport, pushRemote, quarantined, rebasePending, reconcile, saveLocal, savePending, saveServerBase, loadServerBase, SyncConflict,
+  localKey, mergeImport, pushRemote, quarantined, rebasePending, reconcile, saveLocal, savePending, SyncConflict, loadPendingBase, holdPending, heldPending, clearHeld, markUserSignOut, userSignedOut,
   verifyQuarantine, visibleSnapshot, type Snapshot,
 } from './sync'
 import { supabase, tidiedAuthURL } from './supabase'
@@ -252,11 +252,31 @@ describe('rebasing pending changes onto a newer server copy', () => {
     const remote = { ...base, updatedAt: '2026-12-01T00:00:00+00:00' }
     expect(rebasePending(base, local, remote, '2026-12-02T00:00:01.000Z').favorites.map((f) => f.id)).toEqual(['b', 'a'])
   })
-  it('the server base is per account and leaves with sign-out', () => {
-    saveServerBase('user-a', base)
-    expect(loadServerBase('user-b')).toBeNull()
+  it('a pending change keeps the base it was first made against, whichever tab adds to it', () => {
+    const later = { ...base, favorites: [fav('a')], updatedAt: '2026-12-03T00:00:00.000Z' }
+    savePending('user-a', withFav('x', '2026-12-04T00:00:00.000Z'), { base })
+    // Another tab, whose last server copy is newer, adds to the same pending change.
+    savePending('user-a', withFav('y', '2026-12-04T00:00:01.000Z'), { base: later })
+    expect(loadPendingBase('user-a')).toEqual(base)
+    // A rebase onto a server copy replaces it.
+    savePending('user-a', withFav('z', '2026-12-05T00:00:00.000Z'), { base: later, replace: true })
+    expect(loadPendingBase('user-a')).toEqual(later)
+    expect(loadPendingBase('user-b')).toBeNull()
+  })
+  it('a base record that doesn’t belong to the pending copy is ignored', () => {
+    savePending('user-a', withFav('x', '2026-12-04T00:00:00.000Z'), { base })
+    storage.set('kova.pending.v2.user.user-a', JSON.stringify(withFav('other', '2026-12-04T09:00:00.000Z')))
+    expect(loadPendingBase('user-a')).toBeNull()
+  })
+  it('the pending base leaves with the pending change and with sign-out', () => {
+    const p = withFav('x', '2026-12-04T00:00:00.000Z')
+    savePending('user-a', p, { base })
+    clearPending('user-a', p)
+    expect(storage.has('kova.pending-base.v2.user.user-a')).toBe(false)
+    savePending('user-a', p, { base })
+    storage.set('kova.sync-base.v2.user.user-a', JSON.stringify(base)) // the old shared key
     forgetUser('user-a')
-    expect(loadServerBase('user-a')).toBeNull()
+    expect([...storage.keys()].filter((k) => k.includes('user-a'))).toEqual([])
   })
   it('a pending copy is cleared only by an identical pushed copy', () => {
     const snap = withFav('a', '2026-12-01T00:00:00.000Z')
@@ -301,7 +321,41 @@ describe('pushRemote', () => {
   it('a row with another time is a conflict; a database error is passed on', async () => {
     fakeTable([{ updated_at: '2026-12-09T00:00:00Z' }])
     await expect(pushRemote('user-a', snap, '2026-12-01T00:00:00Z')).rejects.toBeInstanceOf(SyncConflict)
+    fakeTable(null, { code: '40001', message: 'stale snapshot' })
+    await expect(pushRemote('user-a', snap, '2026-12-01T00:00:00Z')).rejects.toBeInstanceOf(SyncConflict)
     fakeTable(null, { message: 'down' })
     await expect(pushRemote('user-a', snap, '2026-12-01T00:00:00Z')).rejects.toEqual({ message: 'down' })
+  })
+})
+
+describe('a sign-out the user didn’t ask for', () => {
+  const base: Snapshot = { favorites: [fav('a')], recents: [], updatedAt: '2026-12-01T00:00:00.000Z' }
+  it('keeps the unsent change aside for the same account only, for 30 days', () => {
+    const p = withFav('x', '2026-12-04T00:00:00.000Z')
+    savePending('user-a', p, { base })
+    holdPending('user-a', 1_000)
+    forgetUser('user-a', { keepHeld: true })
+    expect(loadPending('user-a')).toBeNull()
+    expect(heldPending('user-b', 2_000)).toBeNull()
+    expect(heldPending('user-a', 2_000)).toEqual({ pending: p, base })
+    expect(heldPending('user-a', 1_000 + 31 * 86_400_000)).toBeNull()
+    expect(heldPending('user-a', 2_000)).toBeNull() // the expired one was dropped
+  })
+  it('a sign-out the user asked for drops it; so does clearing it', () => {
+    savePending('user-a', withFav('x'))
+    holdPending('user-a')
+    forgetUser('user-a')
+    expect(heldPending('user-a')).toBeNull()
+    savePending('user-a', withFav('x'))
+    holdPending('user-a')
+    clearHeld('user-a')
+    expect(heldPending('user-a')).toBeNull()
+  })
+  it('a sign-out the user asked for is recognised for a minute, in any tab, without storing who', () => {
+    expect(userSignedOut(10_000)).toBe(false)
+    markUserSignOut(10_000)
+    expect(userSignedOut(30_000)).toBe(true)
+    expect(userSignedOut(80_000)).toBe(false)
+    expect([...storage.values()].join()).toBe('10000')
   })
 })

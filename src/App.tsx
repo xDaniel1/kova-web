@@ -32,14 +32,15 @@ import { allows } from './lib/remote'
 import { prefers3D, setPrefers3D } from './lib/mapStyle'
 import { VERSION_LABEL } from './lib/version'
 import { config } from './lib/config'
-import { listPlaces, setPhotoTicketUser, toPlace, type NearbyPlace } from './lib/google'
+import { listPlaces, photoTicketExpiry, setPhotoTicketUser, toPlace, type NearbyPlace } from './lib/google'
 import { retrieve, reverseGeocode } from './lib/mapbox'
 import { deleteReport, fetchReports, flagReport, type Bounds, type TrafficReport } from './lib/reports'
 import { fetchRoutes } from './lib/routing'
 import { signOut, supabase, tidiedAuthURL } from './lib/supabase'
 import {
   claimLegacy, clearImportable, clearPending, commitTo, discardQuarantine, fetchRemote, forgetUser, hydrate, importable, loadLocal, loadPending, markSynced, mergeImport, wasSynced,
-  loadServerBase, pushRemote, quarantined, rebasePending, saveLocal, savePending, saveServerBase, SyncConflict, verifyQuarantine, visibleSnapshot, type OwnedSnapshot, type Owner, type Snapshot,
+  clearHeld, heldPending, holdPending, markUserSignOut, userSignedOut, loadPendingBase, localKey, pushRemote, quarantined, rebasePending, saveLocal, savePending, SyncConflict, verifyQuarantine, visibleSnapshot,
+  type OwnedSnapshot, type Owner, type Snapshot,
 } from './lib/sync'
 import { newUUID, type Place, type RecentSearch, type Route, type TravelMode } from './lib/types'
 import { decodeView, encodeView, type Stop } from './lib/url'
@@ -245,7 +246,11 @@ export default function App() {
         if (pushTimer.current) window.clearTimeout(pushTimer.current)
         pushTimer.current = null
         if (event === 'SIGNED_OUT') {
-          forgetUser(previous)
+          // A sign-out the user didn't ask for (session expired, signed out everywhere) keeps any
+          // unsent change aside, to offer when this account signs in again. One they asked for
+          // (here or in another tab) has already sent it or asked before dropping it.
+          if (!userSignedOut()) holdPending(previous)
+          forgetUser(previous, { keepHeld: true })
           forgetCamera(previous)
         }
         hydrated.current = null
@@ -278,20 +283,42 @@ export default function App() {
   }, [])
   // A different account (or signing out) shows that owner's own copy, never the previous one.
   useEffect(() => {
+    // A change kept from a sign-out this account didn't ask for: offered back once, before the
+    // first sync, which then rebases it onto the server copy like any pending change.
+    const held = owner ? heldPending(owner) : null
+    if (owner && held) {
+      if (window.confirm('Some changes to your saved places weren’t sent before you were signed out. Add them to your account now?') && !loadPending(owner)) {
+        saveLocal(owner, held.pending)
+        savePending(owner, held.pending, { base: held.base, replace: true })
+      }
+      clearHeld(owner)
+    }
     setOwned({ owner, snap: loadLocal(owner) })
     const offer = owner ? importable() : null
     setImportOffer(offer)
     if (offer) notify('Places saved on this device while signed out can be added to your account from Saved.')
   }, [owner, notify])
+  // Another tab of this account changed its places: show (and edit from) that copy, so a change
+  // made here never starts from a stale one and undoes the other tab's.
+  useEffect(() => {
+    if (!owner) return
+    const key = localKey(owner)
+    const onStorage = (e: StorageEvent) => {
+      if (e.storageArea !== localStorage || (e.key !== key && e.key !== null)) return
+      if (ownerRef.current !== owner) return
+      setOwned((prev) => (prev.owner === owner ? { owner, snap: loadLocal(owner) } : prev))
+    }
+    window.addEventListener('storage', onStorage)
+    return () => window.removeEventListener('storage', onStorage)
+  }, [owner])
   /** Send one snapshot at a time and compare it with the last server copy we reconciled. */
   const queuePush = useCallback((id: string, snap: Snapshot): Promise<void> => {
     const run = pushChain.current.catch(() => {}).then(async () => {
       if (syncIdentity.current !== id || ownerRef.current !== id) throw new Error('Sync paused or account changed')
-      await pushRemote(id, snap, remoteBase.current?.updatedAt ?? null)
-      if (ownerRef.current === id) {
-        remoteBase.current = snap
-        saveServerBase(id, snap)
-      }
+      // One push per account at a time across this browser's tabs too.
+      const push = () => pushRemote(id, snap, remoteBase.current?.updatedAt ?? null)
+      await (navigator.locks ? navigator.locks.request(`kova-sync:${id}`, push) : push())
+      if (ownerRef.current === id) remoteBase.current = snap
     })
     pushChain.current = run.catch(() => {})
     return run
@@ -314,10 +341,9 @@ export default function App() {
           const base = pending && Date.parse(pending.updatedAt) >= Date.parse(local.updatedAt) ? pending : local
           const now = new Date().toISOString()
           const { snap, push } = pending && remote
-            ? { snap: rebasePending(loadServerBase(id), base, remote, now), push: true }
+            ? { snap: rebasePending(loadPendingBase(id), base, remote, now), push: true }
             : hydrate(base, remote, wasSynced(id), now)
           remoteBase.current = remote
-          saveServerBase(id, remote)
           setOwned((prev) => (prev.owner === id ? { owner: id, snap } : prev))
           saveLocal(id, snap)
           hydrated.current = id
@@ -326,7 +352,7 @@ export default function App() {
             // The merged copy replaces the pending one first: if this push fails, what waits to be
             // sent (at sign-out, or the next change) is the whole merged copy, never the partial
             // pre-sync one, whose newer timestamp would otherwise replace the server copy.
-            savePending(id, snap)
+            savePending(id, snap, { base: remote, replace: true })
             await queuePush(id, snap)
           }
           // Signed out (or switched) while the push ran: that account's copy is already gone from
@@ -358,7 +384,8 @@ export default function App() {
       if (nextState === prev) return prev
       const next = nextState.snap
       saveLocal(who, next)
-      if (who) savePending(who, next)
+      // A change waiting already keeps its base; a first one is based on this tab's server copy.
+      if (who) savePending(who, next, { base: remoteBase.current })
       if (who && syncOn) {
         if (pushTimer.current) window.clearTimeout(pushTimer.current)
         pushTimer.current = window.setTimeout(() => {
@@ -435,11 +462,12 @@ export default function App() {
     }
     if (ownerRef.current === id) {
       stopPushTimer()
+      markUserSignOut()
       await signOut()
     }
   }, [user, syncOn, queuePush])
-  // A signed-in user's photos spend from their own budget (a daily photo ticket), renewed just
-  // after each UTC midnight while the page stays open. A fetch that fails (offline, the proxy busy)
+  // A signed-in user's photos spend from their own budget (a photo ticket for a 4-hour window),
+  // renewed just after each window ends while the page stays open. A fetch that fails (offline, the proxy busy)
   // is retried after 5 s, 15 s, 1 min, then every 5 min, and at once when the browser comes back
   // online, so photos don't stay on the anonymous allowance until the next day.
   useEffect(() => {
@@ -458,10 +486,10 @@ export default function App() {
       window.clearTimeout(t)
       if (done) {
         attempt = 0
-        // Every UTC midnight while the page stays open, not just the first.
-        const now = new Date()
-        const nextDay = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1) + 60_000
-        t = window.setTimeout(renew, nextDay - now.getTime())
+        // Every window while the page stays open, not just the first (the proxy accepts the
+        // previous window's ticket for 15 minutes, so the renewal 30 s after it ends is in time).
+        const ends = photoTicketExpiry() ?? Date.now() + 3_600_000
+        t = window.setTimeout(renew, Math.max(30_000, ends - Date.now() + 30_000))
       } else {
         t = window.setTimeout(renew, [5_000, 15_000, 60_000][attempt++] ?? 300_000)
       }

@@ -103,6 +103,8 @@ export interface Limits {
   signedInIpPerMinute: number
   /** Auth lookups per IP per minute for tokens the proxy hasn't verified yet (new or made-up). */
   ipLookupsPerMinute: number
+  /** MTA Bus Time requests per network per UTC day (GOOGLE_BUS_IP_DAILY), cached answers included. */
+  busIpDaily: number
   /** One signed-in user, requests per minute. */
   perUserPerMinute: number
   /** All callers together, per UTC day, in mills. */
@@ -144,6 +146,7 @@ export function limitsFrom(env: (name: string) => string | undefined): Limits {
     perUserPerMinute: Math.floor(positive(env('GOOGLE_USER_PER_MINUTE'), 120)),
     signedInIpPerMinute: Math.floor(positive(env('GOOGLE_SIGNED_IN_IP_PER_MINUTE'), 600)),
     ipLookupsPerMinute: Math.floor(positive(env('GOOGLE_IP_LOOKUPS_PER_MINUTE'), 60)),
+    busIpDaily: Math.floor(positive(env('GOOGLE_BUS_IP_DAILY'), 2000)),
     dailyBudgetMills: usd('GOOGLE_DAILY_BUDGET_USD', 20),
     ipDailyBudgetMills: usd('GOOGLE_IP_DAILY_BUDGET_USD', 3),
     signedInIpDailyBudgetMills: usd('GOOGLE_SIGNED_IN_IP_DAILY_BUDGET_USD', 15),
@@ -203,10 +206,19 @@ export function geminiFrom(env: (name: string) => string | undefined): GeminiSet
 
 const toMills = (usd: number) => Math.ceil(usd * 1000)
 
-/** Reserve the model's full accepted input context and the exact output ceiling sent upstream.
- *  This bounds billable prompt tokens even when tool schemas or provider framing add tokens. */
-export function geminiMaxMills(model: GeminiModel, outputTokens: number): number {
-  return Math.max(1, toMills((model.inputTokens * model.inPerM + outputTokens * model.outPerM) / 1e6))
+/** Prompt tokens Gemini may add around a request's own text (role and turn markers, the tool
+ *  declarations rendered as a prompt). Generous: an unused part is refunded from the reply's usage. */
+export const GEMINI_FRAMING_TOKENS = 4096
+
+/** The most a Gemini call can cost: its input bound plus the exact output ceiling sent upstream.
+ *  The proxy accepts text and function-call parts only, and a text token is never shorter than one
+ *  byte, so the request's UTF-8 size plus GEMINI_FRAMING_TOKENS bounds the prompt tokens (capped
+ *  at the model's context). Sizing from the body, not the full 1M-token context, keeps a handful of
+ *  overlapping calls from holding the whole day's budget. If Google ever reports more, the
+ *  difference is still charged (google_charge). */
+export function geminiMaxMills(model: GeminiModel, outputTokens: number, bodyBytes?: number): number {
+  const input = bodyBytes === undefined ? model.inputTokens : Math.min(model.inputTokens, Math.ceil(bodyBytes) + GEMINI_FRAMING_TOKENS)
+  return Math.max(1, toMills((input * model.inPerM + outputTokens * model.outPerM) / 1e6))
 }
 
 /** What a reply's usageMetadata says the call cost, or null when it doesn't say. */
@@ -220,28 +232,39 @@ export function geminiUsedMills(price: GeminiPrice, usage: unknown): number | nu
   return Math.max(1, toMills((input * price.inPerM + output * price.outPerM) / 1e6))
 }
 
+/** How long a photo ticket is issued for: one of six UTC windows a day (00, 04, … 20 h). */
+export const TICKET_HOURS = 4
+/** Grace after a window ends: a photo URL made just before the boundary still loads. */
+const TICKET_GRACE_MS = 15 * 60_000
+
+/** The ticket window `now` falls in, as YYYYMMDDHH (HH = 00, 04, … 20), and when it ends. */
+export function ticketWindow(now = new Date()): { window: string; endsAt: Date } {
+  const span = TICKET_HOURS * 3_600_000
+  const start = Math.floor(now.getTime() / span) * span
+  const iso = new Date(start).toISOString()
+  return { window: iso.slice(0, 10).replace(/-/g, '') + iso.slice(11, 13), endsAt: new Date(start + span) }
+}
+
 /**
  * A photo ticket lets a signed-in web user's `<img>` photo requests (which can't send a token)
  * spend from that user's budget rather than the anonymous share. It is
- * `<YYYYMMDD>.<user bucket hash>.<signature>`, signed with the bucket key, and valid on the UTC day
- * it names and the first hour of the next (a page open across midnight keeps working). The user
- * part is already a keyed hash, so a ticket in a URL or log reveals no user id. One ticket per user
- * per day keeps photo URLs stable for the browser's cache.
+ * `<YYYYMMDDHH>.<user bucket hash>.<signature>`, signed with the bucket key, and valid for the
+ * 4-hour UTC window it names plus 15 minutes, so a ticket copied out of a URL or log is useful
+ * for a few hours at most. The user part is already a keyed hash, so a ticket reveals no user id.
+ * One ticket per user per window keeps photo URLs stable for the browser's cache within it.
  */
-export async function photoTicket(key: string, userHash: string, day: string): Promise<string> {
-  const sig = (await hmacHex(key, `kova-photo-ticket:${day}:${userHash}`)).slice(0, 32)
-  return `${day}.${userHash}.${sig}`
+export async function photoTicket(key: string, userHash: string, window: string): Promise<string> {
+  const sig = (await hmacHex(key, `kova-photo-ticket:${window}:${userHash}`)).slice(0, 32)
+  return `${window}.${userHash}.${sig}`
 }
 
 /** The user bucket hash a ticket was issued for, or null when it is forged, malformed or stale. */
 export async function checkPhotoTicket(key: string, ticket: string | null, now = new Date()): Promise<string | null> {
-  const m = /^(\d{8})\.([0-9a-f]{64})\.([0-9a-f]{32})$/.exec(ticket ?? '')
+  const m = /^(\d{10})\.([0-9a-f]{64})\.([0-9a-f]{32})$/.exec(ticket ?? '')
   if (!m) return null
-  const [, day, userHash, sig] = m
-  const today = utcDay(now)
-  const graceDay = utcDay(new Date(now.getTime() - 3_600_000))
-  if (day !== today && day !== graceDay) return null
-  const want = (await hmacHex(key, `kova-photo-ticket:${day}:${userHash}`)).slice(0, 32)
+  const [, window, userHash, sig] = m
+  if (window !== ticketWindow(now).window && window !== ticketWindow(new Date(now.getTime() - TICKET_GRACE_MS)).window) return null
+  const want = (await hmacHex(key, `kova-photo-ticket:${window}:${userHash}`)).slice(0, 32)
   return safeEqual(sig, want) ? userHash : null
 }
 

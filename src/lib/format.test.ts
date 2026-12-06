@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { formatDistance, formatDuration } from './format'
+import { formatDistance, formatDuration, websiteLink } from './format'
 
 describe('formatDistance', () => {
   it('rounds short imperial distances to tens of feet', () => {
@@ -28,5 +28,17 @@ describe('formatDuration', () => {
   it('shows hours and minutes', () => {
     expect(formatDuration(3600)).toBe('1 hr')
     expect(formatDuration(3600 + 5 * 60)).toBe('1 hr 5 min')
+  })
+})
+
+describe('websiteLink', () => {
+  it('keeps http(s) sites and labels them by host', () => {
+    expect(websiteLink('https://www.example.com/menu')).toEqual({ href: 'https://www.example.com/menu', label: 'example.com' })
+    expect(websiteLink('http://cafe.example')).toEqual({ href: 'http://cafe.example/', label: 'cafe.example' })
+  })
+  it('drops anything else instead of throwing or linking it', () => {
+    for (const raw of [undefined, '', 'not a url', 'javascript:alert(1)', 'data:text/html,<b>x</b>', 'ftp://example.com', 'https://user:pw@example.com', 'mailto:a@b.c']) {
+      expect(websiteLink(raw)).toBeNull()
+    }
   })
 })

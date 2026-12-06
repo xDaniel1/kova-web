@@ -5,7 +5,7 @@ import { BUS_CACHE_MS, busTimeUrl, parseBusRequest, trimBusReply, type BusReques
 import {
   CACHE_TTL_SECONDS, COST_MILLS, DETAIL_FIELDS, EXPENSIVE_SKUS, LIST_FIELDS, SEARCH_ID_FIELDS, SIGNED_IN_ONLY_SKUS, asObject, clientIp,
   isInstallId, isLatLng, isPlaceId, isPlatform, isGooglePhotoUrl, isPlaceTypes, isQuery, isTimestamp, photoMediaUrl, safeEqual, searchCacheKey,
-  secondsToUtcMidnight, hmacHex, geminiMaxMills, geminiUsedMills, MAX_RESERVATION_MILLS, checkPhotoTicket, photoTicket, utcDay,
+  secondsToUtcMidnight, hmacHex, geminiMaxMills, geminiUsedMills, MAX_RESERVATION_MILLS, checkPhotoTicket, photoTicket, ticketWindow, utcDay,
   type GeminiSettings, type Limits, type Route, type Sku,
 } from './policy.ts'
 import {
@@ -13,7 +13,7 @@ import {
 } from './requests.ts'
 
 /** What a daily spend bucket is for; a 429 says which one was full. */
-export type BucketKind = 'global' | 'anon' | 'ip' | 'user' | 'install' | 'anonx'
+export type BucketKind = 'global' | 'anon' | 'ip' | 'user' | 'install' | 'anonx' | 'bus'
 
 /**
  * One daily spend bucket. Keys are 'global', 'anon', or '<prefix>:<64 hex>' where the hex is an
@@ -122,6 +122,7 @@ const OVER_MESSAGES: Record<BucketKind, string> = {
   user: 'You have reached today’s limit for Google features',
   install: 'This device has reached today’s limit for Google features',
   anonx: 'Sign in to see more place details and live-traffic routes today',
+  bus: 'Too many bus arrival requests from this network today',
 }
 
 // Google content may only be kept on the user's own device, so every cacheable reply is
@@ -174,6 +175,7 @@ class Refused extends Error {
 }
 
 export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: Deps): (req: Request) => Promise<Response> {
+  let geminiInFlight = 0
   let loggedIpSource = false
   let loggedMissingPin = false
   let loggedPinGone = false
@@ -231,8 +233,14 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
     let userHash: string | null = null
     let installHash: string | null = null
 
-    const overBudget = (kind: BucketKind) =>
-      new Refused(json({ error: OVER_MESSAGES[kind], limit: kind }, 429, h, 0, { 'Retry-After': String(secondsToUtcMidnight()) }))
+    // A shared budget (global, anonymous share, a user's) that is full while Gemini calls are in
+    // flight is usually full of their upper-bound reservations, most of which come back when they
+    // answer: say "try again in a minute", not "tomorrow". Also for a Gemini call refused by them.
+    // (In flight on this instance; other instances' reservations come back the same way.)
+    const overBudget = (kind: BucketKind) => {
+      const soon = (kind === 'global' || kind === 'anon' || kind === 'user') && (geminiInFlight > 0 || route === 'gemini')
+      return new Refused(json({ error: OVER_MESSAGES[kind], limit: kind }, 429, h, 0, { 'Retry-After': String(soon ? 60 : secondsToUtcMidnight()) }))
+    }
     const requirePin = () => {
       if (config.requirePinnedIp && !config.ipHeader) {
         if (!loggedMissingPin) {
@@ -484,6 +492,16 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
         const parsed = parseBusRequest(b)
         if (typeof parsed === 'string') return json({ error: parsed }, 400, h)
         requirePin()
+        // A daily allowance per network as well as the minute limit, so one script can't use the
+        // server's MTA key all day. Counted on its own bucket (one per request), never Google spend.
+        let busDay: Reservation
+        try {
+          busDay = await store!.reserve([{ key: `bus:${ipHash}`, budget: config.limits.busIpDaily, kind: 'bus' }], 1, config.limits.dailyBudgetMills)
+        } catch (e) {
+          console.error('google: bus allowance check failed', (e as Error).message)
+          return unavailable()
+        }
+        if (busDay.verdict === 'over') throw overBudget('bus')
         const key = `${parsed.operator}|${parsed.line}|${parsed.stopId}|${parsed.maxVisits}`
         const known = busAnswers.get(key)
         if (known && Date.now() - known.at < BUS_CACHE_MS) return json(known.body, 200, h, 30)
@@ -501,8 +519,8 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
 
       if (route === 'ticket') {
         if (!userHash) return json({ error: 'sign in required' }, 403, h)
-        const day = utcDay()
-        return json({ ticket: await photoTicket(config.ipKey, userHash, day), day }, 200, h)
+        const { window, endsAt } = ticketWindow()
+        return json({ ticket: await photoTicket(config.ipKey, userHash, window), window, expiresAt: endsAt.toISOString() }, 200, h)
       }
 
       if (route === 'search') {
@@ -658,13 +676,21 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
         if (built.api === 'gemini') {
           const price = config.gemini?.pricing[String(b.model)]
           if (!price || built.maxOutputTokens === undefined) return json({ error: 'model not allowed' }, 400, h)
-          const maxMills = geminiMaxMills(price, built.maxOutputTokens)
+          const maxMills = geminiMaxMills(price, built.maxOutputTokens, new TextEncoder().encode(built.body ?? '').length)
           if (maxMills > MAX_RESERVATION_MILLS) {
             console.error('google: Gemini pricing exceeds supported reservation size')
             return unavailable()
           }
-          const { res: r, held } = await googleHeld(built.target, { method: built.method, body: built.body, mills: maxMills }, built.sku, built.api)
-          const data = await replyBody(r)
+          geminiInFlight++
+          let r: Response
+          let held: Held | null
+          let data: Record<string, unknown>
+          try {
+            ;({ res: r, held } = await googleHeld(built.target, { method: built.method, body: built.body, mills: maxMills }, built.sku, built.api))
+            data = await replyBody(r)
+          } finally {
+            geminiInFlight--
+          }
           if (held) {
             // The reservation is a hard upper bound under the provider's documented limits.
             // If Google ever reports more, retain the reservation and record the difference.
