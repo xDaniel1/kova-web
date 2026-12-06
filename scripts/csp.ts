@@ -10,13 +10,22 @@ export const CSP_DIRECTIVES: Record<string, string[]> = {
   // Inline style attributes and the boot <style> in index.html; scripts stay strict.
   'style-src': ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
   'font-src': ["'self'", 'https://fonts.gstatic.com', 'data:'],
-  // Place photos (Google's image host behind the proxy's redirect), traffic-camera stills from
-  // many DOT hosts, review avatars, and Mapbox's canvas/blob images.
-  'img-src': ["'self'", 'data:', 'blob:', 'https:'],
+  // Named hosts only: place photos and review/account avatars (Google's image host, which the
+  // proxy's photo redirect points at), NYC DOT webcam stills (roadCameras.ts), Kova's own files,
+  // Mapbox images, and Mapbox's canvas/blob images. csp.test.ts checks there's no bare https:.
+  'img-src': [
+    "'self'", 'data:', 'blob:',
+    'https://fbumdslhguoytlhlrkyr.supabase.co',
+    'https://*.googleusercontent.com', 'https://*.ggpht.com',
+    'https://webcams.nyctmc.org',
+    'https://tiles.kovamaps.com', 'https://kovamaps.com',
+    'https://api.mapbox.com', 'https://*.tiles.mapbox.com',
+  ],
   'connect-src': [
     "'self'",
     'https://api.mapbox.com', 'https://events.mapbox.com', 'https://*.tiles.mapbox.com',
-    'https://*.supabase.co', 'wss://*.supabase.co',
+    // Kova's own Supabase project only (src/lib/config.ts; csp.test.ts checks they match).
+    'https://fbumdslhguoytlhlrkyr.supabase.co', 'wss://fbumdslhguoytlhlrkyr.supabase.co',
     'https://tiles.kovamaps.com', 'https://kovamaps.com',
     // Road cameras from OpenStreetMap (roadCameras.ts)
     'https://overpass-api.de', 'https://overpass.kumi.systems', 'https://overpass.private.coffee', 'https://maps.mail.ru',

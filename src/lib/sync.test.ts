@@ -75,17 +75,17 @@ describe('pending writes', () => {
 })
 
 describe('the old shared key', () => {
-  it('signed in when first seen: it becomes that account’s copy (the old app had synced it)', () => {
+  it('signed in when first seen: still quarantined, never given to that account (it may be another account’s places)', () => {
     storage.set(LEGACY_KEY, JSON.stringify(withFav('old')))
-    claimLegacy('user-a')
+    claimLegacy()
     expect(storage.has(LEGACY_KEY)).toBe(false)
-    expect(loadLocal('user-a').favorites.map((f) => f.id)).toEqual(['old'])
+    expect(loadLocal('user-a').favorites).toEqual([])
     expect(loadLocal(null).favorites).toEqual([])
-    expect(quarantined()).toBeNull()
+    expect(quarantined()?.favorites.map((f) => f.id)).toEqual(['old'])
   })
   it('signed out when first seen: quarantined, never shown, imported or offered except for removal', () => {
     storage.set(LEGACY_KEY, JSON.stringify(withFav('old')))
-    claimLegacy(null)
+    claimLegacy()
     expect(storage.has(LEGACY_KEY)).toBe(false)
     expect(loadLocal(null).favorites).toEqual([])
     expect(loadLocal('user-a').favorites).toEqual([])
@@ -94,10 +94,10 @@ describe('the old shared key', () => {
     discardQuarantine()
     expect(quarantined()).toBeNull()
   })
-  it('an account that already has a copy doesn’t take the old key; it is quarantined', () => {
+  it('an account’s own copy is left alone; the old key is quarantined', () => {
     saveLocal('user-a', withFav('mine'))
     storage.set(LEGACY_KEY, JSON.stringify(withFav('old')))
-    claimLegacy('user-a')
+    claimLegacy()
     expect(loadLocal('user-a').favorites.map((f) => f.id)).toEqual(['mine'])
     expect(quarantined()).not.toBeNull()
   })
@@ -110,7 +110,7 @@ describe('the old shared key', () => {
   })
   it('an empty or broken old key is simply removed', () => {
     storage.set(LEGACY_KEY, 'garbage')
-    claimLegacy(null)
+    claimLegacy()
     expect(storage.has(LEGACY_KEY)).toBe(false)
     expect(storage.has(QUARANTINE_KEY)).toBe(false)
   })

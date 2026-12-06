@@ -61,22 +61,18 @@ function write(key: string, snapshot: Snapshot | null): void {
 }
 
 /**
- * Resolves the old shared key, once, when the session is first known.
- * - Signed in then: the old app had already synced this copy with that account (it merged the
- *   two and pushed), so it becomes that account's copy, unless the account already has one.
- * - Otherwise nobody can tell whose places these are (a guest's, or an account that signed out on
- *   this browser), so they are quarantined: never shown or imported, only offered for removal, and
- *   dropped once an account's server copy is seen to contain them (verifyQuarantine).
+ * Resolves the old shared key, once per page load. Nobody can tell whose places it holds: the old
+ * app kept one copy for whoever used this browser, so it may be a guest's, or the places of an
+ * account that has since signed out, even when someone is signed in now. So it is always
+ * quarantined: never shown, imported or pushed to any account, only offered for removal, and
+ * dropped once a signed-in account's server copy is seen to hold all of it (verifyQuarantine).
  */
-export function claimLegacy(owner: Owner): void {
+export function claimLegacy(): void {
   try {
     const raw = localStorage.getItem(LEGACY_KEY)
     if (raw === null) return
     const old = parse(raw)
-    if (old && hasContent(old)) {
-      if (owner && !read(userKey(owner))) write(userKey(owner), old)
-      else if (!localStorage.getItem(QUARANTINE_KEY)) localStorage.setItem(QUARANTINE_KEY, JSON.stringify(old))
-    }
+    if (old && hasContent(old) && !localStorage.getItem(QUARANTINE_KEY)) localStorage.setItem(QUARANTINE_KEY, JSON.stringify(old))
     localStorage.removeItem(LEGACY_KEY)
   } catch {
     // Storage blocked: nothing to move.

@@ -24,7 +24,7 @@ export function hasEnterpriseFields(mask: string): boolean {
 }
 
 export type Route = 'search' | 'list' | 'nearby' | 'photo' | 'transit'
-  | 'autocomplete' | 'textsearch' | 'nearbysearch' | 'details' | 'routes' | 'gemini' | 'ticket'
+  | 'autocomplete' | 'textsearch' | 'nearbysearch' | 'details' | 'routes' | 'gemini' | 'ticket' | 'bus'
 
 const DAY = 86_400
 /**
@@ -47,6 +47,7 @@ export const CACHE_TTL_SECONDS: Record<Route, number> = {
   routes: 0,
   gemini: 0,
   ticket: 0,
+  bus: 0, // not Google; shared in memory for 30 s (bustime.ts)
 }
 
 /**
@@ -97,6 +98,9 @@ export const SIGNED_IN_ONLY_SKUS: ReadonlySet<Sku> = new Set<Sku>(['gemini'])
 export interface Limits {
   disabled: boolean
   perIpPerMinute: number
+  /** Requests per IP per minute that carry a user session or photo ticket (a separate bucket from
+   *  anonymous requests, so anonymous traffic can't lock signed-in users on that network out). */
+  signedInIpPerMinute: number
   /** One signed-in user, requests per minute. */
   perUserPerMinute: number
   /** All callers together, per UTC day, in mills. */
@@ -136,6 +140,7 @@ export function limitsFrom(env: (name: string) => string | undefined): Limits {
     disabled: /^(1|true|yes|on)$/i.test(env('GOOGLE_DISABLED')?.trim() ?? ''),
     perIpPerMinute: Math.floor(positive(env('GOOGLE_IP_PER_MINUTE'), 120)),
     perUserPerMinute: Math.floor(positive(env('GOOGLE_USER_PER_MINUTE'), 120)),
+    signedInIpPerMinute: Math.floor(positive(env('GOOGLE_SIGNED_IN_IP_PER_MINUTE'), 600)),
     dailyBudgetMills: usd('GOOGLE_DAILY_BUDGET_USD', 20),
     ipDailyBudgetMills: usd('GOOGLE_IP_DAILY_BUDGET_USD', 3),
     signedInIpDailyBudgetMills: usd('GOOGLE_SIGNED_IN_IP_DAILY_BUDGET_USD', 15),

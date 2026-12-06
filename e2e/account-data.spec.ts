@@ -146,3 +146,39 @@ test('a signed-in user’s photo requests carry the day’s photo ticket', async
   await expect.poll(() => photos.length, { timeout: 30_000 }).toBeGreaterThan(0)
   for (const u of photos) expect(new URL(u).searchParams.get('t')).toMatch(/^\d{8}\.[0-9a-f]{64}\.[0-9a-f]{32}$/)
 })
+
+test('signing out while Auth is down still ends the session here and removes the account’s copy', async ({ page }) => {
+  await signedInAs(page, USER_A, { [`kova.snapshot.v2.user.${USER_A}`]: snap('Alpha Secret Place') })
+  await page.route('**/auth/v1/logout**', (r) => r.fulfill({ status: 503, json: { message: 'unavailable' } }))
+  await page.goto('/')
+  await page.getByRole('button', { name: /^Account:/ }).click()
+  await page.getByRole('button', { name: 'Sign out' }).click()
+  await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible()
+  const left = await page.evaluate(() => Object.keys(localStorage).filter((k) => k.includes('.user.') || k.includes('auth-token')))
+  expect(left).toEqual([])
+})
+
+test('if the first merged push fails, sign-out sends the whole merged copy, never the partial one', async ({ page }) => {
+  const guest = { favorites: [{ ...fav('id-guest', 'Guest Corner'), latitude: 40.70, longitude: -74.01 }], recents: [], updatedAt: '2026-12-01T00:00:00.000Z' }
+  // Never synced on this browser, with a change made before the first sync (as after an import).
+  await signedInAs(page, USER_A, {
+    [`kova.snapshot.v2.user.${USER_A}`]: { ...guest, updatedAt: '2026-12-05T00:00:00.000Z' },
+    [`kova.pending.v2.user.${USER_A}`]: { ...guest, updatedAt: '2026-12-05T00:00:00.000Z' },
+  })
+  let failPushes = true
+  const pushes: { favorites: { title: string }[] }[] = []
+  await page.route('**/rest/v1/sync_snapshots**', (r) => {
+    if (r.request().method() === 'GET') return r.fulfill({ json: { favorites: [fav('id-phone', 'Phone Favourite')], recents: [], updated_at: '2026-12-01T00:00:00.000Z' } })
+    if (failPushes) return r.fulfill({ status: 500, json: { message: 'down' } })
+    pushes.push(r.request().postDataJSON())
+    return r.fulfill({ status: 201, json: [] })
+  })
+  await page.goto('/')
+  await page.getByRole('button', { name: /^Saved/ }).click()
+  await expect(page.getByText('Phone Favourite')).toBeVisible()
+  failPushes = false
+  await page.getByRole('button', { name: /^Account:/ }).click()
+  await page.getByRole('button', { name: 'Sign out' }).click()
+  await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible()
+  expect(pushes.at(-1)!.favorites.map((f) => f.title)).toEqual(expect.arrayContaining(['Phone Favourite', 'Guest Corner']))
+})

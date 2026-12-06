@@ -43,6 +43,14 @@ export async function signInWithApple(): Promise<void> {
   if (error) throw error
 }
 
+/** Signs out everywhere when Auth answers; when it can't (offline, Auth down), still ends the
+ *  session on this browser, so sign-out never silently leaves the account signed in. */
 export async function signOut(): Promise<void> {
-  await supabase.auth.signOut()
+  let failed = false
+  try {
+    failed = !!(await supabase.auth.signOut()).error
+  } catch {
+    failed = true
+  }
+  if (failed) await supabase.auth.signOut({ scope: 'local' })
 }

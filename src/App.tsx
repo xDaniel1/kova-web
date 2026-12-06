@@ -187,20 +187,20 @@ export default function App() {
 
   // ---- auth + sync (same sync_snapshots row as the iPhone app)
   useEffect(() => {
-    // The old shared key is resolved once, against the first session seen (claimLegacy).
-    const claim = (id: string | null) => {
+    // The old shared key is resolved once (claimLegacy): always quarantined, whoever is signed in.
+    const claim = () => {
       if (legacyClaimed.current) return
       legacyClaimed.current = true
-      claimLegacy(id)
+      claimLegacy()
       setLegacyOffer(quarantined())
     }
     supabase.auth.getSession().then(({ data }) => {
-      claim(data.session?.user.id ?? null)
+      claim()
       setUser(data.session?.user ?? null)
     })
     const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
       const next = session?.user ?? null
-      if (event === 'INITIAL_SESSION') claim(next?.id ?? null)
+      if (event === 'INITIAL_SESSION') claim()
       // Signing out leaves nothing of that account's places on this device (signOutClean has
       // already tried to send any unsynced change, and asked before dropping it).
       if (event === 'SIGNED_OUT' && lastUserId.current) {
@@ -246,12 +246,19 @@ export default function App() {
           saveLocal(id, snap)
           hydrated.current = id
           if (verifyQuarantine(remote)) setLegacyOffer(null)
-          if (push) await queuePush(id, snap)
+          if (push) {
+            // The merged copy replaces the pending one first: if this push fails, what waits to be
+            // sent (at sign-out, or the next change) is the whole merged copy, never the partial
+            // pre-sync one, whose newer timestamp would otherwise replace the server copy.
+            savePending(id, snap)
+            await queuePush(id, snap)
+          }
           // Signed out (or switched) while the push ran: that account's copy is already gone from
           // this device, and must not come back as "synced".
           if (cancelled || ownerRef.current !== id) return
           markSynced(id)
-          if (pending) clearPending(id, pending)
+          // Sent, or (no push) already part of the server copy or older than it.
+          clearPending(id, push ? snap : pending ?? snap)
           setSyncState('idle')
         })
         .catch(() => {
@@ -333,6 +340,9 @@ export default function App() {
       }
     }
     await signOut()
+    // signOut always ends the session here (SIGNED_OUT clears the copy); clear it again in case
+    // the event was missed, so nothing of the account stays on this browser.
+    if (id) forgetUser(id)
   }, [user, syncOn, queuePush])
   // A signed-in user's photos spend from their own budget (a daily photo ticket), renewed just
   // after each UTC midnight while the page stays open.

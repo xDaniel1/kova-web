@@ -115,7 +115,8 @@ Shared shapes:
   `location`, `photos`, `businessStatus`, `rating`, `userRatingCount`, `priceLevel`,
   `currentOpeningHours`, `currentOpeningHours.openNow`, `currentOpeningHours.periods`, `googleMapsUri`.
 - `fieldMask: "places.id"` alone is the free id-only search (still rate limited).
-- Reply: Google's `{ places: [...] }`.
+- Reply: Google's `{ places: [...] }`. A mask without `places.id` is fine (results then have no
+  id); an id that is there must be a valid place id.
 
 ### `POST /places/nearbysearch`
 
@@ -211,7 +212,7 @@ This is the Places Photos media call for every client.
 - Each call reserves the most it could cost at that model's price (`GEMINI_PRICES`), counting every
   body byte as an input token plus the output cap and a thinking allowance. It then settles on the
   reply's `usageMetadata`: the unused part is given back, and anything used beyond the estimate
-  (long thinking) is added, so the budgets see real spend. Keep requests small: a 100 KB body
+  (long thinking) is added, up to each bucket's budget, so the budgets see real spend. Keep requests small: a 100 KB body
   reserves about $0.08 up front.
 - A `Part` is one of `{ "text" }`, `{ "functionCall": { "name", "args" } }` or
   `{ "functionResponse": { "name", "response" } }`, each optionally with `thoughtSignature`. No
@@ -219,9 +220,41 @@ This is the Places Photos media call for every client.
 - Limits: 1–40 contents, 1–20 parts each, 1–32 function declarations, whole body ≤ 128 KB.
   `maxOutputTokens` above `GEMINI_MAX_OUTPUT_TOKENS` (default 1024) is clamped, not refused.
 - Anonymous callers get **403** `{"error":"sign in required"}`.
-- Reply: Gemini's `generateContent` JSON on success; errors as in the table above (a Gemini 429 is
-  a 503).
+- Reply: Gemini's `generateContent` JSON on success; errors as in the table above. A Gemini 429
+  **or 404** (the free tier sheds load with an empty 404) is a 503 with `Retry-After`, so the app
+  moves on to its next model.
+- The proxy always sends `thinkingConfig.thinkingBudget` = `GEMINI_MAX_THINKING_TOKENS` (8192), so
+  the reservation bounds the call.
 - Clients keep their own model fallback: on a 429/5xx for one model, try the next allowed one.
+
+### `POST /mta/bus-arrivals` (MTA Bus Time, not Google)
+
+Live bus arrivals at one stop for one route, so the apps need no MTA key (the server holds
+`MTA_BUS_TIME_API_KEY`). No Google call and no spend budget, but the per-network and per-user
+minute limits apply, and answers are shared between callers for 30 s.
+
+```json
+{ "line": "M15+", "stopId": "308209", "operator?": "MTA NYCT|MTABC", "maxVisits?": 1-10 }
+```
+
+- `line`: a bus route as Bus Time names it (`M15`, `M15+`, `Bx12+`, `Q44+`, `SIM1C`).
+- `stopId`: the Bus Time stop code, digits only (`MTA_308209` is accepted too).
+- `operator`: `MTA NYCT` (default; the proxy sends `LineRef` = `MTA NYCT_M15+`) or `MTABC` for
+  MTA Bus Company routes. `maxVisits` defaults to 4. Unknown fields are a 400.
+- Reply **200**, cacheable 30 s: Bus Time's SIRI stop-monitoring JSON cut down to the arrival
+  times, in the same nesting, so an existing SIRI parser keeps working:
+
+```json
+{ "Siri": { "ServiceDelivery": { "StopMonitoringDelivery": [ { "MonitoredStopVisit": [
+  { "MonitoredVehicleJourney": { "MonitoredCall": {
+      "ExpectedArrivalTime?": "2026-12-06T10:00:00.000-05:00",
+      "AimedArrivalTime?": "2026-12-06T09:59:00.000-05:00",
+      "Extensions?": { "Distances": { "StopsFromCall": 2 } } } } } ] } ] } } }
+```
+
+  Visits with neither time are dropped; a stop with no buses due is an empty list.
+- **502** when Bus Time is down or answers with something that isn't SIRI; **503** when the server
+  has no MTA key. Either way the app keeps its scheduled times, as it does today without a key.
 
 ## Limits (summary)
 
@@ -247,8 +280,16 @@ anonymous callers spend from separate buckets, so neither can use up the other's
   accounts behind one address.
 - A 429's `limit` is `global`, `anon`, `ip` (either network bucket), `user`, `install` or `anonx`.
   Show a "sign in for more" hint on `anon`, `ip` (when anonymous) and `anonx`.
-- Per-minute request caps: `GOOGLE_IP_PER_MINUTE` (120) per network and `GOOGLE_USER_PER_MINUTE`
-  (120) per signed-in user. `/gemini` is signed-in only.
+- Per-minute request caps, checked before any session lookup: `GOOGLE_IP_PER_MINUTE` (120) for
+  anonymous requests per network, `GOOGLE_SIGNED_IN_IP_PER_MINUTE` (600) for requests carrying a
+  user token or photo ticket per network (separate, so anonymous traffic can't lock signed-in users
+  out), and `GOOGLE_USER_PER_MINUTE` (120) per signed-in user. `/gemini` is signed-in only.
+- **The global cap is checked before every billed call.** Gemini is the one call whose final cost
+  is known only afterwards; its reservation is a real upper bound (input bytes, the output cap and
+  the thinking cap the proxy sends upstream). Google treats the thinking budget as a target, so a
+  reply can still use more; the excess is then added (`google_charge`), but only up to each
+  bucket's budget. No counter ever passes its budget, so the global count stays at or below the
+  cap, and a bucket that reaches it refuses every later call that day.
 
 ## Shipping order
 

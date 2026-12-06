@@ -106,10 +106,20 @@ export function photoWidth(wanted: number): number {
 }
 export function photoURL(photo: PlacePhoto, maxWidth = 800): string {
   maxWidth = photoWidth(maxWidth)
+  // A photo keeps the URL it was first shown with until the signed-in user changes: a ticket that
+  // arrives after the photo is on screen must not change its URL, which would load (and bill) it
+  // a second time.
+  const key = `${maxWidth}|${photo.name}`
+  const known = photoURLs.get(key)
+  if (known) return known
   const q = new URLSearchParams({ name: photo.name, maxWidth: String(maxWidth), apikey: config.supabase.anonKey })
   if (ticket) q.set('t', ticket.value)
-  return `${BASE}/places/photo?${q}`
+  const url = `${BASE}/places/photo?${q}`
+  if (photoURLs.size >= 2000) photoURLs.clear()
+  photoURLs.set(key, url)
+  return url
 }
+const photoURLs = new Map<string, string>()
 
 // An <img> can't send the user's token, so a signed-in user's photo URLs carry a photo ticket
 // instead (the proxy's POST /photo-ticket): the photos then spend from that user's budget, not the
@@ -123,6 +133,9 @@ const utcDay = () => new Date().toISOString().slice(0, 10).replace(/-/g, '')
 /** The ticket for `user` (null: signed out, no ticket). Fetches one when there is none for today;
  *  a failure just leaves photos anonymous. */
 export async function setPhotoTicketUser(user: string | null): Promise<void> {
+  // Another account (or signing out): photo URLs made for the previous one, with its ticket, are
+  // never reused. Signing in keeps the ticketless URLs already on screen (no second load).
+  if (ticketWanted !== null && user !== ticketWanted) photoURLs.clear()
   ticketWanted = user
   if (!user) {
     ticket = null

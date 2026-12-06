@@ -419,7 +419,7 @@ function systemInstruction(v: unknown): Record<string, unknown> | null {
   return parts.every(Boolean) ? { parts } : null
 }
 
-export function buildGemini(b: Record<string, unknown>, models: readonly string[], maxOutputTokens: number): BuildResult {
+export function buildGemini(b: Record<string, unknown>, models: readonly string[], maxOutputTokens: number, maxThinkingTokens = 8192): BuildResult {
   const extra = onlyKeys(b, ['model', 'system_instruction', 'systemInstruction', 'contents', 'tools', 'generationConfig'])
   if (extra) return bad(`unknown field ${extra}`)
   if (typeof b.model !== 'string' || !models.includes(b.model) || !/^[a-z0-9.-]{1,64}$/.test(b.model)) return bad('model not allowed')
@@ -473,6 +473,9 @@ export function buildGemini(b: Record<string, unknown>, models: readonly string[
       gen.maxOutputTokens = Math.min(g.maxOutputTokens as number, maxOutputTokens)
     }
   }
+  // Thinking is capped explicitly, so the reservation (input + output cap + this allowance) is a
+  // real upper bound on what the call can bill.
+  gen.thinkingConfig = { thinkingBudget: maxThinkingTokens }
   out.generationConfig = gen
   return {
     ok: true,

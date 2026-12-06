@@ -35,13 +35,15 @@ These are edge function secrets:
 | `GOOGLE_ANON_EXPENSIVE_DAILY_USD` | 1 | Expensive calls (Enterprise/Atmosphere Places fields, traffic-aware routes, the web place panel, Gemini) by **anonymous** callers from one IP. About 40 place views. Signed-in users don't use this bucket. |
 | `GOOGLE_SIGNED_IN_RESERVED_SHARE` | 0.4 | Share of `GOOGLE_DAILY_BUDGET_USD` that only signed-in users may spend. Anonymous callers together stop at the rest (429 `limit: "anon"`). 0–0.9. |
 | `GOOGLE_USER_PER_MINUTE` | 120 | Requests per signed-in user per clock minute, on top of the per-IP cap. (Web photos of a signed-in user count here too.) |
+| `MTA_BUS_TIME_API_KEY` | unset | MTA Bus Time key for `POST /mta/bus-arrivals` (free; register.developer.obanyc.com). Without it that route answers 503 and the apps keep scheduled bus times. Not Google spend: only the minute limits apply. |
 | `GEMINI_API_KEY` | unset | Server-side Gemini key for `POST /gemini` (signed-in users only). Without it that route answers 500. |
 | `GEMINI_MODELS` | `gemini-3.8-flash,gemini-3.5-flash,gemini-3.1-flash-lite` | Models `/gemini` may call. Anything else is a 400. |
 | `GEMINI_MAX_OUTPUT_TOKENS` | 1024 | Larger `maxOutputTokens` requests are clamped to this (at most 8192). |
 | `GEMINI_PRICES` | default models at $0.50 in / $3.00 out per million tokens | `model=in:out,…` in $ per million tokens. An allowed model with no price is reserved at $2.50 / $15. Check these against Google's current price list. |
-| `GEMINI_MAX_THINKING_TOKENS` | 8192 | Thinking tokens assumed on top of the output cap when reserving. The call then settles on the reply's usage: unused spend is given back, and spend beyond the estimate is added (`google_charge`). |
+| `GEMINI_MAX_THINKING_TOKENS` | 8192 | Sent upstream as `thinkingConfig.thinkingBudget`, and counted on top of the output cap when reserving, so the reservation is an upper bound. The call then settles on the reply's usage: unused spend is given back, and spend beyond the estimate is added (`google_charge`), up to each bucket's budget, so the global count never passes the cap. |
 | `KOVA_PUBLIC_KEYS` | unset | Extra public keys accepted as `apikey` / anonymous bearer, comma-separated (for example the legacy anon JWT a shipped app still sends). `SUPABASE_ANON_KEY` and `SUPABASE_PUBLISHABLE_KEY` are always accepted. |
-| `GOOGLE_IP_PER_MINUTE` | 120 | Requests per caller IP per clock minute. Over it: **429**, `Retry-After: 60`. The window is fixed, so up to twice this can pass across a minute boundary. |
+| `GOOGLE_SIGNED_IN_IP_PER_MINUTE` | 600 | Requests per caller IP per clock minute that carry a user token or photo ticket. Counted apart from anonymous requests, so anonymous traffic on a shared network can't lock signed-in users out. Checked before the token is looked up, so it also bounds Auth lookups for made-up tokens. |
+| `GOOGLE_IP_PER_MINUTE` | 120 | Anonymous requests per caller IP per clock minute. Over it: **429**, `Retry-After: 60`. The window is fixed, so up to twice this can pass across a minute boundary. |
 | `GOOGLE_IP_HEADER` | unset | **Set this during rollout** (step 4) to the one header that carries the caller's IP and can't be forged. While it is unset, billed Google calls return **503**, because the fallback headers (`cf-connecting-ip`, then `x-real-ip`, then the **last** `x-forwarded-for` entry) might be forgeable. Unbilled replies, such as the 400s the rollout probe uses, still answer. |
 | `GOOGLE_IP_UNPINNED_OK` | unset | Local `supabase functions serve` only: `1` allows billed calls with no pinned header. Never set it in production. |
 | `ALLOWED_ORIGINS` | `https://app.kovamaps.com` | Comma-separated. Production has no localhost. For local `supabase functions serve`, set it in that env file only. |
@@ -163,6 +165,7 @@ Apply the migration **before** deploying the function. The new function fails cl
    - Check: `select public.google_take_ip('rollout-check', 120);` returns `true`.
    - Then `delete from google_counters where bucket like 'ip:rollout-check:%';`.
 2. Optional: set the limits, for example `supabase secrets set GOOGLE_DAILY_BUDGET_USD=20 GOOGLE_IP_DAILY_BUDGET_USD=3`. The defaults apply without this.
+   - Set `MTA_BUS_TIME_API_KEY` (the key the iPhone app carries today) before an app build that asks the proxy for bus times ships; without it `/mta/bus-arrivals` answers 503 and buses keep scheduled times.
 3. `supabase functions deploy google --no-verify-jwt`
    - **This starts a short outage:** billed Google features (place details, photos, lists) answer 503 from this deploy until step 4 pins the header and the secret reaches every instance (a minute or two). Deploy at a quiet hour. If the header is already known from an earlier probe, set `GOOGLE_IP_HEADER` before this step and re-run the check after.
 4. **Required:** pin the caller-IP header. Until `GOOGLE_IP_HEADER` is set, every billed Google call answers **503** (the free probes below still work), so do this right after the deploy.
@@ -184,7 +187,8 @@ Apply the migration **before** deploying the function. The new function fails cl
    directly, outside every budget here.
    - Create a server-only Maps key restricted by API (Places API (New), Routes API) and not by app
      bundle ID or referrer, and set it as `GOOGLE_API_KEY`. Create a new Gemini key for
-     `GEMINI_API_KEY`.
+     `GEMINI_API_KEY`. Request a new MTA Bus Time key for
+     `MTA_BUS_TIME_API_KEY` once the app builds that carry the old one are retired.
    - Delete the old app-embedded keys once the last app version that sends them directly is
      retired (watch Google Cloud's per-key metrics drop to zero first).
    - `IOS_BUNDLE_ID` is sent as `X-Ios-Bundle-Identifier` only for an iOS-restricted key; with a

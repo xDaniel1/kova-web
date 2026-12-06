@@ -69,8 +69,8 @@ function postgresStore(): Store | null {
       const { error } = await db.rpc('google_release', { p_keys: keys, p_mills: mills, p_day: day })
       if (error) console.error('google_release failed', error.message)
     },
-    async charge(keys, mills, day) {
-      const { error } = await db.rpc('google_charge', { p_keys: keys, p_mills: mills, p_day: day })
+    async charge(keys, budgets, mills, day) {
+      const { error } = await db.rpc('google_charge', { p_keys: keys, p_budgets: budgets, p_mills: mills, p_day: day })
       if (error) console.error('google_charge failed', error.message)
     },
     async cacheGet(key) {
@@ -110,6 +110,7 @@ Deno.serve(createHandler({
   config: {
     googleKey: env('GOOGLE_API_KEY') ?? '',
     geminiKey: env('GEMINI_API_KEY') ?? '',
+    busTimeKey: env('MTA_BUS_TIME_API_KEY') ?? '',
     gemini: geminiFrom(env, DEFAULT_GEMINI_MODELS),
     // The project's public keys: the anon JWT and/or the publishable key, plus any listed in
     // KOVA_PUBLIC_KEYS (comma-separated), e.g. the key a shipped app version still sends.

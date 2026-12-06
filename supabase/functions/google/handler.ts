@@ -1,6 +1,7 @@
 // The Google proxy's request handling, with its database and network passed in so Vitest can
 // run it offline (handler.test.ts). index.ts wires it to Deno, Supabase and the real fetch.
 
+import { BUS_CACHE_MS, busTimeUrl, parseBusRequest, trimBusReply, type BusRequest } from './bustime.ts'
 import {
   CACHE_TTL_SECONDS, COST_MILLS, DETAIL_FIELDS, EXPENSIVE_SKUS, LIST_FIELDS, SEARCH_ID_FIELDS, SIGNED_IN_ONLY_SKUS, asObject, clientIp,
   isInstallId, isLatLng, isPlaceId, isPlatform, isHttpsUrl, isPlaceTypes, isQuery, isTimestamp, photoMediaUrl, safeEqual, searchCacheKey,
@@ -30,9 +31,10 @@ export interface Store {
   reserve(buckets: Bucket[], mills: number, alertBudget: number): Promise<Reservation>
   /** Gives back a reservation for a call Google answered with an error. Never throws. */
   release(keys: string[], mills: number, day: string): Promise<void>
-  /** Adds spend a call used beyond its reservation (a Gemini reply over its estimate), whatever the
-   *  budgets say: it was billed, so later calls must see it. Never throws. */
-  charge(keys: string[], mills: number, day: string): Promise<void>
+  /** Adds spend a call used beyond its reservation (a Gemini reply over its estimate), so later
+   *  calls see it, but never takes a bucket past its budget (`budgets[i]` for `keys[i]`): the
+   *  global count never crosses the hard daily cap. Never throws. */
+  charge(keys: string[], budgets: number[], mills: number, day: string): Promise<void>
   /** Read-only: the index of the first bucket `mills` more would pass, or -1 when all fit. */
   fits(buckets: Bucket[], mills: number): Promise<number>
   cacheGet(key: string): Promise<unknown | undefined>
@@ -53,6 +55,8 @@ export interface VerifiedUser { id: string; anonymous: boolean }
 
 export interface Config {
   googleKey: string
+  /** MTA Bus Time key (MTA_BUS_TIME_API_KEY); /mta/bus-arrivals answers 503 without it. */
+  busTimeKey?: string
   /** Gemini API key (GEMINI_API_KEY); /gemini answers 500 without it. */
   geminiKey?: string
   gemini?: GeminiSettings
@@ -102,6 +106,8 @@ const ROUTES: Record<string, Route> = {
   'POST /gemini': 'gemini',
   // Web: a day's photo ticket for the signed-in user (no Google call).
   'POST /photo-ticket': 'ticket',
+  // iOS and Android: MTA Bus Time arrivals (not Google; no spend budget, same minute limits).
+  'POST /mta/bus-arrivals': 'bus',
 }
 
 /** Largest request body each route accepts. */
@@ -126,7 +132,7 @@ function json(body: unknown, status: number, headers: HeadersInit, cacheSeconds 
 }
 
 /** A reservation held for one call: which buckets, how much, and on which UTC day. */
-interface Held { keys: string[]; mills: number; day: string }
+interface Held { keys: string[]; budgets: number[]; mills: number; day: string }
 
 /** The request body as text, or null once it passes `max` bytes (stops reading there). */
 async function readCapped(req: Request, max: number): Promise<string | null> {
@@ -183,6 +189,14 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
         && Number.isFinite(c.latitude) && Number.isFinite(c.longitude) && typeof c.id === 'string')
       .map((c) => ({ id: c.id, name: typeof c.name === 'string' ? c.name : undefined, latitude: c.latitude, longitude: c.longitude, isOnline: 'true', imageUrl: c.imageUrl }))
     return JSON.stringify(cameras)
+  }
+  /** Bus Time answers by stop/line, shared for BUS_CACHE_MS; callers that arrive together share one fetch. */
+  const busAnswers = new Map<string, { at: number; body: Record<string, unknown> }>()
+  const busPending = new Map<string, Promise<Record<string, unknown> | null>>()
+  const fetchBus = async (r: BusRequest): Promise<Record<string, unknown> | null> => {
+    const res = await fetchImpl(busTimeUrl(r, config.busTimeKey!), { headers: { Accept: 'application/json' }, redirect: 'manual', signal: AbortSignal.timeout(8000) }).catch(() => null)
+    if (!res || !res.ok) return null
+    return trimBusReply(await res.json().catch(() => null))
   }
   const cors = (origin: string | null): Record<string, string> => ({
     'Access-Control-Allow-Origin': origin && config.origins.includes(origin) ? origin : config.origins[0],
@@ -261,7 +275,7 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
       }
       // Sent once a day (Postgres keeps the flag): hook a log alert to it.
       if (r.verdict === 'half') console.warn(`GOOGLE_SPEND_ALERT: today's Google spend passed 50% of $${config.limits.dailyBudgetMills / 1000}`)
-      if (r.verdict === 'ok' || r.verdict === 'half') return { day: r.day, keys: buckets.map((b) => b.key), mills }
+      if (r.verdict === 'ok' || r.verdict === 'half') return { day: r.day, keys: buckets.map((b) => b.key), budgets: buckets.map((b) => b.budget), mills }
       throw overBudget(buckets[r.over ?? 0]?.kind ?? 'global')
     }
 
@@ -283,12 +297,19 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
     /** A Google reply's JSON object. An error reply passes its body through; a successful reply
      *  whose body can't be read (cut off, timed out, not JSON) is a 502 that nothing caches. The
      *  call keeps its reservation then, since Google answered 200 and billed it. */
-    const replyBody = async (r: Response, list?: 'places' | 'routes'): Promise<Record<string, unknown>> => {
+    const replyBody = async (r: Response, list?: 'places' | 'routes', requireId = true): Promise<Record<string, unknown>> => {
       const data = asObject(await r.json().catch(() => undefined))
       // Google leaves the list out when there are no results; when present it must be an array of
       // objects (places also need an id), or the app would cache or trip over a broken entry.
       const entries = data && list ? data[list] : undefined
-      const entryOk = (e: unknown) => !!asObject(e) && (list !== 'places' || isPlaceId(asObject(e)!.id))
+      // Places need a valid id, unless the caller's mask left `id` out (mobile text/nearby search);
+      // an id that is there must still be valid.
+      const entryOk = (e: unknown) => {
+        const o = asObject(e)
+        if (!o) return false
+        if (list !== 'places') return true
+        return (!requireId && o.id === undefined) || isPlaceId(o.id)
+      }
       const shapeOk = !!data && (!list || entries === undefined || (Array.isArray(entries) && entries.every(entryOk)))
       if (r.ok && !shapeOk) throw new Refused(json({ error: 'unreadable Google reply' }, 502, h))
       return data ?? {}
@@ -313,8 +334,8 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
       return json({ error: 'Google error' }, 502, h)
     }
     /** A Google reply as the client's response: the body on success, upstreamError otherwise. */
-    const relay = async (r: Response, list?: 'places' | 'routes', cacheSeconds = 0): Promise<Response> => {
-      const data = await replyBody(r, list)
+    const relay = async (r: Response, list?: 'places' | 'routes', cacheSeconds = 0, requireId = true): Promise<Response> => {
+      const data = await replyBody(r, list, requireId)
       return r.ok ? json(data, 200, h, cacheSeconds) : upstreamError(r, data)
     }
 
@@ -379,10 +400,6 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
         // For the rollout check (scripts/check-ip-header.sh): every reply says which header set the
         // caller's bucket, and gives a short one-way tag of that bucket. Neither reveals an address.
         Object.assign(h, { 'X-Kova-Ip-Source': source, 'X-Kova-Ip-Bucket': ipHash.slice(0, 12) })
-        // The IP's minute limit comes first, so a flood of made-up tokens can't each cost an Auth lookup.
-        if (!(await store.takeMinute(`ip:${ipHash}`, config.limits.perIpPerMinute))) {
-          return json({ error: 'Too many requests. Try again in a minute.' }, 429, h, 0, { 'Retry-After': '60' })
-        }
       } catch (e) {
         console.error('google rate limit failed', (e as Error).message)
         return unavailable()
@@ -390,10 +407,30 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
 
       // The caller's session: a user access token, or the public key / nothing for anonymous.
       const bearer = /^Bearer\s+(\S+)$/i.exec(req.headers.get('authorization') ?? '')?.[1]
-      if (bearer && !anonKeys.reduce((ok, k) => safeEqual(bearer, k) || ok, false)) {
+      const userBearer = bearer && !anonKeys.reduce((ok, k) => safeEqual(bearer, k) || ok, false) ? bearer : null
+      // An <img> photo request can't send a token: a valid photo ticket (POST /photo-ticket) names
+      // the signed-in user instead (checked here, with no lookup). A stale or bad ticket just means anonymous.
+      const ticketUser = route === 'photo' && !userBearer ? await checkPhotoTicket(config.ipKey, url.searchParams.get('t')) : null
+
+      // The network's minute limit comes before any session lookup, so a flood of made-up tokens
+      // can't each cost an Auth lookup. Requests that claim a session count in a separate bucket
+      // from anonymous ones, so anonymous traffic on a shared network can't lock signed-in users out.
+      try {
+        const claimsSession = !!userBearer || !!ticketUser
+        const ok = await store.takeMinute(
+          `${claimsSession ? 'ipu' : 'ip'}:${ipHash}`,
+          claimsSession ? config.limits.signedInIpPerMinute : config.limits.perIpPerMinute,
+        )
+        if (!ok) return json({ error: 'Too many requests. Try again in a minute.' }, 429, h, 0, { 'Retry-After': '60' })
+      } catch (e) {
+        console.error('google rate limit failed', (e as Error).message)
+        return unavailable()
+      }
+
+      if (userBearer) {
         let user: VerifiedUser | null
         try {
-          user = verifyUser ? await verifyUser(bearer) : null
+          user = verifyUser ? await verifyUser(userBearer) : null
         } catch (e) {
           console.error('google: session check failed', (e as Error).message)
           return unavailable()
@@ -401,9 +438,7 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
         if (!user) return json({ error: 'invalid session' }, 401, h)
         if (!user.anonymous && user.id) userHash = await hmacHex(config.ipKey, `kova-google-user:${user.id}`)
       }
-      // An <img> photo request can't send a token: a valid photo ticket (POST /photo-ticket) names
-      // the signed-in user instead. A stale or bad ticket just means anonymous.
-      if (route === 'photo' && !userHash) userHash = await checkPhotoTicket(config.ipKey, url.searchParams.get('t'))
+      if (ticketUser) userHash = ticketUser
       if (install && !userHash) installHash = await hmacHex(config.ipKey, `kova-google-install:${install}`)
 
       try {
@@ -433,6 +468,25 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
     const b = body ?? {}
 
     try {
+      if (route === 'bus') {
+        if (!config.busTimeKey) return json({ error: 'bus times unavailable' }, 503, h, 0, { 'Retry-After': '3600' })
+        const parsed = parseBusRequest(b)
+        if (typeof parsed === 'string') return json({ error: parsed }, 400, h)
+        const key = `${parsed.operator}|${parsed.line}|${parsed.stopId}|${parsed.maxVisits}`
+        const known = busAnswers.get(key)
+        if (known && Date.now() - known.at < BUS_CACHE_MS) return json(known.body, 200, h, 30)
+        let pending = busPending.get(key)
+        if (!pending) {
+          pending = fetchBus(parsed).finally(() => busPending.delete(key))
+          busPending.set(key, pending)
+        }
+        const answer = await pending
+        if (!answer) return json({ error: 'bus times unavailable' }, 502, h, 0, { 'Retry-After': '30' })
+        if (busAnswers.size >= 5000) busAnswers.clear()
+        busAnswers.set(key, { at: Date.now(), body: answer })
+        return json(answer, 200, h, 30)
+      }
+
       if (route === 'ticket') {
         if (!userHash) return json({ error: 'sign in required' }, 403, h)
         const day = utcDay()
@@ -579,7 +633,7 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
         nearbysearch: buildNearbySearch,
         details: buildDetails,
         routes: buildRoutes,
-        gemini: (body) => buildGemini(body, config.gemini?.models ?? [], config.gemini?.maxOutputTokens ?? 1024),
+        gemini: (body) => buildGemini(body, config.gemini?.models ?? [], config.gemini?.maxOutputTokens ?? 1024, config.gemini?.maxThinkingTokens ?? 8192),
       }
       const build = route ? builders[route] : undefined
       if (build) {
@@ -600,15 +654,20 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
           const data = await replyBody(r)
           if (held) {
             // Settle on what the reply says it used: give back the unused part, or add what it
-            // used beyond the estimate (thinking can run past it), so later calls see real spend.
+            // used beyond the estimate (Google treats the thinking budget as a target, not a hard
+            // limit), up to each bucket's budget, so later calls see the spend.
             const used = geminiUsedMills(price, data.usageMetadata)
             if (used !== null && used < held.mills) await store!.release(held.keys, held.mills - used, held.day)
-            if (used !== null && used > held.mills) await store!.charge(held.keys, Math.min(1000, used - held.mills), held.day)
+            if (used !== null && used > held.mills) await store!.charge(held.keys, held.budgets, Math.min(1000, used - held.mills), held.day)
           }
-          return r.ok ? json(data, 200, h) : upstreamError(r, data)
+          if (r.ok) return json(data, 200, h)
+          // Gemini sheds load with an empty 404 as well as 429/503 (the model name was already
+          // checked against the allowlist): busy, so the app tries its next model.
+          if (r.status === 404) return json({ error: 'Gemini is busy. Try again shortly.' }, 503, h, 0, { 'Retry-After': '30' })
+          return upstreamError(r, data)
         }
         const r = await google(built.target, { method: built.method, body: built.body, fieldMask: built.fieldMask }, built.sku, built.api)
-        return await relay(r, built.list)
+        return await relay(r, built.list, 0, built.fieldMask?.split(',').includes('places.id') ?? true)
       }
 
       return json({ error: 'not found' }, 404, h)

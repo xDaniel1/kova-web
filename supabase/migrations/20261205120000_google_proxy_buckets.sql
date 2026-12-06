@@ -17,7 +17,7 @@ declare
     v_now timestamptz := now();
     v_count integer;
 begin
-    if p_key !~ '^(ip|user):[0-9a-f]{64}$' then
+    if p_key !~ '^(ip|ipu|user):[0-9a-f]{64}$' then
         raise exception 'bad key';
     end if;
     insert into public.google_counters as c (bucket, count, expires_at)
@@ -137,29 +137,35 @@ end;
 $$;
 
 -- Adds spend a call used beyond its reservation (a Gemini reply whose usage passed the estimate),
--- whatever the budgets say: Google billed it, so later reservations must see it. Rows are created
--- if missing and locked in key order, like google_reserve.
-create or replace function public.google_charge(p_keys text[], p_mills integer, p_day text)
+-- so later reservations see it, but never takes a bucket past its budget: each count stops at
+-- p_budgets (or stays where it is, if already there). The global counter therefore never passes the
+-- hard daily cap, and a bucket that reaches its budget refuses every later call that day. Rows are
+-- created if missing and locked in key order, like google_reserve.
+drop function if exists public.google_charge(text[], integer, text);
+create or replace function public.google_charge(p_keys text[], p_budgets integer[], p_mills integer, p_day text)
 returns void
 language plpgsql
 security definer
 set search_path = ''
 as $$
 declare
-    k text;
+    r record;
     v_expires timestamptz := (to_date(p_day, 'YYYYMMDD') + interval '2 days')::timestamp at time zone 'utc';
 begin
     if p_day !~ '^[0-9]{8}$' or p_mills is null or p_mills <= 0 or p_mills > 1000
-       or coalesce(array_length(p_keys, 1), 0) not between 1 and 8 then
+       or coalesce(array_length(p_keys, 1), 0) not between 1 and 8
+       or array_length(p_keys, 1) is distinct from array_length(p_budgets, 1)
+       or (select count(distinct k) from unnest(p_keys) k) <> array_length(p_keys, 1)
+       or exists (select 1 from unnest(p_budgets) b where b is null or b < 0) then
         raise exception 'bad charge';
     end if;
-    for k in select distinct x from unnest(p_keys) x order by x loop
-        if k !~ '^(global|anon|(ip|ipu|user|install|anonx):[0-9a-f]{64})$' then
+    for r in select t.k, t.b from unnest(p_keys, p_budgets) as t(k, b) order by t.k loop
+        if r.k !~ '^(global|anon|(ip|ipu|user|install|anonx):[0-9a-f]{64})$' then
             raise exception 'bad key';
         end if;
         insert into public.google_counters as c (bucket, count, expires_at)
-        values ('spend:' || k || ':' || p_day, p_mills, v_expires)
-        on conflict (bucket) do update set count = c.count + p_mills;
+        values ('spend:' || r.k || ':' || p_day, least(p_mills, r.b), v_expires)
+        on conflict (bucket) do update set count = greatest(c.count, least(c.count + p_mills, r.b));
     end loop;
 end;
 $$;
@@ -181,9 +187,9 @@ revoke all on function public.google_take_minute(text, integer) from public, ano
 revoke all on function public.google_reserve(text[], integer[], integer, integer) from public, anon, authenticated;
 revoke all on function public.google_release(text[], integer, text) from public, anon, authenticated;
 revoke all on function public.google_fits(text[], integer[], integer) from public, anon, authenticated;
-revoke all on function public.google_charge(text[], integer, text) from public, anon, authenticated;
+revoke all on function public.google_charge(text[], integer[], integer, text) from public, anon, authenticated;
 grant execute on function public.google_take_minute(text, integer) to service_role;
 grant execute on function public.google_reserve(text[], integer[], integer, integer) to service_role;
 grant execute on function public.google_release(text[], integer, text) to service_role;
 grant execute on function public.google_fits(text[], integer[], integer) to service_role;
-grant execute on function public.google_charge(text[], integer, text) to service_role;
+grant execute on function public.google_charge(text[], integer[], integer, text) to service_role;

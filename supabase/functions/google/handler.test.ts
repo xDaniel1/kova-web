@@ -16,7 +16,7 @@ function config(over: Partial<Config['limits']> = {}): Config {
   return {
     googleKey: 'g', anonKeys: [ANON], bundleId: 'b', origins: [ORIGIN], ipKey: 'test-secret',
     limits: {
-      disabled: false, perIpPerMinute: 5, perUserPerMinute: 100, dailyBudgetMills: 1000, ipDailyBudgetMills: 1000, signedInIpDailyBudgetMills: 1000,
+      disabled: false, perIpPerMinute: 5, signedInIpPerMinute: 100, perUserPerMinute: 100, dailyBudgetMills: 1000, ipDailyBudgetMills: 1000, signedInIpDailyBudgetMills: 1000,
       userDailyBudgetMills: 1000, installDailyBudgetMills: 1000, anonExpensiveDailyMills: 1000, signedInReservedShare: 0, ...over,
     },
   }
@@ -69,9 +69,12 @@ class MemoryStore implements Store {
     for (const k of keys) this.spend.set(k, Math.max(0, (this.spend.get(k) ?? 0) - mills))
   }
   charges: number[] = []
-  async charge(keys: string[], mills: number) {
+  async charge(keys: string[], budgets: number[], mills: number) {
     this.charges.push(mills)
-    for (const k of keys) this.spend.set(k, (this.spend.get(k) ?? 0) + mills)
+    keys.forEach((k, i) => {
+      const now = this.spend.get(k) ?? 0
+      this.spend.set(k, Math.max(now, Math.min(now + mills, budgets[i])))
+    })
   }
   async cacheGet(key: string) { return this.cache.get(key) }
   async cachePut(key: string, route: string, body: unknown, ttl: number) {
@@ -743,7 +746,7 @@ describe('mobile routes', () => {
     expect(bodies).toHaveLength(0)
     const res = await handle(request('/gemini', { ...gemini, systemInstruction: { parts: [{ text: 'be brief' }] }, generationConfig: { temperature: 0.4, maxOutputTokens: 50_000 } }, mobile(signedIn())))
     expect(res.status).toBe(200)
-    expect(bodies[0]).toEqual({ system_instruction: { parts: [{ text: 'be brief' }] }, contents: gemini.contents, generationConfig: { maxOutputTokens: 1024, temperature: 0.4 } })
+    expect(bodies[0]).toEqual({ system_instruction: { parts: [{ text: 'be brief' }] }, contents: gemini.contents, generationConfig: { maxOutputTokens: 1024, temperature: 0.4, thinkingConfig: { thinkingBudget: 8192 } } })
   })
 
   it('Gemini reserves its upper bound, then gives back what the reply’s usage shows unspent', async () => {
@@ -808,7 +811,7 @@ describe('sessions and client headers', () => {
 
   it('the IP minute limit applies before any session lookup', async () => {
     let lookups = 0
-    const handle = createHandler({ config: config({ perIpPerMinute: 2 }), store: new MemoryStore(), fetch: anyGoogle().f, verifyUser: async () => { lookups++; return null } })
+    const handle = createHandler({ config: config({ signedInIpPerMinute: 2 }), store: new MemoryStore(), fetch: anyGoogle().f, verifyUser: async () => { lookups++; return null } })
     const statuses = []
     for (let i = 0; i < 5; i++) statuses.push((await handle(request('/places/details', placeDetails(), mobile({ authorization: `Bearer made-up-${i}` })))).status)
     expect(statuses).toEqual([401, 401, 429, 429, 429])
@@ -1018,6 +1021,19 @@ describe('Gemini settles on real usage', () => {
     expect(store.daily).toBe(used)
     expect(store.charges).toHaveLength(1)
   })
+  it('the overrun charge never takes the global count past the hard daily cap', async () => {
+    const store = new MemoryStore()
+    const usage = { promptTokenCount: 100, candidatesTokenCount: 1000, thoughtsTokenCount: 40_000 }
+    const f = (async () => new Response(JSON.stringify({ candidates: [], usageMetadata: usage }))) as typeof fetch
+    // A $0.04 cap: room for the reservation (about $0.03), not for the $0.12 the reply used.
+    const cfg = geminiConfig({ dailyBudgetMills: 40 })
+    const handle = createHandler({ config: cfg, store, fetch: f, verifyUser })
+    expect((await handle(request('/gemini', gemini, mobile(signedIn())))).status).toBe(200)
+    expect(store.charges).toHaveLength(1)
+    expect(store.daily).toBe(40)
+    // The cap is reached, so the next call is refused before reaching Google.
+    expect((await handle(request('/gemini', gemini, mobile(signedIn())))).status).toBe(429)
+  })
 })
 
 describe('photo tickets (web photos spend from the signed-in user’s budget)', () => {
@@ -1046,5 +1062,93 @@ describe('photo tickets (web photos spend from the signed-in user’s budget)', 
     const otherKey = await (await createHandler({ config: { ...config(), ipKey: 'other' }, store: new MemoryStore(), fetch: standardGoogle().f, verifyUser })(request('/photo-ticket', {}, signedIn()))).json()
     expect((await handle(photo(otherKey.ticket))).status).toBe(302)
     expect(store.reserved[2].map((b) => b.key.split(':')[0])).toEqual(['global', 'anon', 'ip'])
+  })
+})
+
+describe('round 2', () => {
+  it('anonymous traffic that fills a network’s minute limit doesn’t lock signed-in users there out', async () => {
+    const handle = createHandler({ config: config({ perIpPerMinute: 2, signedInIpPerMinute: 10 }), store: new MemoryStore(), fetch: anyGoogle().f, verifyUser })
+    const anon = []
+    for (let i = 0; i < 3; i++) anon.push((await handle(request('/places/details', placeDetails('id'), mobile()))).status)
+    expect(anon).toEqual([200, 200, 429])
+    expect((await handle(request('/places/details', placeDetails('id'), mobile(signedIn())))).status).toBe(200)
+  })
+
+  it('made-up tokens are still limited per network before any session lookup', async () => {
+    let lookups = 0
+    const handle = createHandler({ config: config({ signedInIpPerMinute: 2 }), store: new MemoryStore(), fetch: anyGoogle().f, verifyUser: async () => { lookups++; return null } })
+    for (let i = 0; i < 5; i++) await handle(request('/places/details', placeDetails(), mobile({ authorization: `Bearer junk-${i}` })))
+    expect(lookups).toBe(2)
+  })
+
+  it('a text search whose mask leaves out places.id is a normal reply, not a 502', async () => {
+    const f = (async () => new Response(JSON.stringify({ places: [{ displayName: { text: 'Cafe' } }] }))) as typeof fetch
+    const res = await createHandler({ config: config(), store: new MemoryStore(), fetch: f, verifyUser })(request('/places/textsearch', { textQuery: 'cafe', fieldMask: 'places.displayName' }, mobile()))
+    expect(res.status).toBe(200)
+    const bad = (async () => new Response(JSON.stringify({ places: [{ id: '../x' }] }))) as typeof fetch
+    expect((await createHandler({ config: config(), store: new MemoryStore(), fetch: bad, verifyUser })(request('/places/textsearch', { textQuery: 'cafe', fieldMask: 'places.id' }, mobile()))).status).toBe(502)
+  })
+
+  it('a Gemini 404 (load shedding) is a 503, so the app tries its next model', async () => {
+    const f = (async () => new Response('', { status: 404 })) as typeof fetch
+    const res = await createHandler({ config: geminiConfig(), store: new MemoryStore(), fetch: f, verifyUser })(request('/gemini', gemini, mobile(signedIn())))
+    expect(res.status).toBe(503)
+    expect(res.headers.get('Retry-After')).toBe('30')
+  })
+
+  it('Gemini thinking is capped upstream at the allowance the reservation assumes', async () => {
+    const bodies: Record<string, unknown>[] = []
+    const f = (async (_u: RequestInfo | URL, init?: RequestInit) => { bodies.push(JSON.parse(String(init?.body))); return new Response('{"candidates":[]}') }) as typeof fetch
+    await createHandler({ config: geminiConfig(), store: new MemoryStore(), fetch: f, verifyUser })(request('/gemini', gemini, mobile(signedIn())))
+    expect((bodies[0].generationConfig as Record<string, unknown>).thinkingConfig).toEqual({ thinkingBudget: 8192 })
+  })
+})
+
+describe('MTA Bus Time (POST /mta/bus-arrivals)', () => {
+  const siri = { Siri: { ServiceDelivery: { StopMonitoringDelivery: [{ MonitoredStopVisit: [{ MonitoredVehicleJourney: { MonitoredCall: { ExpectedArrivalTime: '2026-12-06T10:00:00-05:00' } } }] }] } } }
+  const busGoogle = () => {
+    const urls: string[] = []
+    const f = (async (input: RequestInfo | URL) => {
+      urls.push(String(input))
+      return new Response(JSON.stringify(siri))
+    }) as typeof fetch
+    return { f, urls }
+  }
+  const busConfig = (): Config => ({ ...config({ perIpPerMinute: 100 }), busTimeKey: 'mta-secret' })
+  const ask = (body: unknown, headers: Record<string, string> = {}) => request('/mta/bus-arrivals', body, mobile(headers))
+
+  it('answers from Bus Time with the server’s key, never the caller’s, and spends no Google budget', async () => {
+    const g = busGoogle()
+    const store = new MemoryStore()
+    const res = await createHandler({ config: busConfig(), store, fetch: g.f, verifyUser })(ask({ line: 'M15+', stopId: '308209' }))
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual(siri)
+    expect(g.urls).toHaveLength(1)
+    expect(new URL(g.urls[0]).host).toBe('bustime.mta.info')
+    expect(new URL(g.urls[0]).searchParams.get('key')).toBe('mta-secret')
+    expect(store.daily).toBe(0)
+  })
+  it('callers asking for the same stop within 30 s share one Bus Time call', async () => {
+    const g = busGoogle()
+    const handle = createHandler({ config: busConfig(), store: new MemoryStore(), fetch: g.f, verifyUser })
+    await Promise.all([handle(ask({ line: 'M15+', stopId: '308209' })), handle(ask({ line: 'M15+', stopId: '308209' }))])
+    expect((await handle(ask({ line: 'M15+', stopId: '308209' }))).status).toBe(200)
+    expect(g.urls).toHaveLength(1)
+  })
+  it('counts against the per-IP minute limit', async () => {
+    const handle = createHandler({ config: { ...config({ perIpPerMinute: 2 }), busTimeKey: 'k' }, store: new MemoryStore(), fetch: busGoogle().f, verifyUser })
+    const statuses = []
+    for (let i = 0; i < 3; i++) statuses.push((await handle(ask({ line: 'M15+', stopId: String(100 + i) }))).status)
+    expect(statuses).toEqual([200, 200, 429])
+  })
+  it('a bad request, a missing key, and a Bus Time failure', async () => {
+    const g = busGoogle()
+    expect((await createHandler({ config: busConfig(), store: new MemoryStore(), fetch: g.f, verifyUser })(ask({ line: 'M15', stopId: '1&key=x' }))).status).toBe(400)
+    expect((await createHandler({ config: config(), store: new MemoryStore(), fetch: g.f, verifyUser })(ask({ line: 'M15', stopId: '1' }))).status).toBe(503)
+    expect(g.urls).toHaveLength(0)
+    const down = (async () => new Response('<html>', { status: 200 })) as typeof fetch
+    const res = await createHandler({ config: busConfig(), store: new MemoryStore(), fetch: down, verifyUser })(ask({ line: 'M15', stopId: '1' }))
+    expect(res.status).toBe(502)
+    expect(JSON.stringify(await res.json())).not.toContain('mta-secret')
   })
 })
