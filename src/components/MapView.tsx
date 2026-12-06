@@ -37,7 +37,6 @@ interface Props {
   stops: Place[]
   user: { latitude: number; longitude: number; accuracy?: number } | null
   reports: TrafficReport[]
-  currentUserID: string | null
   flyTo: { latitude: number; longitude: number; zoom?: number } | null
   fitTo: { south: number; west: number; north: number; east: number } | null
   leftInset: number
@@ -365,7 +364,7 @@ export function MapView(p: Props) {
       el.className = 'report-marker'
       el.style.background = meta.color
       el.textContent = meta.icon
-      const mine = p.currentUserID === r.userID
+      const mine = r.mine
       const content = document.createElement('div')
       const title = document.createElement('strong')
       title.textContent = r.kind
@@ -388,7 +387,7 @@ export function MapView(p: Props) {
       })
       return new mapboxgl.Marker({ element: el }).setLngLat([r.longitude, r.latitude]).setPopup(popup).addTo(map)
     })
-  }, [p.reports, p.currentUserID, ready])
+  }, [p.reports, ready])
 
   return <div ref={container} className="map" />
 }

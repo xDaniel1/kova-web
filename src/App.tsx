@@ -267,7 +267,7 @@ export default function App() {
   // ---- traffic reports (signed in only, per RLS)
   const reloadReports = useCallback(() => {
     if (!user || !camera || !showReports || !reportsOn || camera.zoom < 10) return setReports([])
-    fetchReports(camera.bounds).then(setReports).catch(() => {})
+    fetchReports(camera.bounds, user.id).then(setReports).catch(() => {})
   }, [user, camera, showReports, reportsOn])
   useEffect(() => {
     reloadReports()
@@ -475,7 +475,6 @@ export default function App() {
         stops={view.kind === 'directions' ? resolvedStops ?? [] : []}
         user={geo.fix}
         reports={showReports ? reports : []}
-        currentUserID={user?.id ?? null}
         flyTo={flyTo}
         fitTo={fitTo}
         leftInset={leftInset}

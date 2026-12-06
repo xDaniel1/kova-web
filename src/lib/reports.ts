@@ -15,7 +15,8 @@ export const REPORT_KINDS: { kind: ReportKind; icon: string; color: string }[] =
 
 export interface TrafficReport {
   id: string
-  userID: string
+  /** Filed by the signed-in user. Other drivers' ids are never kept (the database masks them). */
+  mine: boolean
   kind: ReportKind
   latitude: number
   longitude: number
@@ -31,16 +32,27 @@ export interface Bounds {
   east: number
 }
 
-/** Ignore malformed or future report kinds without breaking the remaining map markers. */
+/** What the database shows for another driver's user_id: their id is masked to zeros. */
+export const MASKED_USER_ID = '00000000-0000-0000-0000-000000000000'
+
+/** Whether a row's user_id is the signed-in user's. Masked, missing or null ids are never "mine". */
+export function isMine(rowUserID: unknown, currentUserID: string | null): boolean {
+  return !!currentUserID && currentUserID !== MASKED_USER_ID && rowUserID === currentUserID
+}
+
+/** Ignore malformed or future report kinds without breaking the remaining map markers. The
+ *  user_id isn't required: other drivers' come back masked (or not at all). */
 export function isReportRow(r: Record<string, unknown>): boolean {
-  return typeof r.id === 'string' && typeof r.user_id === 'string' &&
+  return typeof r.id === 'string' && (r.user_id === undefined || r.user_id === null || typeof r.user_id === 'string') &&
     REPORT_KINDS.some((entry) => entry.kind === r.kind) &&
     typeof r.latitude === 'number' && Number.isFinite(r.latitude) && Math.abs(r.latitude) <= 90 &&
     typeof r.longitude === 'number' && Number.isFinite(r.longitude) && Math.abs(r.longitude) <= 180 &&
     typeof r.created_at === 'string' && Number.isFinite(Date.parse(r.created_at))
 }
 
-export async function fetchReports(bounds: Bounds): Promise<TrafficReport[]> {
+/** Recent reports in view. `user_id` is read only to tell the user's own reports apart, and is
+ *  not kept: the result says `mine`, never whose. */
+export async function fetchReports(bounds: Bounds, currentUserID: string | null): Promise<TrafficReport[]> {
   const since = new Date(Date.now() - STALE_AFTER_MS).toISOString()
   const { data, error } = await supabase
     .from('traffic_reports')
@@ -55,7 +67,7 @@ export async function fetchReports(bounds: Bounds): Promise<TrafficReport[]> {
   if (error) throw error
   return (data ?? []).filter(isReportRow).map((r) => ({
     id: r.id as string,
-    userID: r.user_id as string,
+    mine: isMine(r.user_id, currentUserID),
     kind: r.kind as ReportKind,
     latitude: r.latitude as number,
     longitude: r.longitude as number,

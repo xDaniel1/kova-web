@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { ageLabel, isReportRow } from './reports'
+import { MASKED_USER_ID, ageLabel, isMine, isReportRow } from './reports'
 
 describe('ageLabel', () => {
   const now = Date.parse('2026-11-09T12:00:00Z')
@@ -20,5 +20,22 @@ describe('shared incident rows', () => {
     expect(isReportRow({ ...row, latitude: NaN })).toBe(false)
     expect(isReportRow({ ...row, longitude: 181 })).toBe(false)
     expect(isReportRow({ ...row, created_at: 'bad' })).toBe(false)
+  })
+})
+
+describe('other drivers’ ids', () => {
+  const row = { id: 'report', kind: 'Hazard', latitude: 28.4, longitude: -81.3, created_at: '2026-11-09T12:00:00Z' }
+  it('rows with a masked, null or missing user_id are still shown', () => {
+    expect(isReportRow({ ...row, user_id: MASKED_USER_ID })).toBe(true)
+    expect(isReportRow({ ...row, user_id: null })).toBe(true)
+    expect(isReportRow(row)).toBe(true)
+    expect(isReportRow({ ...row, user_id: 7 })).toBe(false)
+  })
+  it('only the signed-in user’s own id counts as mine; a masked id never does', () => {
+    expect(isMine('me', 'me')).toBe(true)
+    expect(isMine(MASKED_USER_ID, 'me')).toBe(false)
+    expect(isMine(MASKED_USER_ID, MASKED_USER_ID)).toBe(false)
+    expect(isMine(null, 'me')).toBe(false)
+    expect(isMine('me', null)).toBe(false)
   })
 })
