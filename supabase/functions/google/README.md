@@ -150,7 +150,7 @@ Shared shapes:
 This is the Places Photos media call for every client.
 
 - 302 to Google's short-lived image URL (follow the redirect; the image host needs no key).
-  The redirect may be cached privately for a day.
+  The redirect is restricted to Google image hosts, omits the referrer and may be cached privately for a day.
 - `maxWidth` is clamped to 100–1600. Use a few fixed widths: each width is a separately billed photo.
 - **Mobile:** send the usual headers (`apikey`, `Authorization`, `x-kova-install`,
   `x-kova-platform`), so a signed-in user's photos spend from their own budget.
@@ -209,11 +209,10 @@ This is the Places Photos media call for every client.
 - `systemInstruction` is accepted as a synonym for `system_instruction`.
 - `model` must be on the allowlist (`GEMINI_MODELS`, default `gemini-3.8-flash`,
   `gemini-3.5-flash`, `gemini-3.1-flash-lite`). Anything else is a 400.
-- Each call reserves the most it could cost at that model's price (`GEMINI_PRICES`), counting every
-  body byte as an input token plus the output cap and a thinking allowance. It then settles on the
-  reply's `usageMetadata`: the unused part is given back, and anything used beyond the estimate
-  (long thinking) is added, up to each bucket's budget, so the budgets see real spend. Keep requests small: a 100 KB body
-  reserves about $0.08 up front.
+- Before generation, the proxy reserves the cost of the model's full accepted input context and
+  the output limit it sends to Google, using the configured price ceilings. It releases unused
+  spend using the reply's `usageMetadata`. The caller must have enough remaining quota for the
+  entire reservation, including on a short prompt.
 - A `Part` is one of `{ "text" }`, `{ "functionCall": { "name", "args" } }` or
   `{ "functionResponse": { "name", "response" } }`, each optionally with `thoughtSignature`. No
   files, inline data, URLs, code execution or Google Search tools.
@@ -223,8 +222,9 @@ This is the Places Photos media call for every client.
 - Reply: Gemini's `generateContent` JSON on success; errors as in the table above. A Gemini 429
   **or 404** (the free tier sheds load with an empty 404) is a 503 with `Retry-After`, so the app
   moves on to its next model.
-- The proxy always sends `thinkingConfig.thinkingBudget` = `GEMINI_MAX_THINKING_TOKENS` (8192), so
-  the reservation bounds the call.
+- The proxy sends `maxOutputTokens` as the answer cap plus `GEMINI_MAX_THINKING_TOKENS` (8192).
+  Google applies that limit to the combined answer and thinking tokens. The proxy also sets
+  `thinkingLevel: "LOW"` on the Gemini 3 models.
 - Clients keep their own model fallback: on a 429/5xx for one model, try the next allowed one.
 
 ### `POST /mta/bus-arrivals` (MTA Bus Time, not Google)
@@ -280,16 +280,14 @@ anonymous callers spend from separate buckets, so neither can use up the other's
   accounts behind one address.
 - A 429's `limit` is `global`, `anon`, `ip` (either network bucket), `user`, `install` or `anonx`.
   Show a "sign in for more" hint on `anon`, `ip` (when anonymous) and `anonx`.
-- Per-minute request caps, checked before any session lookup: `GOOGLE_IP_PER_MINUTE` (120) for
-  anonymous requests per network, `GOOGLE_SIGNED_IN_IP_PER_MINUTE` (600) for requests carrying a
-  user token or photo ticket per network (separate, so anonymous traffic can't lock signed-in users
-  out), and `GOOGLE_USER_PER_MINUTE` (120) per signed-in user. `/gemini` is signed-in only.
-- **The global cap is checked before every billed call.** Gemini is the one call whose final cost
-  is known only afterwards; its reservation is a real upper bound (input bytes, the output cap and
-  the thinking cap the proxy sends upstream). Google treats the thinking budget as a target, so a
-  reply can still use more; the excess is then added (`google_charge`), but only up to each
-  bucket's budget. No counter ever passes its budget, so the global count stays at or below the
-  cap, and a bucket that reaches it refuses every later call that day.
+- Verified signed-in sessions and valid photo tickets use `GOOGLE_SIGNED_IN_IP_PER_MINUTE` (600).
+  Anonymous requests use `GOOGLE_IP_PER_MINUTE` (120). A bearer token that needs a new lookup
+  also takes a slot from `GOOGLE_IP_LOOKUPS_PER_MINUTE` (60) before calling Auth. Cached verified
+  sessions bypass that lookup quota. Each signed-in user also has `GOOGLE_USER_PER_MINUTE` (120).
+  New sessions on a busy network may see 429 until its lookup quota resets.
+- **The global cap is checked before every billed call.** Gemini reserves the model's documented
+  input ceiling and a provider-enforced output ceiling before it can generate. If Google reports
+  usage beyond those limits, the proxy logs an alert and records the discrepancy as spend.
 
 ## Shipping order
 

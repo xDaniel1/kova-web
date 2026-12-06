@@ -34,7 +34,6 @@ import { createClient } from 'npm:@supabase/supabase-js@2.49.0'
 import { createVerifier } from './auth.ts'
 import { createHandler, type Store } from './handler.ts'
 import { allowedOrigins, geminiFrom, limitsFrom } from './policy.ts'
-import { DEFAULT_GEMINI_MODELS } from './requests.ts'
 
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL') ?? ''
 const SERVICE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? ''
@@ -69,8 +68,8 @@ function postgresStore(): Store | null {
       const { error } = await db.rpc('google_release', { p_keys: keys, p_mills: mills, p_day: day })
       if (error) console.error('google_release failed', error.message)
     },
-    async charge(keys, budgets, mills, day) {
-      const { error } = await db.rpc('google_charge', { p_keys: keys, p_budgets: budgets, p_mills: mills, p_day: day })
+    async charge(keys, mills, day) {
+      const { error } = await db.rpc('google_charge', { p_keys: keys, p_mills: mills, p_day: day })
       if (error) console.error('google_charge failed', error.message)
     },
     async cacheGet(key) {
@@ -111,7 +110,7 @@ Deno.serve(createHandler({
     googleKey: env('GOOGLE_API_KEY') ?? '',
     geminiKey: env('GEMINI_API_KEY') ?? '',
     busTimeKey: env('MTA_BUS_TIME_API_KEY') ?? '',
-    gemini: geminiFrom(env, DEFAULT_GEMINI_MODELS),
+    gemini: geminiFrom(env),
     // The project's public keys: the anon JWT and/or the publishable key, plus any listed in
     // KOVA_PUBLIC_KEYS (comma-separated), e.g. the key a shipped app version still sends.
     anonKeys: [env('SUPABASE_ANON_KEY'), env('SUPABASE_PUBLISHABLE_KEY'), ...(env('KOVA_PUBLIC_KEYS') ?? '').split(',')]

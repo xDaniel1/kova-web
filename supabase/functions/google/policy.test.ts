@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   CACHE_TTL_SECONDS, DEFAULT_ORIGINS, DETAIL_FIELDS, LIST_FIELDS, SEARCH_ID_FIELDS, allowedOrigins, clientIp,
-  DEFAULT_GEMINI_PRICE, UNLISTED_GEMINI_PRICE, geminiFrom, geminiMaxMills, geminiUsedMills, hasEnterpriseFields, ipBucket, isInstallId, isPlaceId, isPlatform, isTimestamp, limitsFrom, safeEqual, searchCacheKey,
+  geminiFrom, geminiMaxMills, geminiUsedMills, hasEnterpriseFields, ipBucket, isInstallId, isPlaceId, isPlatform, isTimestamp, limitsFrom, safeEqual, searchCacheKey,
   secondsToUtcMidnight,
 } from './policy'
 
@@ -62,20 +62,25 @@ describe('secrets and client headers', () => {
     expect(isPlatform('ios')).toBe(true)
     expect(isPlatform('windows')).toBe(false)
   })
-  it('Gemini settings: allowlist from GEMINI_MODELS, output capped', () => {
+  it('Gemini uses validated models and price floors at their documented token ceilings', () => {
     const env = (vars: Record<string, string>) => (n: string) => vars[n]
-    expect(geminiFrom(env({}), ['m-1'])).toEqual({ models: ['m-1'], maxOutputTokens: 1024, maxThinkingTokens: 8192, prices: { 'm-1': DEFAULT_GEMINI_PRICE } })
-    const g = geminiFrom(env({ GEMINI_MODELS: 'a-1, m-1 ,Bad Model', GEMINI_MAX_OUTPUT_TOKENS: '99999', GEMINI_PRICES: 'a-1=0.3:2.5,junk' }), ['m-1'])
-    expect(g.models).toEqual(['a-1', 'm-1'])
+    const defaults = geminiFrom(env({}))
+    expect(defaults.models).toEqual(['gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-3.1-flash-lite'])
+    expect(defaults.pricing['gemini-3.8-flash']).toEqual({ inputTokens: 1_048_576, inPerM: 1.5, outPerM: 7.5 })
+    const g = geminiFrom(env({
+      GEMINI_MODELS: 'gemini-3.8-flash,gemini-3.1-flash-lite, unknown-model',
+      GEMINI_MAX_OUTPUT_TOKENS: '99999',
+      GEMINI_PRICES: 'gemini-3.8-flash=0.1:8,junk',
+    }))
+    expect(g.models).toEqual(['gemini-3.8-flash', 'gemini-3.1-flash-lite'])
     expect(g.maxOutputTokens).toBe(8192)
-    expect(g.prices).toEqual({ 'a-1': { inPerM: 0.3, outPerM: 2.5 }, 'm-1': DEFAULT_GEMINI_PRICE })
-    // An allowed model with no listed price is priced like a large model, never for free.
-    expect(geminiFrom(env({ GEMINI_MODELS: 'other-9' }), ['m-1']).prices['other-9']).toEqual(UNLISTED_GEMINI_PRICE)
+    expect(g.pricing['gemini-3.8-flash']).toEqual({ inputTokens: 1_048_576, inPerM: 1.5, outPerM: 8 })
+    expect(geminiFrom(env({ GEMINI_MODELS: 'unknown-model' })).models).toEqual([])
   })
-  it('Gemini reservations bound the cost from above; usage gives the real cost', () => {
+  it('Gemini reservations use the full input ceiling and do not truncate configured prices', () => {
     const price = { inPerM: 0.5, outPerM: 3 }
-    expect(geminiMaxMills(price, 10_000, 1024, 8192)).toBe(Math.ceil((10_000 * 0.5 + 9216 * 3) / 1e6 * 1000))
-    expect(geminiMaxMills({ inPerM: 1000, outPerM: 1000 }, 1e6, 8192, 8192)).toBe(1000) // capped for the SQL range
+    expect(geminiMaxMills({ ...price, inputTokens: 10_000 }, 9216)).toBe(Math.ceil((10_000 * 0.5 + 9216 * 3) / 1e6 * 1000))
+    expect(geminiMaxMills({ inPerM: 1000, outPerM: 1000, inputTokens: 1_000_000 }, 16_384)).toBe(1_016_384)
     expect(geminiUsedMills(price, { promptTokenCount: 2000, candidatesTokenCount: 100, thoughtsTokenCount: 900 })).toBe(Math.ceil((2000 * 0.5 + 1000 * 3) / 1e6 * 1000))
     expect(geminiUsedMills(price, undefined)).toBeNull()
     expect(geminiUsedMills(price, { candidatesTokenCount: 5 })).toBeNull()
@@ -86,7 +91,7 @@ describe('limits and origins', () => {
   const env = (vars: Record<string, string>) => (n: string) => vars[n]
   it('defaults', () => {
     expect(limitsFrom(env({}))).toEqual({
-      disabled: false, perIpPerMinute: 120, signedInIpPerMinute: 600, perUserPerMinute: 120, signedInIpDailyBudgetMills: 15_000, dailyBudgetMills: 20_000, ipDailyBudgetMills: 3_000,
+      disabled: false, perIpPerMinute: 120, signedInIpPerMinute: 600, ipLookupsPerMinute: 60, perUserPerMinute: 120, signedInIpDailyBudgetMills: 15_000, dailyBudgetMills: 20_000, ipDailyBudgetMills: 3_000,
       userDailyBudgetMills: 3_000, installDailyBudgetMills: 2_000, anonExpensiveDailyMills: 1_000, signedInReservedShare: 0.4,
     })
   })

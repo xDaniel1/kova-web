@@ -39,9 +39,14 @@ check "per-minute limit per key" "$(P -c "select string_agg(google_take_minute('
 check "users have their own minute count" "$(P -c "select google_take_minute('$U1', 2)::text;")" "true"
 P -c "select google_take_minute('ip:raw-address', 2);" >/dev/null 2>&1 && fail "take_minute accepted a raw key"
 echo "ok - take_minute refuses a key that isn't kind:hmac"
+V1="ipv:$(H a)"
+check "Auth lookups have their own minute quota" "$(P -c "select string_agg(google_take_minute('$V1', 2)::text, ',') from generate_series(1,3);")" "true,true,false"
 
 check "a reservation reports its UTC day" "$(P -c "select google_reserve($(keys global "$IP1"), array[100,50], 10, 100);")" "ok:$TODAY"
 check "  ...and is counted in every bucket" "$(spend global),$(spend "$IP1")" "10,10"
+P -c "delete from google_counters where bucket like 'spend:%';"
+
+check "a full Gemini reservation can exceed one dollar without clipping" "$(P -c "select $(R "$(keys global "$U1"), array[2000,2000], 1600, 2000");"),$(spend global)" "half,1600"
 P -c "delete from google_counters where bucket like 'spend:%';"
 
 # Order: global, anon, ip, user/install, anonx (the handler order). Budgets: 100, 60, 100, 40.
@@ -68,20 +73,17 @@ P -c "delete from google_counters where bucket like 'spend:%';"
 UI1="ipu:$(H a)"
 check "signed-in users' network bucket (ipu) is accepted and separate from the anonymous one" \
   "$(P -c "select $(R "$(keys global "$UI1" "$U1"), array[100,100,100], 10, 1000");"),$(spend "$UI1"),$(spend "$IP1")" "ok,10,0"
-P -c "select google_charge($(keys global "$UI1" "$U1"), array[1000,1000,1000], 20, '$TODAY');" >/dev/null
-check "a charge adds overrun spend below a budget" "$(spend global),$(spend "$UI1"),$(spend "$U1")" "30,30,30"
-P -c "select google_charge($(keys global "$UI1" "$U1"), array[100,1000,60], 95, '$TODAY');" >/dev/null
-check "  ...but never takes a bucket past its budget (the global cap holds)" "$(spend global),$(spend "$UI1"),$(spend "$U1")" "100,125,60"
-check "  ...and a bucket at its budget refuses later reservations" "$(P -c "select $(R "$(keys global "$UI1" "$U1"), array[100,1000,1000], 1, 1000");")" "over1"
-P -c "select google_charge($(keys global), array[50], 5, '$TODAY');" >/dev/null
-check "  ...and a bucket already past a (lowered) budget is never reduced by a charge" "$(spend global)" "100"
-P -c "select google_charge($(keys "ip:raw"), array[10], 1, '$TODAY');" >/dev/null 2>&1 && fail "charge accepted a raw key"
-P -c "select google_charge($(keys global), array[10], 0, '$TODAY');" >/dev/null 2>&1 && fail "charge accepted zero"
-P -c "select google_charge($(keys global), array[10], 1, 'bad');" >/dev/null 2>&1 && fail "charge accepted a malformed day"
-P -c "select google_charge($(keys global "$U1"), array[10], 1, '$TODAY');" >/dev/null 2>&1 && fail "charge accepted mismatched budgets"
-P -c "select google_charge($(keys global global), array[10,10], 1, '$TODAY');" >/dev/null 2>&1 && fail "charge accepted a repeated key"
-echo "ok - google_charge refuses raw keys, zero, malformed days, mismatched budgets and repeated keys"
-check "only the service role may charge" "$(P -c "select has_function_privilege('anon', 'google_charge(text[], integer[], integer, text)', 'execute')::text || ',' || has_function_privilege('service_role', 'google_charge(text[], integer[], integer, text)', 'execute')::text;")" "false,true"
+P -c "select google_charge($(keys global "$UI1" "$U1"), 95, '$TODAY');" >/dev/null
+check "a charge records real spend, even past a budget" "$(spend global),$(spend "$UI1"),$(spend "$U1")" "105,105,105"
+check "  ...and later reservations see it" "$(P -c "select $(R "$(keys global "$UI1" "$U1"), array[100,1000,1000], 1, 1000");")" "over1"
+P -c "select google_release($(keys global), 4, '$TODAY');" >/dev/null
+check "  ...and releasing another call's unused reservation can't bring it back under the cap" "$(P -c "select $(R "$(keys global "$UI1" "$U1"), array[100,1000,1000], 1, 1000");")" "over1"
+P -c "select google_charge($(keys "ip:raw"), 1, '$TODAY');" >/dev/null 2>&1 && fail "charge accepted a raw key"
+P -c "select google_charge($(keys global), 0, '$TODAY');" >/dev/null 2>&1 && fail "charge accepted zero"
+P -c "select google_charge($(keys global), 1, 'bad');" >/dev/null 2>&1 && fail "charge accepted a malformed day"
+P -c "select google_charge($(keys global global), 1, '$TODAY');" >/dev/null 2>&1 && fail "charge accepted a repeated key"
+echo "ok - google_charge refuses raw keys, zero, malformed days and repeated keys"
+check "only the service role may charge" "$(P -c "select has_function_privilege('anon', 'google_charge(text[], integer, text)', 'execute')::text || ',' || has_function_privilege('service_role', 'google_charge(text[], integer, text)', 'execute')::text;")" "false,true"
 P -c "delete from google_counters where bucket like 'spend:%';"
 
 check "fits: 0 when everything fits" "$(P -c "select google_fits($(keys global "$IP1"), array[100,50], 50);")" "0"
@@ -89,7 +91,7 @@ P -c "select google_reserve($(keys global "$IP1"), array[100,50], 40, 100);" >/d
 check "fits: names the first full bucket" "$(P -c "select google_fits($(keys global "$IP1"), array[100,50], 11);")" "2"
 check "fits reserves nothing" "$(spend global)" "40"
 
-for bad in "array['global','global'], array[1,1], 1, 1" "array['global'], array[1,2], 1, 1" "array['ip:x'], array[1], 1, 1" "array['global'], array[1], 0, 1" "array['global'], array[1], 5000, 1" "array[]::text[], array[]::int[], 1, 1"; do
+for bad in "array['global','global'], array[1,1], 1, 1" "array['global'], array[1,2], 1, 1" "array['ip:x'], array[1], 1, 1" "array['global'], array[1], 0, 1" "array['global'], array[1], 100001, 1" "array[]::text[], array[]::int[], 1, 1"; do
   P -c "select google_reserve($bad);" >/dev/null 2>&1 && fail "google_reserve accepted ($bad)"
 done
 echo "ok - google_reserve refuses duplicate, mismatched, raw or out-of-range input"

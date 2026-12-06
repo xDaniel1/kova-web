@@ -16,6 +16,17 @@ function counting(answer: Awaited<ReturnType<GetUser>> | Error) {
 
 describe('session verifier', () => {
   const t0 = 1_800_000_000_000
+  it('known() answers only what needs no Auth lookup', async () => {
+    const g = counting({ user: { id: 'u1' } })
+    const verify = createVerifier({ getUser: g.getUser, now: () => t0 })
+    const token = jwt({ sub: 'u1', role: 'authenticated', exp: (t0 + 600_000) / 1000 })
+    expect(await verify.known(token)).toBeUndefined()
+    await verify(token)
+    expect(await verify.known(token)).toEqual({ id: 'u1', anonymous: false })
+    expect(await verify.known(jwt({ sub: 'u2', exp: (t0 - 1) / 1000 }))).toBeNull()
+    expect(await verify.known(jwt({ role: 'anon' }))).toEqual({ id: '', anonymous: true })
+    expect(g.calls()).toBe(1)
+  })
   it('a valid user token is checked once and reused briefly, never past its expiry', async () => {
     const g = counting({ user: { id: 'u1' } })
     let now = t0

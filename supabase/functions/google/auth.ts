@@ -38,23 +38,31 @@ export interface VerifierOptions {
  * hash of the token for at most `ttlMs`, and never past the token's own `exp`.
  */
 export function createVerifier({ getUser, now = Date.now, ttlMs = 60_000, maxEntries = 5000 }: VerifierOptions) {
-  const cache = new Map<string, { until: number; user: VerifiedUser | null }>()
-  return async function verifyUser(token: string): Promise<VerifiedUser | null> {
-    const payload = jwtPayload(token)
-    // A public anon JWT (role "anon", no user) is anonymous. Trusting the unverified payload here
-    // is safe: claiming to be anonymous only ever lowers what a caller may do.
-    if (payload?.role === 'anon' && !payload.sub) return { id: '', anonymous: true }
-    const exp = typeof payload?.exp === 'number' ? payload.exp * 1000 : null
-    if (exp !== null && exp <= now()) return null // expired: no Auth call needed
-    const key = await sha256(token)
+  const cache = new Map<string, { until: number; user: VerifiedUser }>()
+
+  const cached = (key: string): VerifiedUser | undefined => {
     const hit = cache.get(key)
-    if (hit && now() < hit.until) {
-      // Most recently used goes last, so eviction drops the least recently used entry.
-      cache.delete(key)
-      cache.set(key, hit)
-      return hit.user
-    }
-    if (hit) cache.delete(key)
+    if (!hit) return undefined
+    cache.delete(key)
+    if (now() >= hit.until) return undefined
+    cache.set(key, hit)
+    return hit.user
+  }
+
+  async function inspect(token: string) {
+    const payload = jwtPayload(token)
+    // An unverified public anon claim can only select anonymous access.
+    if (payload?.role === 'anon' && !payload.sub) return { known: { id: '', anonymous: true } }
+    const expires = typeof payload?.exp === 'number' ? payload.exp * 1000 : Infinity
+    if (expires <= now()) return { known: null }
+    const key = await sha256(token)
+    const hit = cached(key)
+    return hit ? { known: hit } : { key, expires }
+  }
+
+  const verifyUser = async function verifyUser(token: string): Promise<VerifiedUser | null> {
+    const check = await inspect(token)
+    if (!check.key) return check.known ?? null
     const { user, errorStatus = 0, errorMessage = '' } = await getUser(token)
     if (!user) {
       // Only Auth saying the token itself is bad makes it invalid. Anything else (429 when Auth is
@@ -67,7 +75,8 @@ export function createVerifier({ getUser, now = Date.now, ttlMs = 60_000, maxEnt
     // Only verified sessions are cached, so made-up tokens can't push real ones out. When full,
     // the least recently used entry goes, not the whole cache.
     while (cache.size >= maxEntries) cache.delete(cache.keys().next().value as string)
-    cache.set(key, { until: Math.min(now() + ttlMs, exp ?? Infinity), user: verified })
+    cache.set(check.key, { until: Math.min(now() + ttlMs, check.expires), user: verified })
     return verified
   }
+  return Object.assign(verifyUser, { known: async (token: string) => (await inspect(token)).known })
 }

@@ -373,7 +373,6 @@ export function buildRoutes(b: Record<string, unknown>): BuildResult {
 
 // ── Gemini ─────────────────────────────────────────────────────────────────────────────────────
 
-export const DEFAULT_GEMINI_MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-3.1-flash-lite']
 export const GEMINI_MAX_BODY_BYTES = 128 * 1024
 const FN_NAME = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/
 
@@ -473,9 +472,11 @@ export function buildGemini(b: Record<string, unknown>, models: readonly string[
       gen.maxOutputTokens = Math.min(g.maxOutputTokens as number, maxOutputTokens)
     }
   }
-  // Thinking is capped explicitly, so the reservation (input + output cap + this allowance) is a
-  // real upper bound on what the call can bill.
-  gen.thinkingConfig = { thinkingBudget: maxThinkingTokens }
+  // Gemini 3 uses thinkingLevel. The combined maxOutputTokens (answer plus reasoning) is the
+  // upstream hard cutoff and the amount the spend reservation covers.
+  const outputLimit = (gen.maxOutputTokens as number) + maxThinkingTokens
+  gen.maxOutputTokens = outputLimit
+  gen.thinkingConfig = { thinkingLevel: 'LOW' }
   out.generationConfig = gen
   return {
     ok: true,
@@ -484,6 +485,6 @@ export function buildGemini(b: Record<string, unknown>, models: readonly string[
     body: JSON.stringify(out),
     sku: 'gemini',
     api: 'gemini',
-    maxOutputTokens: gen.maxOutputTokens as number,
+    maxOutputTokens: outputLimit,
   }
 }

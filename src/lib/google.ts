@@ -25,10 +25,14 @@ export function installId(): string {
   }
 }
 
+function baseHeaders(): Record<string, string> {
+  return { 'Content-Type': 'application/json', apikey: config.supabase.anonKey, 'x-kova-platform': 'web', 'x-kova-install': installId() }
+}
+
 /** Headers for the proxy: the public key, the signed-in user's token when there is one (so the
  *  user spends from their own budget), and this browser's install id. */
 export async function proxyHeaders(): Promise<Record<string, string>> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json', apikey: config.supabase.anonKey, 'x-kova-platform': 'web', 'x-kova-install': installId() }
+  const headers = baseHeaders()
   try {
     const { data } = await supabase.auth.getSession()
     const token = data.session?.access_token
@@ -135,7 +139,10 @@ const utcDay = () => new Date().toISOString().slice(0, 10).replace(/-/g, '')
 export async function setPhotoTicketUser(user: string | null): Promise<void> {
   // Another account (or signing out): photo URLs made for the previous one, with its ticket, are
   // never reused. Signing in keeps the ticketless URLs already on screen (no second load).
-  if (ticketWanted !== null && user !== ticketWanted) photoURLs.clear()
+  if (ticketWanted !== null && user !== ticketWanted) {
+    photoURLs.clear()
+    workingRetries.clear()
+  }
   ticketWanted = user
   if (!user) {
     ticket = null
@@ -144,11 +151,17 @@ export async function setPhotoTicketUser(user: string | null): Promise<void> {
   if (ticket?.user === user && ticket.day === utcDay()) return
   if (ticket?.user !== user) ticket = null
   try {
-    const res = await fetch(`${BASE}/photo-ticket`, { method: 'POST', headers: await proxyHeaders(), body: '{}' })
+    const { data: { session } } = await supabase.auth.getSession()
+    if (session?.user.id !== user || ticketWanted !== user) return
+    const headers = { ...baseHeaders(), Authorization: `Bearer ${session.access_token}` }
+    const res = await fetch(`${BASE}/photo-ticket`, { method: 'POST', headers, body: '{}' })
     if (!res.ok) return
     const data = (await res.json()) as { ticket?: unknown; day?: unknown }
     // Only for the user it was asked for, if they are still the one signed in.
-    if (ticketWanted === user && typeof data.ticket === 'string' && /^\d{8}\.[0-9a-f]{64}\.[0-9a-f]{32}$/.test(data.ticket) && typeof data.day === 'string') {
+    if (ticketWanted === user && typeof data.ticket === 'string' && /^\d{8}\.[0-9a-f]{64}\.[0-9a-f]{32}$/.test(data.ticket) && typeof data.day === 'string' && data.ticket.startsWith(`${data.day}.`)) {
+      // A new day's ticket replacing yesterday's: URLs made with the old one would load anonymously
+      // once it lapses, so photos shown from now on get fresh URLs (one reload per day at most).
+      if (ticket && ticket.value !== data.ticket) photoURLs.clear()
       ticket = { user, value: data.ticket, day: data.day }
     }
   } catch {
@@ -165,7 +178,15 @@ export function currentPhotoTicket(): string | null {
  *  but the image URL it points at can expire sooner, so a retry asks the proxy again (a fresh
  *  redirect, one billed call) instead of following the cached one to the same dead end. */
 export function photoRetryURL(url: string, token: string): string {
-  return token ? `${url}&retry=${token}` : url
+  if (!token) return url
+  // A retry is a new billed load: it carries the current ticket (or none once signed out), not the
+  // one its photo was first shown with, which may have lapsed.
+  const at = url.indexOf('?')
+  const q = new URLSearchParams(url.slice(at + 1))
+  if (ticket) q.set('t', ticket.value)
+  else q.delete('t')
+  q.set('retry', token)
+  return `${url.slice(0, at)}?${q}`
 }
 
 /** A token for one timed retry, made when the retry starts and held for it. It's unique, so a

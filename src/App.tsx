@@ -43,6 +43,7 @@ import {
 } from './lib/sync'
 import { newUUID, type Place, type RecentSearch, type Route, type TravelMode } from './lib/types'
 import { decodeView, encodeView, type Stop } from './lib/url'
+import { forgetCamera, rememberCamera } from './lib/camera'
 
 type View =
   | { kind: 'home' }
@@ -56,6 +57,17 @@ const PANEL_WIDTH = 408
 const EDGE = 16
 const samePoint = (a: { latitude: number; longitude: number }, b: { latitude: number; longitude: number }) =>
   Math.abs(a.latitude - b.latitude) < 1e-5 && Math.abs(a.longitude - b.longitude) < 1e-5
+
+function privateHistoryKey(): string | null {
+  const state = history.state as { kovaView?: unknown; owner?: unknown } | null
+  if (typeof state?.kovaView === 'string') return state.kovaView
+  // Scrub URLs stored by the earlier per-account history format when opened.
+  return typeof state?.owner === 'string' ? '' : null
+}
+
+function initialView(): View {
+  return privateHistoryKey() === null ? viewFromURL() : { kind: 'home' }
+}
 
 function viewFromURL(): View {
   const v = decodeView(window.location.search)
@@ -84,10 +96,12 @@ export default function App() {
   const [importOffer, setImportOffer] = useState<Snapshot | null>(null)
   const [legacyOffer, setLegacyOffer] = useState<Snapshot | null>(null)
   const [syncState, setSyncState] = useState<'idle' | 'syncing' | 'error'>('idle')
-  const [view, setView] = useState<View>(viewFromURL)
+  const [view, setView] = useState<View>(initialView)
+  const privateViews = useRef(new Map<string, { search: string; view: View }>())
+  const poppedView = useRef<View | null>(null)
   const [collapsed, setCollapsed] = useState(false)
   const [query, setQuery] = useState(() => {
-    const v = viewFromURL()
+    const v = initialView()
     return v.kind === 'results' ? v.query : v.kind === 'place' ? v.place.title : ''
   })
   const [results, setResults] = useState<NearbyPlace[] | 'loading' | 'error'>([])
@@ -107,7 +121,7 @@ export default function App() {
   const [reports, setReports] = useState<TrafficReport[]>([])
   const [camera, setCamera] = useState<{ bounds: Bounds; center: { latitude: number; longitude: number }; zoom: number } | null>(null)
   const [flyTo, setFlyTo] = useState<{ latitude: number; longitude: number; zoom?: number } | null>(() => {
-    const v = viewFromURL()
+    const v = initialView()
     return v.kind === 'place' ? { latitude: v.place.latitude, longitude: v.place.longitude, zoom: 16 } : null
   })
   const [fitTo, setFitTo] = useState<Bounds | null>(null)
@@ -164,7 +178,12 @@ export default function App() {
   }, [])
 
   // ---- URL <-> view
+  const userId = user?.id ?? null
   useEffect(() => {
+    // Auth or popstate already owns this entry. Do not push a copy or leave a PKCE code behind.
+    if (poppedView.current === view || tidiedAuthURL(window.location.href) !== null) return
+    const key = privateHistoryKey()
+    const previous = key === null ? undefined : privateViews.current.get(key)
     const search = encodeView(
       view.kind === 'directions'
         ? { directions: { stops: view.stops.filter((s) => s.kind === 'me' || Number.isFinite(s.place.latitude)), mode: view.travel } }
@@ -172,13 +191,33 @@ export default function App() {
         : view.kind === 'results' ? { search: view.query }
         : {},
     )
-    if (search !== window.location.search) history.pushState(null, '', window.location.pathname + search)
-  }, [view])
+    const path = window.location.pathname
+    if (userId && search) {
+      if (previous?.search === search) return
+      const entry = newUUID()
+      // Browser history only gets a handle. Place names and coordinates stay in this tab's memory
+      // so history, reloads and other accounts cannot retain a signed-in view.
+      const entries = privateViews.current
+      if (entries.size >= 100) entries.delete(entries.keys().next().value!)
+      entries.set(entry, { search, view })
+      if (search === window.location.search) history.replaceState({ kovaView: entry }, '', path)
+      else history.pushState({ kovaView: entry }, '', path)
+    } else if (key !== null && !previous) {
+      history.replaceState(null, '', path + search)
+    } else if (key !== null || search !== window.location.search) {
+      history.pushState(null, '', path + search)
+    }
+  }, [view, userId])
   useEffect(() => {
     const onPop = () => {
       setRoutes([])
-      const v = viewFromURL()
+      const key = privateHistoryKey()
+      const entry = key === null ? undefined : privateViews.current.get(key)
+      const v: View = key === null ? viewFromURL() : entry?.view ?? { kind: 'home' }
+      if (key !== null && !entry) history.replaceState(null, '', window.location.pathname)
+      poppedView.current = v
       setView(v)
+      setQuery(v.kind === 'results' ? v.query : v.kind === 'place' ? v.place.title : '')
       if (v.kind === 'place') setFlyTo({ latitude: v.place.latitude, longitude: v.place.longitude })
     }
     window.addEventListener('popstate', onPop)
@@ -194,22 +233,39 @@ export default function App() {
       claimLegacy()
       setLegacyOffer(quarantined())
     }
-    supabase.auth.getSession().then(({ data }) => {
-      claim()
-      setUser(data.session?.user ?? null)
-    })
     const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
       const next = session?.user ?? null
       if (event === 'INITIAL_SESSION') claim()
       // Signing out leaves nothing of that account's places on this device (signOutClean has
       // already tried to send any unsynced change, and asked before dropping it).
-      if (event === 'SIGNED_OUT' && lastUserId.current) {
+      const previous = lastUserId.current
+      if (previous && previous !== next?.id) {
         if (pushTimer.current) window.clearTimeout(pushTimer.current)
         pushTimer.current = null
-        forgetUser(lastUserId.current)
+        if (event === 'SIGNED_OUT') {
+          forgetUser(previous)
+          forgetCamera(previous)
+        }
         hydrated.current = null
+        privateViews.current.clear()
+        void setPhotoTicketUser(null)
+        history.replaceState(null, '', window.location.pathname)
+        // The lists can stay open because their data comes from the current owner.
+        setView((v) => (v.kind === 'saved' || v.kind === 'recents' ? v : { kind: 'home' }))
+        setRoutes([])
+        setRouteError(null)
+        setRouteBusy(false)
+        setQuery('')
+        setResults([])
+        setFlyTo(null)
+        setFitTo(null)
+        setCamera(null)
+        setMapInstance(null)
+        setWebcam(null)
+        setSyncState('idle')
       }
       lastUserId.current = next?.id ?? null
+      ownerRef.current = lastUserId.current
       setUser(next)
       // The sign-in redirect leaves the PKCE code (or "#") in the address bar; tidy it.
       const tidy = tidiedAuthURL(window.location.href)
@@ -219,7 +275,6 @@ export default function App() {
   }, [])
   // A different account (or signing out) shows that owner's own copy, never the previous one.
   useEffect(() => {
-    ownerRef.current = owner
     setOwned({ owner, snap: loadLocal(owner) })
     const offer = owner ? importable() : null
     setImportOffer(offer)
@@ -276,7 +331,10 @@ export default function App() {
   }, [user, syncOn])
   /** One push, after any already queued for this tab. */
   const queuePush = useCallback((id: string, snap: Snapshot): Promise<void> => {
-    const run = pushChain.current.catch(() => {}).then(() => pushRemote(id, snap))
+    const run = pushChain.current.catch(() => {}).then(() => {
+      if (ownerRef.current !== id) throw new Error('Account changed before sync')
+      return pushRemote(id, snap)
+    })
     pushChain.current = run.catch(() => {})
     return run
   }, [])
@@ -284,6 +342,7 @@ export default function App() {
     // The owner of this render: a change made for an account that is no longer signed in is dropped.
     const who = owner
     setOwned((prev) => {
+      if (ownerRef.current !== who) return prev
       const nextState = commitTo(prev, who, update, new Date().toISOString())
       if (nextState === prev) return prev
       const next = nextState.snap
@@ -297,8 +356,15 @@ export default function App() {
           // Not merged with the server copy yet: the change waits as pending, and the first
           // reconcile adds it to the server copy instead of replacing it.
           if (hydrated.current !== who) return
+          // First sync may have replaced or cleared the pending copy since this timer started.
+          const latest = loadPending(who)
+          if (!latest) return
           setSyncState('syncing')
-          queuePush(who, next).then(() => { clearPending(who, next); setSyncState('idle') }).catch(() => setSyncState('error'))
+          queuePush(who, latest).then(() => {
+            if (ownerRef.current !== who) return
+            clearPending(who, latest)
+            setSyncState('idle')
+          }).catch(() => { if (ownerRef.current === who) setSyncState('error') })
         }, 800)
       }
       return nextState
@@ -323,26 +389,36 @@ export default function App() {
    *  fails the user is asked before it is dropped. Then the account's copy leaves this device. */
   const signOutClean = useCallback(async () => {
     const id = user?.id
-    if (id && syncOn) {
-      if (pushTimer.current) {
-        window.clearTimeout(pushTimer.current)
-        pushTimer.current = null
-      }
-      const pending = loadPending(id)
-      if (pending) {
-        const sent = hydrated.current === id
-          && (await Promise.race([
-            queuePush(id, pending).then(() => true, () => false),
-            new Promise<boolean>((done) => window.setTimeout(() => done(false), 5_000)),
-          ]))
-        if (sent) clearPending(id, pending)
-        else if (!window.confirm('Some changes to your saved places haven’t synced yet. Sign out anyway? They will be removed from this browser.')) return
-      }
+    if (!id || ownerRef.current !== id) return
+    const stopPushTimer = () => {
+      if (pushTimer.current !== null) window.clearTimeout(pushTimer.current)
+      pushTimer.current = null
     }
-    await signOut()
-    // signOut always ends the session here (SIGNED_OUT clears the copy); clear it again in case
-    // the event was missed, so nothing of the account stays on this browser.
-    if (id) forgetUser(id)
+    stopPushTimer()
+    const deadline = Date.now() + 5_000
+    let pending = loadPending(id)
+    while (pending && ownerRef.current === id) {
+      let timer: number | undefined
+      const remaining = deadline - Date.now()
+      const sent = syncOn && hydrated.current === id && remaining > 0
+        && (await Promise.race([
+          queuePush(id, pending).then(() => true, () => false),
+          new Promise<boolean>((done) => { timer = window.setTimeout(() => done(false), remaining) }),
+        ]))
+      window.clearTimeout(timer)
+      if (ownerRef.current !== id) return
+      if (!sent) {
+        if (!window.confirm('Some changes to your saved places haven’t synced yet. Sign out anyway? They will be removed from this browser.')) return
+        break
+      }
+      clearPending(id, pending)
+      // Check again in case this tab or another tab saved more places while the push was running.
+      pending = loadPending(id)
+    }
+    if (ownerRef.current === id) {
+      stopPushTimer()
+      await signOut()
+    }
   }, [user, syncOn, queuePush])
   // A signed-in user's photos spend from their own budget (a daily photo ticket), renewed just
   // after each UTC midnight while the page stays open.
@@ -350,9 +426,17 @@ export default function App() {
     const id = user?.id ?? null
     void setPhotoTicketUser(id)
     if (!id) return
-    const now = new Date()
-    const nextDay = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1) + 60_000
-    const t = window.setTimeout(() => void setPhotoTicketUser(id), nextDay - now.getTime())
+    let t = 0
+    // Every UTC midnight while the page stays open, not just the first.
+    const schedule = () => {
+      const now = new Date()
+      const nextDay = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1) + 60_000
+      t = window.setTimeout(() => {
+        void setPhotoTicketUser(id)
+        schedule()
+      }, nextDay - now.getTime())
+    }
+    schedule()
     return () => window.clearTimeout(t)
   }, [user?.id])
   const discardLegacyPlaces = useCallback(() => {
@@ -566,6 +650,8 @@ export default function App() {
       >
       <Suspense fallback={<div className="map map-loading" aria-hidden />}>
       <MapView
+        key={owner ?? 'guest'}
+        cameraOwner={owner}
         base={base}
         dark={dark}
         traffic={traffic && trafficOn} trafficColoring={trafficOn}
@@ -585,7 +671,11 @@ export default function App() {
         onSelectRoute={setSelectedRoute}
         onReportDelete={(id) => deleteReport(id).then(reloadReports).catch(() => notify('Could not remove the report.'))}
         onReportFlag={(id) => user && flagReport(id, user.id).then(() => { notify('Thanks, flagged.'); reloadReports() }).catch(() => notify('Already flagged, or not allowed.'))}
-        onMoveEnd={(bounds, center, zoom) => setCamera({ bounds, center, zoom })}
+        onMoveEnd={(bounds, center, zoom) => {
+          if (lastUserId.current !== owner) return
+          rememberCamera({ ...center, zoom }, owner)
+          setCamera({ bounds, center, zoom })
+        }}
         onMapClick={onMapClick}
         onPoiClick={(p) => openPlace(p, { back: view.kind === 'results' ? view : undefined, fly: false })}
         onResultClick={(id) => {

@@ -1,6 +1,7 @@
 export interface CameraPosition { longitude: number; latitude: number; zoom: number }
 export const FIRST_VISIT: CameraPosition = { longitude: -73.9857, latitude: 40.7484, zoom: 12 }
 export const CAMERA_KEY = 'kova.camera.v1'
+const cameraKey = (owner: string | null) => owner ? `kova.camera.v2.user.${owner}` : CAMERA_KEY
 
 export function parseCamera(value: string | null): CameraPosition | null {
   if (!value) return null
@@ -11,11 +12,15 @@ export function parseCamera(value: string | null): CameraPosition | null {
     return { longitude: c.longitude, latitude: c.latitude, zoom: c.zoom }
   } catch { return null }
 }
-export function initialCamera(): CameraPosition {
-  try { return parseCamera(localStorage.getItem(CAMERA_KEY)) ?? FIRST_VISIT } catch { return FIRST_VISIT }
+export function initialCamera(owner: string | null = null): CameraPosition {
+  try { return parseCamera(localStorage.getItem(cameraKey(owner))) ?? FIRST_VISIT } catch { return FIRST_VISIT }
 }
-export function rememberCamera(camera: CameraPosition): void {
+export function rememberCamera(camera: CameraPosition, owner: string | null = null): void {
   // World copies may report longitude beyond ±180; normalize before saving.
   const longitude = ((camera.longitude + 180) % 360 + 360) % 360 - 180
-  try { localStorage.setItem(CAMERA_KEY, JSON.stringify({ ...camera, longitude })) } catch { /* Storage is optional. */ }
+  try { localStorage.setItem(cameraKey(owner), JSON.stringify({ ...camera, longitude })) } catch { /* Storage is optional. */ }
+}
+
+export function forgetCamera(owner: string): void {
+  try { localStorage.removeItem(cameraKey(owner)) } catch { /* Storage is optional. */ }
 }

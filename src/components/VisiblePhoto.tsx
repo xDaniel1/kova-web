@@ -37,7 +37,10 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad, ea
   const [retryDue, setRetryDue] = useState(false)
   const [onScreen, setOnScreen] = useState(eager)
   // Starts from the retry URL that last worked for this photo, if one did (lib/google).
-  const [retryToken, setRetryToken] = useState(() => workingRetryToken(src))
+  const [retry, setRetry] = useState(() => {
+    const token = workingRetryToken(src)
+    return { token, url: photoRetryURL(src, token) }
+  })
   // A new URL (a refreshed result for the same place) gets a fresh try, even after a failure.
   const [shownSrc, setShownSrc] = useState(src)
   if (shownSrc !== src) {
@@ -46,7 +49,8 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad, ea
     setRetried(false)
     setAttempt(0)
     setRetryDue(false)
-    setRetryToken(workingRetryToken(src))
+    const token = workingRetryToken(src)
+    setRetry({ token, url: photoRetryURL(src, token) })
     setCors(crossOrigin ? photoCrossOrigin() : undefined)
   }
 
@@ -84,11 +88,12 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad, ea
     if (!missing || !retryDue || !onScreen) return
     setRetryDue(false)
     setAttempt((n) => n + 1)
-    setRetryToken(newRetryToken())
+    const token = newRetryToken()
+    setRetry({ token, url: photoRetryURL(src, token) })
     setRetried(false)
     setCors(crossOrigin ? photoCrossOrigin() : undefined)
     setMissing(false)
-  }, [missing, retryDue, onScreen, crossOrigin])
+  }, [missing, retryDue, onScreen, crossOrigin, src])
   // Out of retries: let the owner react (the place panel may refresh expired photo names).
   const gaveUp = missing && attempt >= 2
   useEffect(() => {
@@ -97,7 +102,7 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad, ea
   }, [gaveUp])
 
   const loaded = (e: SyntheticEvent<HTMLImageElement>) => {
-    if (retryToken) rememberWorkingRetry(src, retryToken)
+    if (retry.token) rememberWorkingRetry(src, retry.token)
     if (cors) corsPhotoLoaded()
     else if (retried) plainRetryLoaded()
     onLoad?.(e)
@@ -116,5 +121,5 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad, ea
   // The probe covers the fallback's box, so the observer can tell whether it's on screen.
   if (missing && whenMissing) return <><span ref={slot} className="photo-missing-probe" aria-hidden="true" />{whenMissing}</>
   if (!visible || missing) return <span ref={slot} className={`${className ?? ''} photo-slot`} aria-hidden="true" />
-  return <img key={`${attempt}:${cors ?? 'plain'}`} className={className} src={photoRetryURL(src, retryToken)} alt={alt} crossOrigin={cors} onLoad={loaded} onError={failed} />
+  return <img key={`${attempt}:${cors ?? 'plain'}`} className={className} src={retry.url} alt={alt} crossOrigin={cors} onLoad={loaded} onError={failed} />
 }

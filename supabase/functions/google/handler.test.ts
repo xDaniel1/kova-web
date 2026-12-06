@@ -16,7 +16,7 @@ function config(over: Partial<Config['limits']> = {}): Config {
   return {
     googleKey: 'g', anonKeys: [ANON], bundleId: 'b', origins: [ORIGIN], ipKey: 'test-secret',
     limits: {
-      disabled: false, perIpPerMinute: 5, signedInIpPerMinute: 100, perUserPerMinute: 100, dailyBudgetMills: 1000, ipDailyBudgetMills: 1000, signedInIpDailyBudgetMills: 1000,
+      disabled: false, perIpPerMinute: 5, signedInIpPerMinute: 100, ipLookupsPerMinute: 100, perUserPerMinute: 100, dailyBudgetMills: 1000, ipDailyBudgetMills: 1000, signedInIpDailyBudgetMills: 1000,
       userDailyBudgetMills: 1000, installDailyBudgetMills: 1000, anonExpensiveDailyMills: 1000, signedInReservedShare: 0, ...over,
     },
   }
@@ -41,6 +41,7 @@ class MemoryStore implements Store {
   get ipDaily() { return new Map([...this.spend].filter(([k]) => k.startsWith('ip:'))) }
   /** Per-IP minute counts. */
   get ip() { return new Map([...this.minute].filter(([k]) => k.startsWith('ip:'))) }
+
   async takeMinute(key: string, limit: number) {
     if (this.failLimits) throw new Error('db down')
     const n = (this.minute.get(key) ?? 0) + 1
@@ -69,12 +70,9 @@ class MemoryStore implements Store {
     for (const k of keys) this.spend.set(k, Math.max(0, (this.spend.get(k) ?? 0) - mills))
   }
   charges: number[] = []
-  async charge(keys: string[], budgets: number[], mills: number) {
+  async charge(keys: string[], mills: number) {
     this.charges.push(mills)
-    keys.forEach((k, i) => {
-      const now = this.spend.get(k) ?? 0
-      this.spend.set(k, Math.max(now, Math.min(now + mills, budgets[i])))
-    })
+    for (const k of keys) this.spend.set(k, (this.spend.get(k) ?? 0) + mills)
   }
   async cacheGet(key: string) { return this.cache.get(key) }
   async cachePut(key: string, route: string, body: unknown, ttl: number) {
@@ -306,6 +304,7 @@ describe('place lookup', () => {
       ['photo: bare https://', { photoUri: 'https://' }, request('/places/photo?name=places/abc/photos/def')],
       ['photo: not https', { photoUri: 'http://lh3.googleusercontent.com/p' }, request('/places/photo?name=places/abc/photos/def')],
       ['photo: credentials in URL', { photoUri: 'https://user:pw@evil.example/p' }, request('/places/photo?name=places/abc/photos/def')],
+      ['photo: non-Google host', { photoUri: 'https://images.example/p' }, request('/places/photo?name=places/abc/photos/def')],
       ['transit: routes not a list', { routes: {} }, request('/transit', { origin: { latitude: 40, longitude: -73 }, destination: { latitude: 41, longitude: -73 } })],
     ]
     for (const [name, body, req] of cases) {
@@ -649,7 +648,7 @@ const anyGoogle = () => fakeGoogle((url) => {
   return { status: 404, body: {} }
 })
 const gemini = { model: 'gemini-3.8-flash', contents: [{ role: 'user', parts: [{ text: 'coffee near me?' }] }] }
-const geminiConfig = (over: Partial<Config['limits']> = {}): Config => ({ ...config({ perIpPerMinute: 100, ...over }), geminiKey: 'gk', gemini: { models: ['gemini-3.8-flash'], maxOutputTokens: 1024, maxThinkingTokens: 8192, prices: { 'gemini-3.8-flash': { inPerM: 0.5, outPerM: 3 } } } })
+const geminiConfig = (over: Partial<Config['limits']> = {}): Config => ({ ...config({ perIpPerMinute: 100, ...over }), geminiKey: 'gk', gemini: { models: ['gemini-3.8-flash'], maxOutputTokens: 1024, maxThinkingTokens: 8192, pricing: { 'gemini-3.8-flash': { inPerM: 0.5, outPerM: 3, inputTokens: 65_536 } } } })
 const placeDetails = (fieldMask = 'id,displayName,rating,reviews') => ({ placeId: PLACE_ID, fieldMask })
 const drive = { origin: { location: { latLng: { latitude: 40, longitude: -73 } } }, destination: { location: { latLng: { latitude: 40.1, longitude: -73 } } }, travelMode: 'DRIVE', routingPreference: 'TRAFFIC_AWARE_OPTIMAL', fieldMask: 'routes.duration,routes.polyline.encodedPolyline' }
 
@@ -696,8 +695,7 @@ describe('mobile routes', () => {
     expect(await spent('/routes', transit)).toBe(COST_MILLS.routesPro)
     expect(await spent('/places/autocomplete', { input: 'x' })).toBe(COST_MILLS.autocomplete)
     // The fake reply has no usageMetadata, so the whole upper bound stays reserved.
-    const bodyBytes = new TextEncoder().encode(JSON.stringify({ contents: gemini.contents, generationConfig: { maxOutputTokens: 1024 } })).length
-    expect(await spent('/gemini', gemini)).toBe(Math.ceil((bodyBytes * 0.5 + (1024 + 8192) * 3) / 1e6 * 1000))
+    expect(await spent('/gemini', gemini)).toBe(Math.ceil((65_536 * 0.5 + (1024 + 8192) * 3) / 1e6 * 1000))
   })
 
   it('refuses masks, fields and values outside the contract before any spend or Google call', async () => {
@@ -746,7 +744,7 @@ describe('mobile routes', () => {
     expect(bodies).toHaveLength(0)
     const res = await handle(request('/gemini', { ...gemini, systemInstruction: { parts: [{ text: 'be brief' }] }, generationConfig: { temperature: 0.4, maxOutputTokens: 50_000 } }, mobile(signedIn())))
     expect(res.status).toBe(200)
-    expect(bodies[0]).toEqual({ system_instruction: { parts: [{ text: 'be brief' }] }, contents: gemini.contents, generationConfig: { maxOutputTokens: 1024, temperature: 0.4, thinkingConfig: { thinkingBudget: 8192 } } })
+    expect(bodies[0]).toEqual({ system_instruction: { parts: [{ text: 'be brief' }] }, contents: gemini.contents, generationConfig: { maxOutputTokens: 1024 + 8192, temperature: 0.4, thinkingConfig: { thinkingLevel: 'LOW' } } })
   })
 
   it('Gemini reserves its upper bound, then gives back what the reply’s usage shows unspent', async () => {
@@ -759,12 +757,11 @@ describe('mobile routes', () => {
     expect(store.reserved[0]).toBeDefined()
   })
 
-  it('Gemini reservations scale with the request: a big body can’t ride on a small reservation', async () => {
+  it('Gemini requires room for the upstream input ceiling even for a short prompt', async () => {
     const store = new MemoryStore()
     const handle = createHandler({ config: geminiConfig({ userDailyBudgetMills: 60 }), store, fetch: anyGoogle().f, verifyUser })
-    const big = { ...gemini, contents: [{ role: 'user', parts: [{ text: 'x'.repeat(100_000) }] }] }
-    const res = await handle(request('/gemini', big, mobile(signedIn())))
-    expect(res.status).toBe(429) // 100 KB at $0.50/M input plus the output bound is over 60 mills
+    const res = await handle(request('/gemini', gemini, mobile(signedIn())))
+    expect(res.status).toBe(429) // the model's input and output ceilings cost 61 mills
     expect((await res.json()).limit).toBe('user')
   })
 
@@ -809,9 +806,9 @@ describe('sessions and client headers', () => {
     expect(g.calls).toHaveLength(1)
   })
 
-  it('the IP minute limit applies before any session lookup', async () => {
+  it('rejected tokens are limited per network before any further session lookup', async () => {
     let lookups = 0
-    const handle = createHandler({ config: config({ signedInIpPerMinute: 2 }), store: new MemoryStore(), fetch: anyGoogle().f, verifyUser: async () => { lookups++; return null } })
+    const handle = createHandler({ config: config({ ipLookupsPerMinute: 2 }), store: new MemoryStore(), fetch: anyGoogle().f, verifyUser: async () => { lookups++; return null } })
     const statuses = []
     for (let i = 0; i < 5; i++) statuses.push((await handle(request('/places/details', placeDetails(), mobile({ authorization: `Bearer made-up-${i}` })))).status)
     expect(statuses).toEqual([401, 401, 429, 429, 429])
@@ -1021,18 +1018,33 @@ describe('Gemini settles on real usage', () => {
     expect(store.daily).toBe(used)
     expect(store.charges).toHaveLength(1)
   })
-  it('the overrun charge never takes the global count past the hard daily cap', async () => {
+  it('an overrun is recorded as real spend: the cap then refuses every later call, and no release hides it', async () => {
     const store = new MemoryStore()
     const usage = { promptTokenCount: 100, candidatesTokenCount: 1000, thoughtsTokenCount: 40_000 }
     const f = (async () => new Response(JSON.stringify({ candidates: [], usageMetadata: usage }))) as typeof fetch
-    // A $0.04 cap: room for the reservation (about $0.03), not for the $0.12 the reply used.
-    const cfg = geminiConfig({ dailyBudgetMills: 40 })
-    const handle = createHandler({ config: cfg, store, fetch: f, verifyUser })
+    // An $0.08 cap fits the reservation and refuses more spend after a provider discrepancy.
+    const handle = createHandler({ config: geminiConfig({ dailyBudgetMills: 80 }), store, fetch: f, verifyUser })
     expect((await handle(request('/gemini', gemini, mobile(signedIn())))).status).toBe(200)
-    expect(store.charges).toHaveLength(1)
-    expect(store.daily).toBe(40)
-    // The cap is reached, so the next call is refused before reaching Google.
+    const used = Math.ceil((100 * 0.5 + 41_000 * 3) / 1e6 * 1000)
+    expect(store.daily).toBe(used)
+    // Another call's unused reservation coming back can't bring the count under the cap.
+    await store.release(['global'], 30, store.day)
+    expect(store.daily).toBeGreaterThan(80)
     expect((await handle(request('/gemini', gemini, mobile(signedIn())))).status).toBe(429)
+  })
+  it('the limit sent to Gemini (answer + thinking) is what the reservation covers', async () => {
+    const store = new MemoryStore()
+    let sent: Record<string, unknown> = {}
+    const f = (async (_: RequestInfo | URL, init?: RequestInit) => {
+      sent = JSON.parse(String(init?.body))
+      return new Response(JSON.stringify({ candidates: [] }))
+    }) as typeof fetch
+    await createHandler({ config: geminiConfig(), store, fetch: f, verifyUser })(request('/gemini', gemini, mobile(signedIn())))
+    const gen = sent.generationConfig as { maxOutputTokens: number; thinkingConfig: { thinkingLevel: string } }
+    expect(gen.maxOutputTokens).toBe(1024 + 8192)
+    expect(gen.thinkingConfig.thinkingLevel).toBe('LOW')
+    // No usage in the reply: the whole reservation is kept, and it covers every billable token.
+    expect(store.daily).toBe(Math.ceil((65_536 * 0.5 + gen.maxOutputTokens * 3) / 1e6 * 1000))
   })
 })
 
@@ -1076,9 +1088,28 @@ describe('round 2', () => {
 
   it('made-up tokens are still limited per network before any session lookup', async () => {
     let lookups = 0
-    const handle = createHandler({ config: config({ signedInIpPerMinute: 2 }), store: new MemoryStore(), fetch: anyGoogle().f, verifyUser: async () => { lookups++; return null } })
+    const handle = createHandler({ config: config({ ipLookupsPerMinute: 2 }), store: new MemoryStore(), fetch: anyGoogle().f, verifyUser: async () => { lookups++; return null } })
     for (let i = 0; i < 5; i++) await handle(request('/places/details', placeDetails(), mobile({ authorization: `Bearer junk-${i}` })))
     expect(lookups).toBe(2)
+  })
+
+  it('Auth lookups have an atomic quota independent of established sessions', async () => {
+    const store = new MemoryStore()
+    const good = async (token: string) => (token === USER_TOKEN ? { id: 'u1', anonymous: false } : null)
+    const handle = createHandler({ config: config({ ipLookupsPerMinute: 3, signedInIpPerMinute: 3 }), store, fetch: anyGoogle().f, verifyUser: good })
+    for (let i = 0; i < 10; i++) expect((await handle(request('/places/details', placeDetails(), mobile({ authorization: `Bearer junk-${i}` })))).status).not.toBe(200)
+    expect([...store.minute].filter(([k]) => k.startsWith('ipu:'))).toEqual([])
+    // A signed-in user whose token is already verified (cached) isn't held up by the rejected flood.
+    const cached = Object.assign(good, { known: async (t: string) => (t === USER_TOKEN ? { id: 'u1', anonymous: false } : undefined) })
+    const handle2 = createHandler({ config: config({ ipLookupsPerMinute: 3, signedInIpPerMinute: 3 }), store, fetch: anyGoogle().f, verifyUser: cached })
+    expect((await handle2(request('/places/details', placeDetails(), mobile(signedIn())))).status).toBe(200)
+    // Concurrent cold requests share the same quota before any request reaches Auth.
+    const fresh = new MemoryStore()
+    const lookup = vi.fn((token: string) => good(token))
+    const handle3 = createHandler({ config: config({ ipLookupsPerMinute: 1 }), store: fresh, fetch: anyGoogle().f, verifyUser: lookup })
+    const replies = await Promise.all(Array.from({ length: 3 }, () => handle3(request('/places/details', placeDetails(), mobile(signedIn())))))
+    expect(replies.map((reply) => reply.status).sort()).toEqual([200, 429, 429])
+    expect(lookup).toHaveBeenCalledTimes(1)
   })
 
   it('a text search whose mask leaves out places.id is a normal reply, not a 502', async () => {
@@ -1096,11 +1127,11 @@ describe('round 2', () => {
     expect(res.headers.get('Retry-After')).toBe('30')
   })
 
-  it('Gemini thinking is capped upstream at the allowance the reservation assumes', async () => {
+  it('Gemini uses the model’s supported thinking control', async () => {
     const bodies: Record<string, unknown>[] = []
     const f = (async (_u: RequestInfo | URL, init?: RequestInit) => { bodies.push(JSON.parse(String(init?.body))); return new Response('{"candidates":[]}') }) as typeof fetch
     await createHandler({ config: geminiConfig(), store: new MemoryStore(), fetch: f, verifyUser })(request('/gemini', gemini, mobile(signedIn())))
-    expect((bodies[0].generationConfig as Record<string, unknown>).thinkingConfig).toEqual({ thinkingBudget: 8192 })
+    expect((bodies[0].generationConfig as Record<string, unknown>).thinkingConfig).toEqual({ thinkingLevel: 'LOW' })
   })
 })
 

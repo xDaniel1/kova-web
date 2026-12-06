@@ -68,7 +68,7 @@ describe('request builders', () => {
     }
     const r = buildGemini(body, ['m-1'], 1024)
     expect(r.ok).toBe(true)
-    if (r.ok) expect(JSON.parse(r.body!)).toEqual({ ...body, model: undefined, generationConfig: { ...body.generationConfig, thinkingConfig: { thinkingBudget: 8192 } } })
+    if (r.ok) expect(JSON.parse(r.body!)).toEqual({ ...body, model: undefined, generationConfig: { ...body.generationConfig, maxOutputTokens: 1024 + 8192, thinkingConfig: { thinkingLevel: 'LOW' } } })
   })
 })
 

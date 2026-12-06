@@ -3,7 +3,7 @@ import 'mapbox-gl/dist/mapbox-gl.css'
 import { useEffect, useRef, useState } from 'react'
 import { applyMapDetail } from '../lib/mapDetail'
 import { syncStreetPlaceLabels } from '../lib/venuePlaces'
-import { initialCamera, rememberCamera } from '../lib/camera'
+import { initialCamera } from '../lib/camera'
 import { addBelowLabels, isStandard, placesAt, prefers3D, standardConfig } from '../lib/mapStyle'
 import { browserMapBudget } from '../lib/performance'
 import { config } from '../lib/config'
@@ -37,6 +37,7 @@ interface Props {
   stops: Place[]
   user: { latitude: number; longitude: number; accuracy?: number } | null
   reports: TrafficReport[]
+  cameraOwner: string | null
   flyTo: { latitude: number; longitude: number; zoom?: number } | null
   fitTo: { south: number; west: number; north: number; east: number } | null
   leftInset: number
@@ -158,7 +159,7 @@ export function MapView(p: Props) {
   useEffect(() => {
     if (!container.current || mapRef.current) return
     const budget = browserMapBudget()
-    const camera = initialCamera()
+    const camera = initialCamera(p.cameraOwner)
     const map = new mapboxgl.Map({
       container: container.current,
       style: styleKey(p.base, p.dark),
@@ -181,7 +182,6 @@ export function MapView(p: Props) {
     const emit = () => {
       const b = map.getBounds()!
       const c = map.getCenter()
-      rememberCamera({ longitude: c.lng, latitude: c.lat, zoom: map.getZoom() })
       props.current.onMoveEnd?.({ south: b.getSouth(), west: b.getWest(), north: b.getNorth(), east: b.getEast() }, { latitude: c.lat, longitude: c.lng }, map.getZoom())
     }
     map.on('moveend', emit)

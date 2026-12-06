@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-vi.mock('./supabase', () => ({ supabase: { auth: { getSession: async () => ({ data: { session: { access_token: 'a.b.c' } } }) } } }))
+vi.mock('./supabase', () => ({ supabase: { auth: { getSession: async () => ({ data: { session: { access_token: 'a.b.c', user: { id: 'user-a' } } } }) } } }))
 
 const TICKET = `20261205.${'a'.repeat(64)}.${'b'.repeat(32)}`
 
@@ -42,5 +42,35 @@ describe('photo URLs and photo tickets', () => {
     answer(new Response(JSON.stringify({ ticket: TICKET, day: '20261205' })))
     await pending
     expect(g.currentPhotoTicket()).toBeNull()
+  })
+
+  it('a timed retry carries the current ticket, or none once signed out', async () => {
+    const g = await import('./google')
+    await g.setPhotoTicketUser(null)
+    const shown = g.photoURL(photo('one'), 400)
+    await g.setPhotoTicketUser('user-a')
+    const retry = new URL(g.photoRetryURL(shown, 'tok'))
+    expect(retry.searchParams.get('t')).toBe(TICKET)
+    expect(retry.searchParams.get('retry')).toBe('tok')
+    expect(retry.searchParams.get('name')).toBe('places/abc/photos/one')
+    await g.setPhotoTicketUser(null)
+    expect(new URL(g.photoRetryURL(g.photoURL(photo('two'), 400), 'tok')).searchParams.get('t')).toBeNull()
+  })
+
+  it('the next day’s ticket gives photos shown from then on fresh URLs', async () => {
+    const NEXT = `20261206.${'c'.repeat(64)}.${'d'.repeat(32)}`
+    const g = await import('./google')
+    vi.useFakeTimers({ now: Date.UTC(2026, 11, 5, 23, 0), toFake: ['Date'] })
+    try {
+      await g.setPhotoTicketUser('user-a')
+      const old = g.photoURL(photo('one'), 400)
+      expect(new URL(old).searchParams.get('t')).toBe(TICKET)
+      vi.setSystemTime(Date.UTC(2026, 11, 6, 0, 2))
+      vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ ticket: NEXT, day: '20261206' }))))
+      await g.setPhotoTicketUser('user-a')
+      expect(new URL(g.photoURL(photo('one'), 400)).searchParams.get('t')).toBe(NEXT)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

@@ -182,3 +182,86 @@ test('if the first merged push fails, sign-out sends the whole merged copy, neve
   await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible()
   expect(pushes.at(-1)!.favorites.map((f) => f.title)).toEqual(expect.arrayContaining(['Phone Favourite', 'Guest Corner']))
 })
+
+test('a change made just before the first sync never goes out afterwards as a partial copy', async ({ page }) => {
+  const guest = { favorites: [{ ...fav('id-guest', 'Guest Corner'), latitude: 40.70, longitude: -74.01 }], recents: [], updatedAt: '2026-12-01T00:00:00.000Z' }
+  await signedInAs(page, USER_A, { 'kova.snapshot.v2.guest': guest })
+  let release: () => void = () => {}
+  const held = new Promise<void>((done) => { release = done })
+  const pushes: { favorites: { title: string }[] }[] = []
+  await page.route('**/rest/v1/sync_snapshots**', async (r) => {
+    if (r.request().method() === 'GET') {
+      await held
+      return r.fulfill({ json: { favorites: [fav('id-phone', 'Phone Favourite')], recents: [], updated_at: '2026-12-01T00:00:00.000Z' } })
+    }
+    pushes.push(r.request().postDataJSON())
+    return r.fulfill({ status: 201, json: [] })
+  })
+  await page.goto('/')
+  await page.getByRole('button', { name: /^Saved/ }).click()
+  // The change's push timer (800 ms) fires only after the first sync has finished.
+  await page.getByRole('button', { name: 'Add to my account' }).click()
+  release()
+  await expect(page.getByText('Phone Favourite')).toBeVisible()
+  await page.waitForTimeout(1500)
+  expect(pushes.length).toBeGreaterThan(0)
+  for (const p of pushes) expect(p.favorites.map((f) => f.title)).toContain('Phone Favourite')
+})
+
+test('signing out closes a saved place and Back doesn’t bring it (or its label) back', async ({ page }) => {
+  await signedInAs(page, USER_A, { [`kova.snapshot.v2.user.${USER_A}`]: snap('Alpha Secret Place'), [`kova.synced.v2.user.${USER_A}`]: 1 })
+  await page.goto('/')
+  await page.getByRole('button', { name: /^Saved/ }).click()
+  await page.getByRole('button', { name: 'Alpha Secret Place Test', exact: true }).click()
+  await expect.poll(() => page.evaluate(() => history.state?.kovaView)).toEqual(expect.any(String))
+  expect(page.url()).not.toContain('Alpha')
+  await expect(page.getByRole('heading', { name: 'Alpha Secret Place' }).first()).toBeVisible()
+  await page.getByRole('button', { name: /^Account:/ }).click()
+  await page.getByRole('button', { name: 'Sign out' }).click()
+  await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible()
+  expect(page.url()).not.toContain('Alpha')
+  await expect(page.getByText('Alpha Secret Place')).toHaveCount(0)
+  await page.goBack()
+  await page.waitForTimeout(500)
+  expect(page.url()).not.toContain('Alpha')
+  await expect(page.getByText('Alpha Secret Place')).toHaveCount(0)
+  // A reload of an entry made for the account, after sign-out, shows nothing of it either.
+  await page.evaluate(() => history.pushState({ owner: 'aaaaaaaa-1111-4111-8111-111111111111' }, '', '/?place=40.750000,-73.980000&q=Alpha%20Secret%20Place'))
+  await page.reload()
+  await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible()
+  await page.waitForTimeout(500)
+  expect(page.url()).not.toContain('Alpha')
+  await expect(page.getByText('Alpha Secret Place')).toHaveCount(0)
+})
+
+test('a signed-in view supports Back but is discarded on reload', async ({ page }) => {
+  await signedInAs(page, USER_A, { [`kova.snapshot.v2.user.${USER_A}`]: snap('Alpha Secret Place'), [`kova.synced.v2.user.${USER_A}`]: 1 })
+  await page.goto('/')
+  await page.getByRole('button', { name: /^Saved/ }).click()
+  await page.getByRole('button', { name: 'Alpha Secret Place Test', exact: true }).click()
+  await expect.poll(() => page.evaluate(() => history.state?.kovaView)).toEqual(expect.any(String))
+  expect(page.url()).not.toContain('Alpha')
+  await page.getByRole('button', { name: 'Close', exact: true }).first().click()
+  await page.goBack()
+  await expect(page.getByRole('heading', { name: 'Alpha Secret Place' }).first()).toBeVisible()
+  await page.reload()
+  await expect(page.getByRole('button', { name: /^Account:/ })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Alpha Secret Place' })).toHaveCount(0)
+  expect(page.url()).not.toContain('Alpha')
+})
+
+test('signing out while sync is paused asks before dropping changes that couldn’t be sent', async ({ page }) => {
+  await page.route('**/rest/v1/app_config*', (r) => r.fulfill({ json: [{ key: 'features', value: { sync: false } }] }))
+  await signedInAs(page, USER_A, { [`kova.snapshot.v2.user.${USER_A}`]: snap('Alpha Secret Place') })
+  await page.goto('/')
+  await expect(page.getByRole('button', { name: /^Account:/ })).toBeVisible()
+  await page.evaluate(([k, v]) => localStorage.setItem(k, v), [`kova.pending.v2.user.${USER_A}`, JSON.stringify({ favorites: [fav('id-new', 'Paused Change')], recents: [], updatedAt: '2026-12-04T00:00:00.000Z' })] as const)
+  let asked = 0
+  page.once('dialog', (d) => { asked++; void d.dismiss() })
+  await page.getByRole('button', { name: /^Account:/ }).click()
+  await expect(page.getByText('Sync is paused right now')).toBeVisible()
+  await page.getByRole('button', { name: 'Sign out' }).click()
+  await expect.poll(() => asked).toBe(1)
+  await expect(page.getByRole('button', { name: /^Account:/ })).toBeVisible()
+  expect(await page.evaluate((k) => localStorage.getItem(k), `kova.pending.v2.user.${USER_A}`)).not.toBeNull()
+})

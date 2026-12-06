@@ -4,8 +4,8 @@
 import { BUS_CACHE_MS, busTimeUrl, parseBusRequest, trimBusReply, type BusRequest } from './bustime.ts'
 import {
   CACHE_TTL_SECONDS, COST_MILLS, DETAIL_FIELDS, EXPENSIVE_SKUS, LIST_FIELDS, SEARCH_ID_FIELDS, SIGNED_IN_ONLY_SKUS, asObject, clientIp,
-  isInstallId, isLatLng, isPlaceId, isPlatform, isHttpsUrl, isPlaceTypes, isQuery, isTimestamp, photoMediaUrl, safeEqual, searchCacheKey,
-  secondsToUtcMidnight, hmacHex, geminiMaxMills, geminiPrice, geminiUsedMills, checkPhotoTicket, photoTicket, utcDay,
+  isInstallId, isLatLng, isPlaceId, isPlatform, isGooglePhotoUrl, isPlaceTypes, isQuery, isTimestamp, photoMediaUrl, safeEqual, searchCacheKey,
+  secondsToUtcMidnight, hmacHex, geminiMaxMills, geminiUsedMills, MAX_RESERVATION_MILLS, checkPhotoTicket, photoTicket, utcDay,
   type GeminiSettings, type Limits, type Route, type Sku,
 } from './policy.ts'
 import {
@@ -24,17 +24,16 @@ export interface Bucket { key: string; budget: number; kind: BucketKind }
 
 /** Postgres side: limits and cache. Limit calls throw when the database can't answer. */
 export interface Store {
-  /** Counts one request for this key ('ip:…' or 'user:…') this minute; false when over `limit`. */
+  /** Counts one request for this key ('ip:…', 'ipu:…', 'ipv:…' or 'user:…') this minute; false when over `limit`. */
   takeMinute(key: string, limit: number): Promise<boolean>
   /** Reserves `mills` of today's spend in every bucket, or in none when any would be passed
    *  (`over` is that bucket's index). `alertBudget` is the global budget, for the 50% alert. */
   reserve(buckets: Bucket[], mills: number, alertBudget: number): Promise<Reservation>
   /** Gives back a reservation for a call Google answered with an error. Never throws. */
   release(keys: string[], mills: number, day: string): Promise<void>
-  /** Adds spend a call used beyond its reservation (a Gemini reply over its estimate), so later
-   *  calls see it, but never takes a bucket past its budget (`budgets[i]` for `keys[i]`): the
-   *  global count never crosses the hard daily cap. Never throws. */
-  charge(keys: string[], budgets: number[], mills: number, day: string): Promise<void>
+  /** Adds spend a call used beyond its reservation (a Gemini reply over its estimate), whatever
+   *  the budgets say: the counts are real spend, so a bucket it fills refuses later calls. Never throws. */
+  charge(keys: string[], mills: number, day: string): Promise<void>
   /** Read-only: the index of the first bucket `mills` more would pass, or -1 when all fit. */
   fits(buckets: Bucket[], mills: number): Promise<number>
   cacheGet(key: string): Promise<unknown | undefined>
@@ -81,7 +80,10 @@ export interface Deps {
   fetch: typeof fetch
   /** Checks a user access token: the user, null when the token is invalid or expired. Throws when
    *  it can't tell (auth down), which refuses the request (503). Missing: every token is invalid. */
-  verifyUser?: (token: string) => Promise<VerifiedUser | null>
+  verifyUser?: ((token: string) => Promise<VerifiedUser | null>) & {
+    /** The answer without an Auth lookup (a cached verified session), else undefined. */
+    known?: (token: string) => Promise<VerifiedUser | null | undefined>
+  }
 }
 
 const TRANSIT_FIELDS = [
@@ -132,7 +134,7 @@ function json(body: unknown, status: number, headers: HeadersInit, cacheSeconds 
 }
 
 /** A reservation held for one call: which buckets, how much, and on which UTC day. */
-interface Held { keys: string[]; budgets: number[]; mills: number; day: string }
+interface Held { keys: string[]; mills: number; day: string }
 
 /** The request body as text, or null once it passes `max` bytes (stops reading there). */
 async function readCapped(req: Request, max: number): Promise<string | null> {
@@ -275,7 +277,7 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
       }
       // Sent once a day (Postgres keeps the flag): hook a log alert to it.
       if (r.verdict === 'half') console.warn(`GOOGLE_SPEND_ALERT: today's Google spend passed 50% of $${config.limits.dailyBudgetMills / 1000}`)
-      if (r.verdict === 'ok' || r.verdict === 'half') return { day: r.day, keys: buckets.map((b) => b.key), budgets: buckets.map((b) => b.budget), mills }
+      if (r.verdict === 'ok' || r.verdict === 'half') return { day: r.day, keys: buckets.map((b) => b.key), mills }
       throw overBudget(buckets[r.over ?? 0]?.kind ?? 'global')
     }
 
@@ -412,43 +414,43 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
       // the signed-in user instead (checked here, with no lookup). A stale or bad ticket just means anonymous.
       const ticketUser = route === 'photo' && !userBearer ? await checkPhotoTicket(config.ipKey, url.searchParams.get('t')) : null
 
-      // The network's minute limit comes before any session lookup, so a flood of made-up tokens
-      // can't each cost an Auth lookup. Requests that claim a session count in a separate bucket
-      // from anonymous ones, so anonymous traffic on a shared network can't lock signed-in users out.
-      try {
-        const claimsSession = !!userBearer || !!ticketUser
-        const ok = await store.takeMinute(
-          `${claimsSession ? 'ipu' : 'ip'}:${ipHash}`,
-          claimsSession ? config.limits.signedInIpPerMinute : config.limits.perIpPerMinute,
-        )
-        if (!ok) return json({ error: 'Too many requests. Try again in a minute.' }, 429, h, 0, { 'Retry-After': '60' })
-      } catch (e) {
-        console.error('google rate limit failed', (e as Error).message)
-        return unavailable()
+      const minute = async (key: string, limit: number): Promise<Response | null> => {
+        try {
+          if (await store.takeMinute(key, limit)) return null
+          return json({ error: 'Too many requests. Try again in a minute.' }, 429, h, 0, { 'Retry-After': '60' })
+        } catch (e) {
+          console.error('google rate limit failed', (e as Error).message)
+          return unavailable()
+        }
       }
 
+      // Charge the lookup quota before calling Auth. Verified cached sessions, anonymous callers
+      // and local photo tickets use their own network limits and need no Auth lookup.
       if (userBearer) {
-        let user: VerifiedUser | null
         try {
-          user = verifyUser ? await verifyUser(userBearer) : null
+          const known = await verifyUser?.known?.(userBearer)
+          if (known === undefined && verifyUser) {
+            const refused = await minute(`ipv:${ipHash}`, config.limits.ipLookupsPerMinute)
+            if (refused) return refused
+          }
+          const user = known !== undefined ? known : verifyUser ? await verifyUser(userBearer) : null
+          if (!user) return json({ error: 'invalid session' }, 401, h)
+          if (!user.anonymous && user.id) userHash = await hmacHex(config.ipKey, `kova-google-user:${user.id}`)
         } catch (e) {
           console.error('google: session check failed', (e as Error).message)
           return unavailable()
         }
-        if (!user) return json({ error: 'invalid session' }, 401, h)
-        if (!user.anonymous && user.id) userHash = await hmacHex(config.ipKey, `kova-google-user:${user.id}`)
       }
       if (ticketUser) userHash = ticketUser
-      if (install && !userHash) installHash = await hmacHex(config.ipKey, `kova-google-install:${install}`)
-
-      try {
-        if (userHash && !(await store.takeMinute(`user:${userHash}`, config.limits.perUserPerMinute))) {
-          return json({ error: 'Too many requests. Try again in a minute.' }, 429, h, 0, { 'Retry-After': '60' })
-        }
-      } catch (e) {
-        console.error('google rate limit failed', (e as Error).message)
-        return unavailable()
+      if (userHash) {
+        const refused = await minute(`user:${userHash}`, config.limits.perUserPerMinute)
+        if (refused) return refused
       }
+      const refused = userHash
+        ? await minute(`ipu:${ipHash}`, config.limits.signedInIpPerMinute)
+        : await minute(`ip:${ipHash}`, config.limits.perIpPerMinute)
+      if (refused) return refused
+      if (install && !userHash) installHash = await hmacHex(config.ipKey, `kova-google-install:${install}`)
     }
 
     // Every body is checked before any spend is reserved.
@@ -472,6 +474,7 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
         if (!config.busTimeKey) return json({ error: 'bus times unavailable' }, 503, h, 0, { 'Retry-After': '3600' })
         const parsed = parseBusRequest(b)
         if (typeof parsed === 'string') return json({ error: parsed }, 400, h)
+        requirePin()
         const key = `${parsed.operator}|${parsed.line}|${parsed.stopId}|${parsed.maxVisits}`
         const known = busAnswers.get(key)
         if (known && Date.now() - known.at < BUS_CACHE_MS) return json(known.body, 200, h, 30)
@@ -573,13 +576,13 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
         const r = await google(media, { method: 'GET' }, 'photo')
         const data = await replyBody(r)
         if (!r.ok) return upstreamError(r, data)
-        if (!isHttpsUrl(data.photoUri)) return json({ error: 'unreadable Google reply' }, 502, h)
+        if (!isGooglePhotoUrl(data.photoUri)) return json({ error: 'unreadable Google reply' }, 502, h)
         // The redirect is the same for every caller. It names the allowed origin (never `*`), and
         // with a single allowed origin (production) it isn't varied by Origin, so a page's CORS
         // load and a plain retry may share one cached redirect.
         const redirectHeaders: Record<string, string> = { ...h }
         if (config.origins.length === 1) delete redirectHeaders.Vary
-        return new Response(null, { status: 302, headers: { ...redirectHeaders, Location: data.photoUri, 'Cache-Control': 'private, max-age=86400' } })
+        return new Response(null, { status: 302, headers: { ...redirectHeaders, Location: data.photoUri, 'Cache-Control': 'private, max-age=86400', 'Referrer-Policy': 'no-referrer' } })
       }
 
       if (route === 'list') {
@@ -644,26 +647,29 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
         // The free id-only search still stops once this caller's budgets are used up.
         if (!built.sku) await ensureFits('textPro', 1)
         if (built.api === 'gemini') {
-          // Reserve the most this request could cost at this model's prices (every body byte as an
-          // input token, the output cap plus thinking at the output price), then give back what the
-          // reply's usage shows wasn't spent.
-          const price = geminiPrice(config.gemini, String(b.model))
-          if (!price) return json({ error: 'model not allowed' }, 400, h)
-          const maxMills = geminiMaxMills(price, new TextEncoder().encode(built.body!).length, built.maxOutputTokens ?? 1024, config.gemini?.maxThinkingTokens ?? 8192)
+          const price = config.gemini?.pricing[String(b.model)]
+          if (!price || built.maxOutputTokens === undefined) return json({ error: 'model not allowed' }, 400, h)
+          const maxMills = geminiMaxMills(price, built.maxOutputTokens)
+          if (maxMills > MAX_RESERVATION_MILLS) {
+            console.error('google: Gemini pricing exceeds supported reservation size')
+            return unavailable()
+          }
           const { res: r, held } = await googleHeld(built.target, { method: built.method, body: built.body, mills: maxMills }, built.sku, built.api)
           const data = await replyBody(r)
           if (held) {
-            // Settle on what the reply says it used: give back the unused part, or add what it
-            // used beyond the estimate (Google treats the thinking budget as a target, not a hard
-            // limit), up to each bucket's budget, so later calls see the spend.
+            // The reservation is a hard upper bound under the provider's documented limits.
+            // If Google ever reports more, retain the reservation and record the difference.
             const used = geminiUsedMills(price, data.usageMetadata)
             if (used !== null && used < held.mills) await store!.release(held.keys, held.mills - used, held.day)
-            if (used !== null && used > held.mills) await store!.charge(held.keys, held.budgets, Math.min(1000, used - held.mills), held.day)
+            if (used !== null && used > held.mills) {
+              console.error('GOOGLE_SPEND_ALERT: Gemini reported usage above its token limits')
+              await store!.charge(held.keys, used - held.mills, held.day)
+            }
           }
           if (r.ok) return json(data, 200, h)
           // Gemini sheds load with an empty 404 as well as 429/503 (the model name was already
           // checked against the allowlist): busy, so the app tries its next model.
-          if (r.status === 404) return json({ error: 'Gemini is busy. Try again shortly.' }, 503, h, 0, { 'Retry-After': '30' })
+          if (r.status === 404 || r.status === 503) return json({ error: 'Gemini is busy. Try again shortly.' }, 503, h, 0, { 'Retry-After': '30' })
           return upstreamError(r, data)
         }
         const r = await google(built.target, { method: built.method, body: built.body, fieldMask: built.fieldMask }, built.sku, built.api)

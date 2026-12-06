@@ -37,12 +37,13 @@ These are edge function secrets:
 | `GOOGLE_USER_PER_MINUTE` | 120 | Requests per signed-in user per clock minute, on top of the per-IP cap. (Web photos of a signed-in user count here too.) |
 | `MTA_BUS_TIME_API_KEY` | unset | MTA Bus Time key for `POST /mta/bus-arrivals` (free; register.developer.obanyc.com). Without it that route answers 503 and the apps keep scheduled bus times. Not Google spend: only the minute limits apply. |
 | `GEMINI_API_KEY` | unset | Server-side Gemini key for `POST /gemini` (signed-in users only). Without it that route answers 500. |
-| `GEMINI_MODELS` | `gemini-3.8-flash,gemini-3.5-flash,gemini-3.1-flash-lite` | Models `/gemini` may call. Anything else is a 400. |
+| `GEMINI_MODELS` | `gemini-3.8-flash,gemini-3.5-flash,gemini-3.1-flash-lite` | Enable a subset of the models whose input ceiling and price the proxy knows. Other models return 400. |
 | `GEMINI_MAX_OUTPUT_TOKENS` | 1024 | Larger `maxOutputTokens` requests are clamped to this (at most 8192). |
-| `GEMINI_PRICES` | default models at $0.50 in / $3.00 out per million tokens | `model=in:out,…` in $ per million tokens. An allowed model with no price is reserved at $2.50 / $15. Check these against Google's current price list. |
-| `GEMINI_MAX_THINKING_TOKENS` | 8192 | Sent upstream as `thinkingConfig.thinkingBudget`, and counted on top of the output cap when reserving, so the reservation is an upper bound. The call then settles on the reply's usage: unused spend is given back, and spend beyond the estimate is added (`google_charge`), up to each bucket's budget, so the global count never passes the cap. |
+| `GEMINI_PRICES` | See `DEFAULT_GEMINI_MODELS` in `policy.ts` | Raise price ceilings using `model=in:out,…` in US dollars per million tokens. The defaults cover the published standard prices, including 3.8 Flash's announced January 2027 change. |
+| `GEMINI_MAX_THINKING_TOKENS` | 8192 | Headroom added to the answer cap in the combined `maxOutputTokens` sent to Gemini. The reservation also covers the model's full input context. The proxy settles the reservation from reported usage. |
 | `KOVA_PUBLIC_KEYS` | unset | Extra public keys accepted as `apikey` / anonymous bearer, comma-separated (for example the legacy anon JWT a shipped app still sends). `SUPABASE_ANON_KEY` and `SUPABASE_PUBLISHABLE_KEY` are always accepted. |
-| `GOOGLE_SIGNED_IN_IP_PER_MINUTE` | 600 | Requests per caller IP per clock minute that carry a user token or photo ticket. Counted apart from anonymous requests, so anonymous traffic on a shared network can't lock signed-in users out. Checked before the token is looked up, so it also bounds Auth lookups for made-up tokens. |
+| `GOOGLE_SIGNED_IN_IP_PER_MINUTE` | 600 | Requests per caller IP per clock minute that carry a user token or photo ticket. Counted apart from anonymous requests, so anonymous traffic on a shared network can't lock signed-in users out. Counted once the session is verified (or the photo ticket checked), so made-up tokens can't use it up. |
+| `GOOGLE_IP_LOOKUPS_PER_MINUTE` | 60 | Auth lookups per IP per minute. The proxy reserves a slot before contacting Auth. Cached verified sessions bypass this quota and use the signed-in network and user quotas. |
 | `GOOGLE_IP_PER_MINUTE` | 120 | Anonymous requests per caller IP per clock minute. Over it: **429**, `Retry-After: 60`. The window is fixed, so up to twice this can pass across a minute boundary. |
 | `GOOGLE_IP_HEADER` | unset | **Set this during rollout** (step 4) to the one header that carries the caller's IP and can't be forged. While it is unset, billed Google calls return **503**, because the fallback headers (`cf-connecting-ip`, then `x-real-ip`, then the **last** `x-forwarded-for` entry) might be forgeable. Unbilled replies, such as the 400s the rollout probe uses, still answer. |
 | `GOOGLE_IP_UNPINNED_OK` | unset | Local `supabase functions serve` only: `1` allows billed calls with no pinned header. Never set it in production. |
@@ -61,10 +62,10 @@ These are edge function secrets:
 
 - **Before** each billed call, its price is reserved from both the caller's budget and the global one. If either would go over, nothing is reserved and Google isn't called.
 - Bad requests use nothing. A cached place id saves only the free id search; the Details call is still paid.
-- **The free id search** is preceded by a read-only check (`google_budget_fits`) that a Details call would still fit. Once a budget is used up, searches stop reaching Google too.
+- **The free id search** is preceded by a read-only check (`google_fits`) that a Details call would still fit. Once a budget is used up, searches stop reaching Google too.
   - The check reserves nothing, so it never holds budget another call could use.
   - The Details call reserves its own cost when it runs.
-- **Unbilled calls are given back:** Google bills only successful calls. When Google answers with an error, the reservation is released (`google_release_daily`) to the UTC day it was taken from.
+- **Unbilled calls are given back:** Google bills only successful calls. When Google answers with an error, the reservation is released (`google_release`) to the UTC day it was taken from.
   - A call that never answers keeps its reservation, since Google may have billed it before the connection dropped.
 
 **What $20 a day buys:** a place view is one Details call ($0.025) plus the hero and the tiles on screen (about 2 × $0.007), so about $0.04 per view. That's about 500 place views a day.
@@ -72,12 +73,12 @@ These are edge function secrets:
 - It's below the ~2,900 views a day of the 1,000-user model in `docs/photo-cache.md`. At that scale, raise it to about $120 a day.
 - **Shared addresses:** a mobile carrier (carrier-grade NAT), office or campus can put many users behind one IPv4 address. Anonymous users there share its $3; signed-in users there share a separate $15 and each keeps their own $3.
   - If the function logs show 429s with "Too many Google requests from this network today", raise `GOOGLE_IP_DAILY_BUDGET_USD` (anonymous) or `GOOGLE_SIGNED_IN_IP_DAILY_BUDGET_USD`.
-  - The global budget still caps the total.
+  - The global budget still caps the total. This is a Kova proxy cap at configured Google prices. Use server-only keys to keep use of retired client keys outside the project.
 - **Anonymous callers can't use up the day:** together they stop at the anonymous share ($12 of $20 by default). Seven busy networks used to be enough to spend the whole $20; now signed-in users always keep at least $8, each up to their own $3.
 - **What $3 per IP buys:** about 75 quick place views, or about 30 places opened and scrolled through (hero plus 9 tiles is about $0.09). A phone carrier or office that puts many users behind one address shares that, so raise it if 429s show up from shared networks.
-- Watch the counter with `select count / 1000.0 as usd from google_counters where bucket like 'day:%' order by bucket desc limit 7;`.
+- Watch the counter with `select count / 1000.0 as usd from google_counters where bucket like 'spend:global:%' order by bucket desc limit 7;`.
 
-- **Counting:** the counters live in Postgres, in `google_counters`, through `google_take_ip()` and `google_reserve_daily()`.
+- **Counting:** the counters live in Postgres, in `google_counters`, through `google_take_minute()` and `google_reserve()`.
   - IPs are stored only as HMAC-SHA256 values keyed with the service-role key. Without that secret, a bucket (or the `X-Kova-Ip-Bucket` tag) can't be matched to an address by hashing every IPv4 address.
   - Minute buckets expire after 2 minutes; daily buckets after 2 days.
 - **Fails closed:** if the counters can't be checked (no migration, database down, service-role settings missing), Google routes return **503**.
@@ -92,7 +93,7 @@ These are edge function secrets:
 - **Bad input costs nothing:** request bodies, coordinates, place types, times and photo names are checked before any spend is reserved.
   - Photo URLs sent to Google are built from validated path segments.
 - **A pinned header that goes missing:** if `GOOGLE_IP_HEADER` is set but a request arrives without that header, Google routes return **503** and log `pinned caller IP header … is missing`. Putting every caller in one bucket would give the whole site one caller's limits. Re-run step 4 if this appears.
-- **Timeouts:** a Google call that hangs is given up after 10 s, and keeps its reservation.
+- **Timeouts:** the proxy times out Places and Routes after 10 s and Gemini after 30 s. It keeps the reservation if no usable reply arrives.
 - **Secrets aren't instant:** changing one, `GOOGLE_DISABLED` included, takes effect as function instances restart, usually within a minute or two. Budgets are read on every request, but only from the instance's environment.
 - **What users see:** when a route is refused (429 or 503), the place panel shows its "limited details" state, and lists show "Couldn't search right now".
 - **Alert:** once a day, the call that takes the day past half the global budget logs one line starting `GOOGLE_SPEND_ALERT`. Postgres keeps the flag, so a refund and a second crossing don't repeat it. Point a log alert at it (Supabase → Logs → Edge Functions, or a log drain).
@@ -180,7 +181,7 @@ Apply the migration **before** deploying the function. The new function fails cl
 5. Check, once the header is pinned:
    - Open a place on https://app.kovamaps.com. Its panel should show a rating.
    - `select bucket, count from google_counters where bucket like 'spend:global:%';` shows the spend counted (one place view is 25 for Details plus 7 per photo, so 32 or more), which proves the deployed function reaches the limiter.
-6. Merge the PR. The first `live-google` job confirms the live path.
+6. Release the web build after the function checks pass. The first `live-google` job confirms the live path. GitHub Pages serves the meta CSP and the frame guards. An HTTP `Content-Security-Policy: frame-ancestors 'none'` requires a host or ingress that can set response headers.
 
 7. **Rotate the Google and Gemini keys** once the function serves every client. Taking a key out of
    the apps doesn't revoke it: anyone who pulled it from a shipped build can still call Google

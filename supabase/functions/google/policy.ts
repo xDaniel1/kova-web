@@ -78,7 +78,7 @@ export const COST_MILLS = {
   routesPro: 10, // traffic-aware, route modifiers, transit (transit details)
   routesEnterprise: 15, // TRAFFIC_AWARE_OPTIMAL, traffic on polyline
   // Gemini: a nominal floor only. Each call reserves its own upper bound from the model's prices
-  // and the request's size (geminiMaxMills), and gives back the unused part from the reply's usage.
+  // and its token ceilings (geminiMaxMills), and gives back unused spend from the reply's usage.
   gemini: 10,
 } as const
 export type Sku = keyof typeof COST_MILLS
@@ -101,6 +101,8 @@ export interface Limits {
   /** Requests per IP per minute that carry a user session or photo ticket (a separate bucket from
    *  anonymous requests, so anonymous traffic can't lock signed-in users on that network out). */
   signedInIpPerMinute: number
+  /** Auth lookups per IP per minute for tokens the proxy hasn't verified yet (new or made-up). */
+  ipLookupsPerMinute: number
   /** One signed-in user, requests per minute. */
   perUserPerMinute: number
   /** All callers together, per UTC day, in mills. */
@@ -141,6 +143,7 @@ export function limitsFrom(env: (name: string) => string | undefined): Limits {
     perIpPerMinute: Math.floor(positive(env('GOOGLE_IP_PER_MINUTE'), 120)),
     perUserPerMinute: Math.floor(positive(env('GOOGLE_USER_PER_MINUTE'), 120)),
     signedInIpPerMinute: Math.floor(positive(env('GOOGLE_SIGNED_IN_IP_PER_MINUTE'), 600)),
+    ipLookupsPerMinute: Math.floor(positive(env('GOOGLE_IP_LOOKUPS_PER_MINUTE'), 60)),
     dailyBudgetMills: usd('GOOGLE_DAILY_BUDGET_USD', 20),
     ipDailyBudgetMills: usd('GOOGLE_IP_DAILY_BUDGET_USD', 3),
     signedInIpDailyBudgetMills: usd('GOOGLE_SIGNED_IN_IP_DAILY_BUDGET_USD', 15),
@@ -151,54 +154,59 @@ export function limitsFrom(env: (name: string) => string | undefined): Limits {
   }
 }
 
-/** Per-model Gemini prices, US dollars per million tokens (thinking tokens bill as output). */
+/** Per-model Gemini prices in USD per million tokens and the upstream input token ceiling. */
 export interface GeminiPrice { inPerM: number; outPerM: number }
+export interface GeminiModel extends GeminiPrice { inputTokens: number }
 export interface GeminiSettings {
   models: string[]
   maxOutputTokens: number
-  /** Thinking tokens assumed on top of the output cap when reserving (they bill as output). */
+  /** Headroom for reasoning within the combined output limit sent upstream. */
   maxThinkingTokens: number
-  prices: Record<string, GeminiPrice>
+  pricing: Record<string, GeminiModel>
 }
 
-/** Above every Flash model's list price, so a reservation errs high. */
-export const DEFAULT_GEMINI_PRICE: GeminiPrice = { inPerM: 0.5, outPerM: 3 }
-/** For a model on the allowlist that has no listed price: priced like a large model. */
-export const UNLISTED_GEMINI_PRICE: GeminiPrice = { inPerM: 2.5, outPerM: 15 }
+// Standard-tier list price ceilings, including the announced January 2027 change for 3.8 Flash.
+// https://aistudio.google.com/docs/pricing
+const DEFAULT_GEMINI_MODELS: Record<string, GeminiModel> = {
+  'gemini-3.8-flash': { inPerM: 1.5, outPerM: 7.5, inputTokens: 1_048_576 },
+  'gemini-3.5-flash': { inPerM: 2.5, outPerM: 15, inputTokens: 1_048_576 },
+  'gemini-3.1-flash-lite': { inPerM: 0.25, outPerM: 1.5, inputTokens: 1_048_576 },
+}
 
-/**
- * Gemini settings: the model allowlist (GEMINI_MODELS, comma-separated), the output cap, the
- * thinking allowance, and prices (GEMINI_PRICES, "model=in:out,…" in $ per million tokens). The
- * default models are priced at DEFAULT_GEMINI_PRICE; any other model without a price at
- * UNLISTED_GEMINI_PRICE.
- */
-export function geminiFrom(env: (name: string) => string | undefined, defaults: readonly string[]): GeminiSettings {
-  const listed = (env('GEMINI_MODELS') ?? '').split(',').map((s) => s.trim()).filter((s) => /^[a-z0-9.-]{1,64}$/.test(s))
-  const models = listed.length ? listed : [...defaults]
+/** The SQL limit for a single reservation or settlement. Never truncate a price to fit it. */
+export const MAX_RESERVATION_MILLS = 100_000
+
+export function geminiFrom(env: (name: string) => string | undefined): GeminiSettings {
+  const listed = env('GEMINI_MODELS')?.split(',').map((s) => s.trim()) ?? Object.keys(DEFAULT_GEMINI_MODELS)
   const max = Math.floor(positive(env('GEMINI_MAX_OUTPUT_TOKENS'), 1024))
   const thinking = Math.floor(positive(env('GEMINI_MAX_THINKING_TOKENS'), 8192))
-  const given: Record<string, GeminiPrice> = {}
+  const pricing: Record<string, GeminiModel> = Object.create(null)
+  const overrides = new Map<string, GeminiPrice>()
   for (const entry of (env('GEMINI_PRICES') ?? '').split(',')) {
     const m = /^\s*([a-z0-9.-]{1,64})=(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)\s*$/.exec(entry)
-    if (m && Number(m[2]) > 0 && Number(m[3]) > 0) given[m[1]] = { inPerM: Number(m[2]), outPerM: Number(m[3]) }
+    if (m && [Number(m[2]), Number(m[3])].every((n) => Number.isFinite(n) && n > 0)) {
+      overrides.set(m[1], { inPerM: Number(m[2]), outPerM: Number(m[3]) })
+    }
   }
-  const prices: Record<string, GeminiPrice> = {}
-  for (const model of models) prices[model] = given[model] ?? (defaults.includes(model) ? DEFAULT_GEMINI_PRICE : UNLISTED_GEMINI_PRICE)
-  return { models, maxOutputTokens: Math.min(max, 8192), maxThinkingTokens: Math.min(thinking, 32_768), prices }
-}
-
-/** The price of an allowed model, or null. */
-export function geminiPrice(settings: GeminiSettings | undefined, model: string): GeminiPrice | null {
-  return settings && settings.models.includes(model) ? settings.prices[model] ?? UNLISTED_GEMINI_PRICE : null
+  for (const model of listed) {
+    if (!Object.hasOwn(DEFAULT_GEMINI_MODELS, model)) continue
+    const limits = DEFAULT_GEMINI_MODELS[model]
+    const given = overrides.get(model)
+    pricing[model] = {
+      inputTokens: limits.inputTokens,
+      inPerM: Math.max(limits.inPerM, given?.inPerM ?? 0),
+      outPerM: Math.max(limits.outPerM, given?.outPerM ?? 0),
+    }
+  }
+  return { models: Object.keys(pricing), maxOutputTokens: Math.min(max, 8192), maxThinkingTokens: Math.min(thinking, 32_768), pricing }
 }
 
 const toMills = (usd: number) => Math.ceil(usd * 1000)
 
-/** The most a request can cost: every body byte as an input token (a token is at least a byte),
- *  plus the output cap and the thinking allowance at the output price. 1–1000 mills. */
-export function geminiMaxMills(price: GeminiPrice, bodyBytes: number, maxOutputTokens: number, maxThinkingTokens: number): number {
-  const usd = (bodyBytes * price.inPerM + (maxOutputTokens + maxThinkingTokens) * price.outPerM) / 1e6
-  return Math.min(1000, Math.max(1, toMills(usd)))
+/** Reserve the model's full accepted input context and the exact output ceiling sent upstream.
+ *  This bounds billable prompt tokens even when tool schemas or provider framing add tokens. */
+export function geminiMaxMills(model: GeminiModel, outputTokens: number): number {
+  return Math.max(1, toMills((model.inputTokens * model.inPerM + outputTokens * model.outPerM) / 1e6))
 }
 
 /** What a reply's usageMetadata says the call cost, or null when it doesn't say. */
@@ -364,12 +372,13 @@ export function photoMediaUrl(name: string, maxWidth: number): string | null {
   return `https://places.googleapis.com/v1/places/${encodeURIComponent(m[1])}/photos/${encodeURIComponent(m[2])}/media?${query}`
 }
 
-/** An absolute https URL with a host (a photo redirect target). */
-export function isHttpsUrl(u: unknown): u is string {
-  if (typeof u !== 'string') return false
+/** A keyless photo redirect is allowed only to the image hosts used by Places. */
+export function isGooglePhotoUrl(value: unknown): value is string {
+  if (typeof value !== 'string') return false
   try {
-    const url = new URL(u)
-    return url.protocol === 'https:' && url.hostname.length > 0 && !url.username && !url.password
+    const url = new URL(value)
+    return url.protocol === 'https:' && !url.username && !url.password && !url.port
+      && (url.hostname.endsWith('.googleusercontent.com') || url.hostname.endsWith('.ggpht.com'))
   } catch {
     return false
   }

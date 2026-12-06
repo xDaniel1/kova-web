@@ -1,3 +1,4 @@
+import { shareViewURL } from '../lib/url'
 import { roleLabel, type FavoritePatch } from '../lib/favorites'
 import { useEffect, useRef, useState, type SyntheticEvent } from 'react'
 import { lookupPlace, photoURL, type PlaceDetails } from '../lib/google'
@@ -122,7 +123,7 @@ export function PlacePanel(p: Props) {
   const today = (new Date().getDay() + 6) % 7
 
   const share = async () => {
-    const url = window.location.href
+    const url = shareViewURL({ place: p.place })
     try {
       if (navigator.share) await navigator.share({ title: name, url })
       else {
@@ -135,7 +136,7 @@ export function PlacePanel(p: Props) {
   }
   const sendToPhone = async () => {
     // Opens in the iPhone app when installed (universal link), otherwise in Safari.
-    const url = window.location.href
+    const url = shareViewURL({ place: p.place })
     try {
       await navigator.clipboard.writeText(url)
       p.onToast('Link copied. Open it on your phone, or AirDrop it.')
