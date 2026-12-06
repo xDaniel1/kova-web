@@ -1,7 +1,24 @@
-import { describe, expect, it } from 'vitest'
-import { reconcile, type Snapshot } from './sync'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import {
+  LEGACY_KEY, QUARANTINE_KEY, clearImportable, clearPending, forgetUser, importable, loadLocal, loadPending, localKey, mergeImport,
+  quarantineLegacy, reconcile, saveLocal, savePending, type Snapshot,
+} from './sync'
+import { tidiedAuthURL } from './supabase'
 
 const empty = (updatedAt: string): Snapshot => ({ favorites: [], recents: [], updatedAt })
+const fav = (id: string, latitude = 40, longitude = -73) => ({ id, title: id, subtitle: '', latitude, longitude })
+const recent = (id: string, date: string, latitude = 41) => ({ id, title: id, subtitle: '', latitude, longitude: -74, date })
+const withFav = (id: string, updatedAt = '2026-11-01T00:00:00Z', lat = 40): Snapshot => ({ favorites: [fav(id, lat)], recents: [], updatedAt })
+
+let storage: Map<string, string>
+beforeEach(() => {
+  storage = new Map()
+  vi.stubGlobal('localStorage', {
+    getItem: (k: string) => storage.get(k) ?? null,
+    setItem: (k: string, v: string) => void storage.set(k, v),
+    removeItem: (k: string) => void storage.delete(k),
+  })
+})
 
 describe('reconcile', () => {
   it('keeps local when there is no remote row', () => {
@@ -13,5 +30,96 @@ describe('reconcile', () => {
     const newer = empty('2026-11-02T00:00:00Z')
     expect(reconcile(older, newer)).toBe(newer)
     expect(reconcile(newer, older)).toBe(newer)
+  })
+})
+
+describe('local copies are per account', () => {
+  it('each account and the signed-out copy have their own key', () => {
+    saveLocal('user-a', withFav('a'))
+    saveLocal('user-b', withFav('b'))
+    saveLocal(null, withFav('guest'))
+    expect(loadLocal('user-a').favorites.map((f) => f.id)).toEqual(['a'])
+    expect(loadLocal('user-b').favorites.map((f) => f.id)).toEqual(['b'])
+    expect(loadLocal(null).favorites.map((f) => f.id)).toEqual(['guest'])
+    expect(localKey('user-a')).not.toBe(localKey(null))
+  })
+  it('a missing or malformed copy reads as empty', () => {
+    storage.set(localKey('user-a'), '{"favorites": "nope"}')
+    expect(loadLocal('user-a').favorites).toEqual([])
+    expect(loadLocal('user-c').favorites).toEqual([])
+  })
+  it('signing out forgets that account’s copy and its pending change', () => {
+    saveLocal('user-a', withFav('a'))
+    savePending('user-a', withFav('a'))
+    forgetUser('user-a')
+    expect(loadLocal('user-a').favorites).toEqual([])
+    expect(loadPending('user-a')).toBeNull()
+  })
+})
+
+describe('pending writes', () => {
+  it('a pending change is cleared only by the push that carried it', () => {
+    const first = withFav('a', '2026-11-01T00:00:00Z')
+    const second = withFav('a', '2026-11-02T00:00:00Z')
+    savePending('user-a', first)
+    savePending('user-a', second) // a newer edit replaced it before the first push finished
+    clearPending('user-a', first)
+    expect(loadPending('user-a')?.updatedAt).toBe(second.updatedAt)
+    clearPending('user-a', second)
+    expect(loadPending('user-a')).toBeNull()
+  })
+  it('pending changes are per account', () => {
+    savePending('user-a', withFav('a'))
+    expect(loadPending('user-b')).toBeNull()
+  })
+})
+
+describe('the old shared key', () => {
+  it('is quarantined, never read as anyone’s copy, and offered only as an import', () => {
+    storage.set(LEGACY_KEY, JSON.stringify(withFav('old')))
+    quarantineLegacy()
+    expect(storage.has(LEGACY_KEY)).toBe(false)
+    expect(loadLocal(null).favorites).toEqual([])
+    expect(loadLocal('user-a').favorites).toEqual([])
+    expect(importable()?.favorites.map((f) => f.id)).toEqual(['old'])
+  })
+  it('an empty or broken old key is simply removed', () => {
+    storage.set(LEGACY_KEY, 'garbage')
+    quarantineLegacy()
+    expect(storage.has(LEGACY_KEY)).toBe(false)
+    expect(storage.has(QUARANTINE_KEY)).toBe(false)
+  })
+})
+
+describe('importing places saved while signed out', () => {
+  it('offers the guest copy and the quarantined key together, and nothing when both are empty', () => {
+    expect(importable()).toBeNull()
+    saveLocal(null, withFav('guest', '2026-11-01T00:00:00Z', 40))
+    storage.set(QUARANTINE_KEY, JSON.stringify(withFav('old', '2026-10-01T00:00:00Z', 42)))
+    expect(importable()?.favorites.map((f) => f.id).sort()).toEqual(['guest', 'old'])
+    clearImportable()
+    expect(importable()).toBeNull()
+  })
+  it('adds only places the account doesn’t have (by id or spot), keeps recents newest first', () => {
+    const account: Snapshot = { favorites: [fav('a', 40, -73)], recents: [recent('r1', '2026-11-03T00:00:00Z')], updatedAt: '2026-11-03T00:00:00Z' }
+    const guest: Snapshot = {
+      favorites: [fav('a', 1, 1), fav('same-spot', 40, -73), fav('new', 45, -70)],
+      recents: [recent('r2', '2026-11-04T00:00:00Z', 42), recent('r1', '2026-11-01T00:00:00Z')],
+      updatedAt: '2026-11-04T00:00:00Z',
+    }
+    const merged = mergeImport(account, guest)
+    expect(merged.favorites.map((f) => f.id)).toEqual(['a', 'new'])
+    expect(merged.recents.map((r) => r.id)).toEqual(['r2', 'r1'])
+    expect(merged.favorites[0].latitude).toBe(40) // the account's own entry wins
+  })
+})
+
+describe('tidying the sign-in redirect', () => {
+  it('removes the PKCE code and OAuth errors but keeps the view', () => {
+    expect(tidiedAuthURL('https://app.kovamaps.com/?place=40.7,-73.9&code=abc')).toBe('/?place=40.7%2C-73.9')
+    expect(tidiedAuthURL('https://app.kovamaps.com/?error=access_denied&error_description=x')).toBe('/')
+    expect(tidiedAuthURL('https://app.kovamaps.com/#')).toBe('/')
+    expect(tidiedAuthURL('https://app.kovamaps.com/#access_token=x&refresh_token=y')).toBe('/')
+    expect(tidiedAuthURL('https://app.kovamaps.com/?search=coffee')).toBeNull()
   })
 })

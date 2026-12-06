@@ -3,11 +3,29 @@ import type { FavoritePlace, RecentSearch } from '../lib/types'
 import { Icon } from './Icon'
 import { VERSION_LABEL } from '../lib/version'
 
-export function SavedPanel({ favorites, signedIn, onPick, onRemove }: { favorites: FavoritePlace[]; signedIn: boolean; onPick: (f: FavoritePlace) => void; onRemove: (f: FavoritePlace) => void }) {
+export function SavedPanel({ favorites, signedIn, importCount = 0, onImport, onDiscardImport, onPick, onRemove }: {
+  favorites: FavoritePlace[]
+  signedIn: boolean
+  /** Places and recents saved on this device while signed out, offered for import. */
+  importCount?: number
+  onImport?: () => void
+  onDiscardImport?: () => void
+  onPick: (f: FavoritePlace) => void
+  onRemove: (f: FavoritePlace) => void
+}) {
   return (
     <div className="panel-body">
       <h2 className="results-title">Saved</h2>
       <p className="muted small results-sub">{signedIn ? 'Synced with the Kova Maps iPhone app' : 'Kept on this device. Sign in to sync with your iPhone.'}</p>
+      {signedIn && importCount > 0 && (
+        <div className="pad import-offer" role="region" aria-label="Places saved on this device">
+          <p className="small">{importCount === 1 ? 'One place was' : `${importCount} places were`} saved on this device while signed out. Add {importCount === 1 ? 'it' : 'them'} to your account?</p>
+          <div className="row-between">
+            <button className="link-plain" onClick={onImport}>Add to my account</button>
+            <button className="link-plain muted" onClick={onDiscardImport}>Remove from this device</button>
+          </div>
+        </div>
+      )}
       {favorites.length === 0 && <p className="muted pad">Places you save appear here. Open a place and tap Save.</p>}
       <ul className="results">
         {sortedFavorites(favorites).map((f) => (
