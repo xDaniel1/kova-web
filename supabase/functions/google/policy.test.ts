@@ -86,7 +86,7 @@ describe('limits and origins', () => {
   const env = (vars: Record<string, string>) => (n: string) => vars[n]
   it('defaults', () => {
     expect(limitsFrom(env({}))).toEqual({
-      disabled: false, perIpPerMinute: 120, perUserPerMinute: 60, dailyBudgetMills: 20_000, ipDailyBudgetMills: 3_000,
+      disabled: false, perIpPerMinute: 120, perUserPerMinute: 120, signedInIpDailyBudgetMills: 15_000, dailyBudgetMills: 20_000, ipDailyBudgetMills: 3_000,
       userDailyBudgetMills: 3_000, installDailyBudgetMills: 2_000, anonExpensiveDailyMills: 1_000, signedInReservedShare: 0.4,
     })
   })
@@ -145,5 +145,21 @@ describe('limits and origins', () => {
     expect(isPlaceId('ChIJOwg_06VPwokRYv534QaPC8g')).toBe(true)
     expect(isPlaceId('../../v1/places:searchText')).toBe(false)
     expect(isPlaceId(undefined)).toBe(false)
+  })
+})
+
+describe('photo tickets', () => {
+  it('are valid on their day and the first hour after, and only with the right key', async () => {
+    const { photoTicket, checkPhotoTicket } = await import('./policy')
+    const user = 'a'.repeat(64)
+    const t = await photoTicket('k', user, '20261205')
+    expect(await checkPhotoTicket('k', t, new Date('2026-12-05T12:00:00Z'))).toBe(user)
+    expect(await checkPhotoTicket('k', t, new Date('2026-12-06T00:30:00Z'))).toBe(user)
+    expect(await checkPhotoTicket('k', t, new Date('2026-12-06T01:30:00Z'))).toBeNull()
+    expect(await checkPhotoTicket('k', t, new Date('2026-12-04T23:00:00Z'))).toBeNull()
+    expect(await checkPhotoTicket('other', t, new Date('2026-12-05T12:00:00Z'))).toBeNull()
+    expect(await checkPhotoTicket('k', t.replace(user, 'b'.repeat(64)), new Date('2026-12-05T12:00:00Z'))).toBeNull()
+    expect(await checkPhotoTicket('k', null)).toBeNull()
+    expect(await checkPhotoTicket('k', 'junk')).toBeNull()
   })
 })

@@ -4,7 +4,7 @@ import { signInWithApple, signInWithGoogle, signOut } from '../lib/supabase'
 import { Icon } from './Icon'
 import { VERSION_LABEL } from '../lib/version'
 
-export function AccountButton({ user, syncState, syncOn = true }: { user: User | null; syncState: 'idle' | 'syncing' | 'error'; syncOn?: boolean }) {
+export function AccountButton({ user, syncState, syncOn = true, onSignOut = signOut }: { user: User | null; syncState: 'idle' | 'syncing' | 'error'; syncOn?: boolean; onSignOut?: () => Promise<void> }) {
   const [open, setOpen] = useState(false)
   const [pending, setPending] = useState<'google' | 'apple' | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -43,7 +43,7 @@ export function AccountButton({ user, syncState, syncOn = true }: { user: User |
           {user.email && name !== user.email && <span className="muted small">{user.email}</span>}
           <span className="muted small"><Icon name={syncOn ? 'cloud_done' : 'cloud_off'} size={14} /> {syncOn ? 'Saved places sync with the iPhone app' : 'Sync is paused right now; changes stay on this device'}</span>
           <span className="muted tiny version-line">Kova Maps for web {VERSION_LABEL}</span>
-          <button onClick={() => { setOpen(false); signOut() }}>Sign out</button>
+          <button onClick={() => { setOpen(false); void onSignOut() }}>Sign out</button>
         </div>
       )}
     </div>

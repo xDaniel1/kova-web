@@ -60,6 +60,14 @@ async function fulfill(route: Route) {
   if (path === '/places/photo') return route.fulfill({ body: PIXEL, contentType: 'image/png', headers: CORS })
   if (path === '/transit') return route.fulfill({ json: { routes: [] }, headers: CORS })
   if (path === '/nyc/cameras') return route.fulfill({ json: [], headers: CORS })
+  if (path === '/photo-ticket') {
+    // Like the proxy: signed-in callers only.
+    const bearer = req.headers()['authorization'] ?? ''
+    const signedIn = /^Bearer\s+\S+\.\S+\.\S+$/.test(bearer)
+    return signedIn
+      ? route.fulfill({ json: { ticket: `20261205.${'a'.repeat(64)}.${'b'.repeat(32)}`, day: '20261205' }, headers: CORS })
+      : route.fulfill({ status: 403, json: { error: 'sign in required' }, headers: CORS })
+  }
   // Anything new must get a mock here rather than reach Google.
   return route.fulfill({ status: 404, json: { error: `no e2e mock for ${path}` }, headers: CORS })
 }

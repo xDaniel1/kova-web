@@ -16,7 +16,7 @@ function config(over: Partial<Config['limits']> = {}): Config {
   return {
     googleKey: 'g', anonKeys: [ANON], bundleId: 'b', origins: [ORIGIN], ipKey: 'test-secret',
     limits: {
-      disabled: false, perIpPerMinute: 5, perUserPerMinute: 100, dailyBudgetMills: 1000, ipDailyBudgetMills: 1000,
+      disabled: false, perIpPerMinute: 5, perUserPerMinute: 100, dailyBudgetMills: 1000, ipDailyBudgetMills: 1000, signedInIpDailyBudgetMills: 1000,
       userDailyBudgetMills: 1000, installDailyBudgetMills: 1000, anonExpensiveDailyMills: 1000, signedInReservedShare: 0, ...over,
     },
   }
@@ -67,6 +67,11 @@ class MemoryStore implements Store {
   async release(keys: string[], mills: number, day: string) {
     this.releases.push(day)
     for (const k of keys) this.spend.set(k, Math.max(0, (this.spend.get(k) ?? 0) - mills))
+  }
+  charges: number[] = []
+  async charge(keys: string[], mills: number) {
+    this.charges.push(mills)
+    for (const k of keys) this.spend.set(k, (this.spend.get(k) ?? 0) + mills)
   }
   async cacheGet(key: string) { return this.cache.get(key) }
   async cachePut(key: string, route: string, body: unknown, ttl: number) {
@@ -195,7 +200,7 @@ describe('place lookup', () => {
     const store = new MemoryStore()
     const g = fakeGoogle(() => ({ status: 500, body: { error: { status: 'INTERNAL' } } }))
     const res = await createHandler({ config: config(), store, fetch: g.f })(search())
-    expect(res.status).toBe(500)
+    expect(res.status).toBe(502)
     expect(store.daily).toBe(0)
     expect(store.releases).toEqual([])
   })
@@ -463,12 +468,15 @@ describe('spend Google doesn’t bill is given back', () => {
     }) as typeof fetch
     const handle = createHandler({ config: config({ perIpPerMinute: 100 }), store, fetch: f })
     const nearby = () => handle(request('/places/nearby', { latitude: 40, longitude: -73, types: ['cafe'] }))
-    expect((await nearby()).status).toBe(500)
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    expect((await nearby()).status).toBe(502)
     expect(store.releases).toEqual(['20261128'])
     expect(store.daily).toBe(0)
     expect([...store.ipDaily.values()]).toEqual([0])
     mode = 'throw'
-    expect((await nearby()).status).toBe(500)
+    const thrown = await nearby()
+    expect(thrown.status).toBe(500)
+    expect(await thrown.json()).toEqual({ error: 'internal error' }) // the error's own message stays in the log
     expect(store.daily).toBe(COST_MILLS.nearby) // outcome unknown: Google may have billed it
     expect(store.releases).toHaveLength(1)
   })
@@ -616,7 +624,7 @@ describe('lists, shelves and photos', () => {
   })
 })
 
-// ── iOS and Android routes, sessions and per-caller budgets (docs/google-proxy.md) ──────────────
+// ── iOS and Android routes, sessions and per-caller budgets (supabase/functions/google/README.md) ──────────────
 
 const USER_TOKEN = 'user-token'
 const ANON_USER_TOKEN = 'anonymous-user-token'
@@ -895,7 +903,7 @@ describe('per-caller budgets', () => {
     const store = new MemoryStore()
     const f = (async () => new Response('{"error":{}}', { status: 500 })) as typeof fetch
     const handle = createHandler({ config: config({ perIpPerMinute: 100 }), store, fetch: f, verifyUser })
-    expect((await handle(request('/places/details', placeDetails(), mobile()))).status).toBe(500)
+    expect((await handle(request('/places/details', placeDetails(), mobile()))).status).toBe(502)
     expect(store.reserved[0].map((b) => b.kind)).toEqual(['global', 'anon', 'ip', 'install', 'anonx'])
     expect([...store.spend.values()].every((v) => v === 0)).toBe(true)
   })
@@ -903,8 +911,140 @@ describe('per-caller budgets', () => {
   it('buckets are keyed by HMACs, never raw ids', async () => {
     const store = new MemoryStore()
     await createHandler({ config: config(), store, fetch: anyGoogle().f, verifyUser })(nearby(signedIn()))
-    for (const key of store.spend.keys()) expect(key).toMatch(/^(global|anon|(ip|user|install|anonx):[0-9a-f]{64})$/)
+    for (const key of store.spend.keys()) expect(key).toMatch(/^(global|anon|(ip|ipu|user|install|anonx):[0-9a-f]{64})$/)
     expect([...store.spend.keys()].join(' ')).not.toContain('user-1')
     expect([...store.spend.keys()].join(' ')).not.toContain(INSTALL)
+  })
+})
+
+describe('signed-in users behind a shared network', () => {
+  const nearby = (headers: Record<string, string>) => request('/places/nearbysearch', { includedTypes: ['cafe'], fieldMask: 'places.id,places.displayName', locationRestriction: { circle: { center: { latitude: 40, longitude: -73 }, radius: 2000 } } }, mobile(headers))
+
+  it('anonymous traffic that fills the network’s bucket doesn’t stop signed-in users there', async () => {
+    const store = new MemoryStore()
+    const handle = createHandler({ config: config({ ipDailyBudgetMills: COST_MILLS.nearbyPro, perIpPerMinute: 100 }), store, fetch: anyGoogle().f, verifyUser })
+    expect((await handle(nearby({}))).status).toBe(200)
+    const anon = await handle(nearby({ 'x-kova-install': 'eeeeeeee-9d4a-4b6f-8e2d-1a2b3c4d5e6f' }))
+    expect(anon.status).toBe(429)
+    expect((await anon.json()).limit).toBe('ip')
+    expect((await handle(nearby(signedIn()))).status).toBe(200)
+    expect((await handle(nearby(signedIn('user-2')))).status).toBe(200)
+  })
+
+  it('signed-in users spend from their own budget and the network’s signed-in bucket only (no anonymous share, install or anonx)', async () => {
+    const store = new MemoryStore()
+    await createHandler({ config: config({ perIpPerMinute: 100 }), store, fetch: anyGoogle().f, verifyUser })(request('/places/details', placeDetails(), mobile(signedIn())))
+    expect(store.reserved[0].map((b) => b.key.split(':')[0])).toEqual(['global', 'ipu', 'user'])
+  })
+
+  it('the signed-in network bucket bounds many accounts on one address', async () => {
+    const store = new MemoryStore()
+    const handle = createHandler({ config: config({ signedInIpDailyBudgetMills: COST_MILLS.nearbyPro, perIpPerMinute: 100 }), store, fetch: anyGoogle().f, verifyUser })
+    expect((await handle(nearby(signedIn()))).status).toBe(200)
+    const second = await handle(nearby(signedIn('user-2')))
+    expect(second.status).toBe(429)
+    expect((await second.json()).limit).toBe('ip')
+    // Another network is unaffected.
+    expect((await handle(nearby({ ...signedIn('user-2'), 'x-real-ip': '198.51.100.20' }))).status).toBe(200)
+  })
+
+  it('seven busy anonymous networks can use only the anonymous share; signed-in users keep the rest', async () => {
+    // $20 a day, 40% kept for signed-in users, $3 per network: seven networks used to be enough to
+    // spend the whole day. Now they stop at the anonymous share ($12) and signed-in users still get through.
+    const store = new MemoryStore()
+    const limits = { dailyBudgetMills: 20_000, signedInReservedShare: 0.4, ipDailyBudgetMills: 3_000, anonExpensiveDailyMills: 20_000, perIpPerMinute: 10_000, installDailyBudgetMills: 20_000 }
+    const handle = createHandler({ config: config(limits), store, fetch: anyGoogle().f, verifyUser })
+    let refused = 0
+    for (let net = 1; net <= 7; net++) {
+      for (let i = 0; i < 100; i++) {
+        const res = await handle(nearby({ 'x-real-ip': `198.51.100.${net}` }))
+        if (res.status === 429) { refused++; break }
+      }
+    }
+    expect(refused).toBe(7)
+    expect(store.spend.get('anon')).toBeLessThanOrEqual(12_000)
+    expect(store.daily).toBeLessThanOrEqual(12_000)
+    expect((await handle(nearby({ ...signedIn(), 'x-real-ip': '198.51.100.1' }))).status).toBe(200)
+  })
+})
+
+describe('Google errors reach clients as short, generic errors', () => {
+  const leak = { error: { code: 403, status: 'PERMISSION_DENIED', message: 'Requests from this iOS client application <empty> are blocked. Project 123456789.' } }
+  const withStatus = (status: number, body: unknown = leak) => (async () => new Response(JSON.stringify(body), { status })) as typeof fetch
+
+  it('maps Google statuses and never echoes Google’s body', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const cases: [number, number][] = [[400, 400], [401, 502], [403, 502], [404, 404], [429, 503], [500, 502], [503, 502]]
+    for (const [google, ours] of cases) {
+      const store = new MemoryStore()
+      const handle = createHandler({ config: config({ perIpPerMinute: 100 }), store, fetch: withStatus(google), verifyUser })
+      for (const req of [request('/places/details', placeDetails(), mobile()), request('/places/list', { query: 'cafe' }), request('/places/photo?name=places/abc/photos/def')]) {
+        const res = await handle(req)
+        expect(res.status, `${google}`).toBe(ours)
+        const text = await res.text()
+        expect(text, `${google}`).not.toContain('Project')
+        expect(text, `${google}`).not.toContain('iOS client')
+      }
+      expect(store.daily, `${google}: not billed`).toBe(0)
+    }
+  })
+
+  it('a Google 429 is a 503 with Retry-After; a 400 keeps Google’s status word only', async () => {
+    const busy = await createHandler({ config: config(), store: new MemoryStore(), fetch: withStatus(429), verifyUser })(request('/places/details', placeDetails(), mobile()))
+    expect(busy.headers.get('Retry-After')).toBe('30')
+    const bad = await createHandler({ config: config(), store: new MemoryStore(), fetch: withStatus(400, { error: { status: 'INVALID_ARGUMENT', message: 'secret detail' } }), verifyUser })(request('/places/details', placeDetails(), mobile()))
+    expect(await bad.json()).toEqual({ error: 'Google refused the request', code: 'INVALID_ARGUMENT' })
+  })
+
+  it('a Google call that times out is a 504 and keeps its reservation', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const store = new MemoryStore()
+    const f = (async () => { throw new DOMException('timed out', 'TimeoutError') }) as typeof fetch
+    const res = await createHandler({ config: config(), store, fetch: f, verifyUser })(request('/places/details', placeDetails(), mobile()))
+    expect(res.status).toBe(504)
+    expect(store.daily).toBeGreaterThan(0)
+  })
+})
+
+describe('Gemini settles on real usage', () => {
+  it('a reply that used more than its reservation is charged the difference', async () => {
+    const store = new MemoryStore()
+    // 40k thinking tokens at $3/M is $0.12: past the 8,192-token thinking allowance in the reservation.
+    const usage = { promptTokenCount: 100, candidatesTokenCount: 1000, thoughtsTokenCount: 40_000 }
+    const f = (async () => new Response(JSON.stringify({ candidates: [], usageMetadata: usage }))) as typeof fetch
+    const handle = createHandler({ config: geminiConfig(), store, fetch: f, verifyUser })
+    expect((await handle(request('/gemini', gemini, mobile(signedIn())))).status).toBe(200)
+    const used = Math.ceil((100 * 0.5 + 41_000 * 3) / 1e6 * 1000)
+    expect(store.daily).toBe(used)
+    expect(store.charges).toHaveLength(1)
+  })
+})
+
+describe('photo tickets (web photos spend from the signed-in user’s budget)', () => {
+  it('only a signed-in user gets a ticket', async () => {
+    const handle = createHandler({ config: config(), store: new MemoryStore(), fetch: anyGoogle().f, verifyUser })
+    expect((await handle(request('/photo-ticket', {}))).status).toBe(403)
+    expect((await handle(request('/photo-ticket', {}, signedIn(ANON_USER_TOKEN)))).status).toBe(403)
+    const res = await handle(request('/photo-ticket', {}, signedIn()))
+    expect(res.status).toBe(200)
+    const { ticket, day } = await res.json()
+    expect(ticket).toMatch(/^\d{8}\.[0-9a-f]{64}\.[0-9a-f]{32}$/)
+    expect(ticket).not.toContain('user-1')
+    expect(ticket.startsWith(day)).toBe(true)
+  })
+
+  it('a photo with a valid ticket spends from that user’s buckets; a bad ticket is just anonymous', async () => {
+    const store = new MemoryStore()
+    const handle = createHandler({ config: config({ perIpPerMinute: 100 }), store, fetch: standardGoogle().f, verifyUser })
+    const { ticket } = await (await handle(request('/photo-ticket', {}, signedIn()))).json()
+    const photo = (t: string) => request(`/places/photo?name=places/abc/photos/def&maxWidth=800&t=${encodeURIComponent(t)}`)
+    expect((await handle(photo(ticket))).status).toBe(302)
+    expect(store.reserved[0].map((b) => b.key.split(':')[0])).toEqual(['global', 'ipu', 'user'])
+    const forged = ticket.slice(0, -1) + (ticket.endsWith('0') ? '1' : '0')
+    expect((await handle(photo(forged))).status).toBe(302)
+    expect(store.reserved[1].map((b) => b.key.split(':')[0])).toEqual(['global', 'anon', 'ip'])
+    const otherKey = await (await createHandler({ config: { ...config(), ipKey: 'other' }, store: new MemoryStore(), fetch: standardGoogle().f, verifyUser })(request('/photo-ticket', {}, signedIn()))).json()
+    expect((await handle(photo(otherKey.ticket))).status).toBe(302)
+    expect(store.reserved[2].map((b) => b.key.split(':')[0])).toEqual(['global', 'anon', 'ip'])
   })
 })

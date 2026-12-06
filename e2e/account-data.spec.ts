@@ -69,3 +69,80 @@ test('the old shared key is never shown when nobody is signed in', async ({ page
   await page.getByRole('button', { name: 'Remove them from this browser' }).click()
   expect(await page.evaluate(() => [localStorage.getItem('kova.snapshot.v1'), localStorage.getItem('kova.snapshot.v1.unowned')])).toEqual([null, null])
 })
+
+test('places added before the first sync finishes join the account’s server copy instead of replacing it', async ({ page }) => {
+  // Somewhere else than the phone's favourite (the import skips a place at the same spot).
+  const guest = { favorites: [{ ...fav('id-guest', 'Guest Corner'), latitude: 40.70, longitude: -74.01 }], recents: [], updatedAt: '2026-12-01T00:00:00.000Z' }
+  await signedInAs(page, USER_A, { 'kova.snapshot.v2.guest': guest })
+  // The server copy (from the iPhone) arrives only when the test lets it.
+  let release: () => void = () => {}
+  const held = new Promise<void>((done) => { release = done })
+  const pushes: { favorites: { title: string }[] }[] = []
+  await page.route('**/rest/v1/sync_snapshots**', async (r) => {
+    if (r.request().method() === 'GET') {
+      await held
+      return r.fulfill({ json: { favorites: [fav('id-phone', 'Phone Favourite')], recents: [], updated_at: '2026-12-01T00:00:00.000Z' } })
+    }
+    pushes.push(r.request().postDataJSON())
+    return r.fulfill({ status: 201, json: [] })
+  })
+  await page.goto('/')
+  await page.getByRole('button', { name: /^Saved/ }).click()
+  await page.getByRole('button', { name: 'Add to my account' }).click()
+  await page.waitForTimeout(1500) // past the 800 ms push delay: nothing may be pushed yet
+  expect(pushes).toHaveLength(0)
+  release()
+  await expect(page.getByText('Phone Favourite')).toBeVisible()
+  await expect(page.getByText('Guest Corner')).toBeVisible()
+  await expect.poll(() => pushes.length).toBeGreaterThan(0)
+  const titles = pushes.at(-1)!.favorites.map((f) => f.title)
+  expect(titles).toEqual(expect.arrayContaining(['Phone Favourite', 'Guest Corner']))
+})
+
+test('signing out sends an unsynced change first, then removes the account’s copy', async ({ page }) => {
+  const pending = { favorites: [fav('id-new', 'Unsynced Place')], recents: [], updatedAt: '2026-12-04T00:00:00.000Z' }
+  await signedInAs(page, USER_A, { [`kova.snapshot.v2.user.${USER_A}`]: snap('Alpha Secret Place'), [`kova.synced.v2.user.${USER_A}`]: 1 })
+  const pushes: { favorites: { title: string }[] }[] = []
+  let failPushes = false
+  await page.route('**/rest/v1/sync_snapshots**', (r) => {
+    if (r.request().method() === 'GET') return r.fulfill({ json: [] })
+    if (failPushes) return r.fulfill({ status: 500, json: { message: 'down' } })
+    pushes.push(r.request().postDataJSON())
+    return r.fulfill({ status: 201, json: [] })
+  })
+  await page.goto('/')
+  await page.getByRole('button', { name: /^Saved/ }).click()
+  await expect(page.getByText('Alpha Secret Place')).toBeVisible()
+  await expect.poll(() => pushes.length).toBeGreaterThan(0) // the first sync is done
+  // A change that hasn't reached the server (as after a failed push).
+  failPushes = true
+  await page.evaluate(([k, v]) => localStorage.setItem(k, v), [`kova.pending.v2.user.${USER_A}`, JSON.stringify(pending)] as const)
+  // The push fails: the user is asked, and keeping the account signed in keeps the change.
+  page.once('dialog', (d) => void d.dismiss())
+  await page.getByRole('button', { name: /^Account:/ }).click()
+  await page.getByRole('button', { name: 'Sign out' }).click()
+  await expect(page.getByRole('button', { name: /^Account:/ })).toBeVisible()
+  expect(await page.evaluate((k) => localStorage.getItem(k), `kova.pending.v2.user.${USER_A}`)).not.toBeNull()
+  // The push works now: signing out sends the change, then nothing of the account is left.
+  failPushes = false
+  await page.getByRole('button', { name: /^Account:/ }).click()
+  await page.getByRole('button', { name: 'Sign out' }).click()
+  await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible()
+  expect(pushes.at(-1)!.favorites.map((f) => f.title)).toEqual(['Unsynced Place'])
+  const left = await page.evaluate(() => Object.keys(localStorage).filter((k) => k.includes('.user.')))
+  expect(left).toEqual([])
+})
+
+test('a signed-in user’s photo requests carry the day’s photo ticket', async ({ page }) => {
+  await signedInAs(page, USER_A)
+  const ticketAuth: string[] = []
+  page.on('request', (r) => { if (r.url().includes('/functions/v1/google/photo-ticket')) ticketAuth.push(r.headers()['authorization'] ?? '') })
+  await page.goto('/')
+  await expect.poll(() => ticketAuth.length).toBeGreaterThan(0)
+  expect(ticketAuth[0]).toMatch(/^Bearer \S+\.\S+\.\S+$/)
+  const photos: string[] = []
+  page.on('request', (r) => { if (r.url().includes('/functions/v1/google/places/photo')) photos.push(r.url()) })
+  await page.getByRole('button', { name: 'Coffee' }).click()
+  await expect.poll(() => photos.length, { timeout: 30_000 }).toBeGreaterThan(0)
+  for (const u of photos) expect(new URL(u).searchParams.get('t')).toMatch(/^\d{8}\.[0-9a-f]{64}\.[0-9a-f]{32}$/)
+})

@@ -1,9 +1,10 @@
 -- Google proxy: per-user, per-install, per-IP and global daily spend buckets, and per-key minute
--- limits (docs/google-proxy.md, docs/google-cost.md). NOT applied automatically: apply it before
+-- limits (supabase/functions/google/README.md, docs/google-cost.md). NOT applied automatically: apply it before
 -- deploying the function version that calls these (the older functions stay for the old version).
 --
 -- Bucket keys come from the edge function: 'global', 'anon', or '<kind>:<64 hex>' where the hex is
--- an HMAC of an IP bucket, user id or install id. Raw ids are never stored.
+-- an HMAC of an IP bucket, user id or install id. Raw ids are never stored. Kinds: ip (anonymous
+-- callers from a network), ipu (signed-in users from a network), user, install, anonx.
 
 -- Counts one request for a key this minute. False when that takes it over p_limit.
 create or replace function public.google_take_minute(p_key text, p_limit integer)
@@ -72,7 +73,7 @@ begin
        or coalesce(array_length(p_keys, 1), 0) not between 1 and 8
        or array_length(p_keys, 1) is distinct from array_length(p_budgets, 1)
        or (select count(distinct k) from unnest(p_keys) k) <> array_length(p_keys, 1)
-       or exists (select 1 from unnest(p_keys) k where k !~ '^(global|anon|(ip|user|install|anonx):[0-9a-f]{64})$')
+       or exists (select 1 from unnest(p_keys) k where k !~ '^(global|anon|(ip|ipu|user|install|anonx):[0-9a-f]{64})$')
        or exists (select 1 from unnest(p_budgets) b where b is null or b < 0) then
         raise exception 'bad buckets';
     end if;
@@ -127,7 +128,7 @@ begin
         raise exception 'bad release';
     end if;
     for k in select x from unnest(p_keys) x order by x loop
-        if k !~ '^(global|anon|(ip|user|install|anonx):[0-9a-f]{64})$' then
+        if k !~ '^(global|anon|(ip|ipu|user|install|anonx):[0-9a-f]{64})$' then
             raise exception 'bad key';
         end if;
         update public.google_counters set count = greatest(0, count - p_mills) where bucket = 'spend:' || k || ':' || p_day;
@@ -135,6 +136,33 @@ begin
 end;
 $$;
 
+-- Adds spend a call used beyond its reservation (a Gemini reply whose usage passed the estimate),
+-- whatever the budgets say: Google billed it, so later reservations must see it. Rows are created
+-- if missing and locked in key order, like google_reserve.
+create or replace function public.google_charge(p_keys text[], p_mills integer, p_day text)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+    k text;
+    v_expires timestamptz := (to_date(p_day, 'YYYYMMDD') + interval '2 days')::timestamp at time zone 'utc';
+begin
+    if p_day !~ '^[0-9]{8}$' or p_mills is null or p_mills <= 0 or p_mills > 1000
+       or coalesce(array_length(p_keys, 1), 0) not between 1 and 8 then
+        raise exception 'bad charge';
+    end if;
+    for k in select distinct x from unnest(p_keys) x order by x loop
+        if k !~ '^(global|anon|(ip|ipu|user|install|anonx):[0-9a-f]{64})$' then
+            raise exception 'bad key';
+        end if;
+        insert into public.google_counters as c (bucket, count, expires_at)
+        values ('spend:' || k || ':' || p_day, p_mills, v_expires)
+        on conflict (bucket) do update set count = c.count + p_mills;
+    end loop;
+end;
+$$;
 
 -- Carry today's spend over from the counters the previous function version used ('day:' and
 -- 'ipday:<ip hash>:' rows; the IP hashes are the same HMACs), so switching versions mid-day doesn't
@@ -153,7 +181,9 @@ revoke all on function public.google_take_minute(text, integer) from public, ano
 revoke all on function public.google_reserve(text[], integer[], integer, integer) from public, anon, authenticated;
 revoke all on function public.google_release(text[], integer, text) from public, anon, authenticated;
 revoke all on function public.google_fits(text[], integer[], integer) from public, anon, authenticated;
+revoke all on function public.google_charge(text[], integer, text) from public, anon, authenticated;
 grant execute on function public.google_take_minute(text, integer) to service_role;
 grant execute on function public.google_reserve(text[], integer[], integer, integer) to service_role;
 grant execute on function public.google_release(text[], integer, text) to service_role;
 grant execute on function public.google_fits(text[], integer[], integer) to service_role;
+grant execute on function public.google_charge(text[], integer, text) to service_role;

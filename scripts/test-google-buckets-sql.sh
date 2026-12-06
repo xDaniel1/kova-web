@@ -64,6 +64,20 @@ check "a release never goes below zero" "$(spend global),$(spend "$IP1")" "0,0"
 P -c "select google_release($(keys global), 1, 'x; drop table google_counters');" >/dev/null 2>&1 && fail "release accepted a malformed day"
 echo "ok - release refuses a malformed day"
 
+P -c "delete from google_counters where bucket like 'spend:%';"
+UI1="ipu:$(H a)"
+check "signed-in users' network bucket (ipu) is accepted and separate from the anonymous one" \
+  "$(P -c "select $(R "$(keys global "$UI1" "$U1"), array[100,100,100], 10, 1000");"),$(spend "$UI1"),$(spend "$IP1")" "ok,10,0"
+P -c "select google_charge($(keys global "$UI1" "$U1"), 95, '$TODAY');" >/dev/null
+check "a charge adds overrun spend even past a budget" "$(spend global),$(spend "$UI1"),$(spend "$U1")" "105,105,105"
+check "  ...and later reservations see it" "$(P -c "select $(R "$(keys global "$UI1" "$U1"), array[100,1000,1000], 1, 1000");")" "over1"
+P -c "select google_charge($(keys "ip:raw"), 1, '$TODAY');" >/dev/null 2>&1 && fail "charge accepted a raw key"
+P -c "select google_charge($(keys global), 0, '$TODAY');" >/dev/null 2>&1 && fail "charge accepted zero"
+P -c "select google_charge($(keys global), 1, 'bad');" >/dev/null 2>&1 && fail "charge accepted a malformed day"
+echo "ok - google_charge refuses raw keys, zero and malformed days"
+check "only the service role may charge" "$(P -c "select has_function_privilege('anon', 'google_charge(text[], integer, text)', 'execute')::text || ',' || has_function_privilege('service_role', 'google_charge(text[], integer, text)', 'execute')::text;")" "false,true"
+P -c "delete from google_counters where bucket like 'spend:%';"
+
 check "fits: 0 when everything fits" "$(P -c "select google_fits($(keys global "$IP1"), array[100,50], 50);")" "0"
 P -c "select google_reserve($(keys global "$IP1"), array[100,50], 40, 100);" >/dev/null
 check "fits: names the first full bucket" "$(P -c "select google_fits($(keys global "$IP1"), array[100,50], 11);")" "2"

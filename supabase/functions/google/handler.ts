@@ -4,7 +4,8 @@
 import {
   CACHE_TTL_SECONDS, COST_MILLS, DETAIL_FIELDS, EXPENSIVE_SKUS, LIST_FIELDS, SEARCH_ID_FIELDS, SIGNED_IN_ONLY_SKUS, asObject, clientIp,
   isInstallId, isLatLng, isPlaceId, isPlatform, isHttpsUrl, isPlaceTypes, isQuery, isTimestamp, photoMediaUrl, safeEqual, searchCacheKey,
-  secondsToUtcMidnight, hmacHex, geminiMaxMills, geminiPrice, geminiUsedMills, type GeminiSettings, type Limits, type Route, type Sku,
+  secondsToUtcMidnight, hmacHex, geminiMaxMills, geminiPrice, geminiUsedMills, checkPhotoTicket, photoTicket, utcDay,
+  type GeminiSettings, type Limits, type Route, type Sku,
 } from './policy.ts'
 import {
   GEMINI_MAX_BODY_BYTES, buildAutocomplete, buildDetails, buildGemini, buildNearbySearch, buildRoutes, buildTextSearch, type BuildResult,
@@ -14,8 +15,9 @@ import {
 export type BucketKind = 'global' | 'anon' | 'ip' | 'user' | 'install' | 'anonx'
 
 /**
- * One daily spend bucket. Keys are 'global', 'anon', or '<kind>:<64 hex>' where the hex is an
- * HMAC of the IP bucket, user id or install id (never the raw value).
+ * One daily spend bucket. Keys are 'global', 'anon', or '<prefix>:<64 hex>' where the hex is an
+ * HMAC of the IP bucket, user id or install id (never the raw value). Prefixes: ip (anonymous
+ * callers from an IP), ipu (signed-in users from an IP; its kind is 'ip'), user, install, anonx.
  */
 export interface Bucket { key: string; budget: number; kind: BucketKind }
 
@@ -28,6 +30,9 @@ export interface Store {
   reserve(buckets: Bucket[], mills: number, alertBudget: number): Promise<Reservation>
   /** Gives back a reservation for a call Google answered with an error. Never throws. */
   release(keys: string[], mills: number, day: string): Promise<void>
+  /** Adds spend a call used beyond its reservation (a Gemini reply over its estimate), whatever the
+   *  budgets say: it was billed, so later calls must see it. Never throws. */
+  charge(keys: string[], mills: number, day: string): Promise<void>
   /** Read-only: the index of the first bucket `mills` more would pass, or -1 when all fit. */
   fits(buckets: Bucket[], mills: number): Promise<number>
   cacheGet(key: string): Promise<unknown | undefined>
@@ -88,13 +93,15 @@ const ROUTES: Record<string, Route> = {
   'POST /places/list': 'list',
   'POST /places/nearby': 'nearby',
   'POST /transit': 'transit',
-  // iOS and Android (docs/google-proxy.md)
+  // iOS and Android (README.md)
   'POST /places/autocomplete': 'autocomplete',
   'POST /places/textsearch': 'textsearch',
   'POST /places/nearbysearch': 'nearbysearch',
   'POST /places/details': 'details',
   'POST /routes': 'routes',
   'POST /gemini': 'gemini',
+  // Web: a day's photo ticket for the signed-in user (no Google call).
+  'POST /photo-ticket': 'ticket',
 }
 
 /** Largest request body each route accepts. */
@@ -224,13 +231,19 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
     const bucketsFor = (sku: Sku): Bucket[] => {
       const l = config.limits
       const list: Bucket[] = [{ key: 'global', budget: l.dailyBudgetMills, kind: 'global' }]
+      if (userHash) {
+        // A signed-in user spends from their own budget, and from a per-network bucket that only
+        // signed-in users share, so anonymous traffic can't use up either of them.
+        list.push({ key: `ipu:${ipHash}`, budget: l.signedInIpDailyBudgetMills, kind: 'ip' })
+        list.push({ key: `user:${userHash}`, budget: l.userDailyBudgetMills, kind: 'user' })
+        return list
+      }
       // Anonymous callers together may use only part of the global budget; the rest is kept for
-      // signed-in users.
-      if (!userHash) list.push({ key: 'anon', budget: Math.floor(l.dailyBudgetMills * (1 - l.signedInReservedShare)), kind: 'anon' })
+      // signed-in users. Within it: per network, per install, and a smaller allowance of expensive calls.
+      list.push({ key: 'anon', budget: Math.floor(l.dailyBudgetMills * (1 - l.signedInReservedShare)), kind: 'anon' })
       list.push({ key: `ip:${ipHash}`, budget: l.ipDailyBudgetMills, kind: 'ip' })
-      if (userHash) list.push({ key: `user:${userHash}`, budget: l.userDailyBudgetMills, kind: 'user' })
       if (installHash) list.push({ key: `install:${installHash}`, budget: l.installDailyBudgetMills, kind: 'install' })
-      if (!userHash && EXPENSIVE_SKUS.has(sku)) list.push({ key: `anonx:${ipHash}`, budget: l.anonExpensiveDailyMills, kind: 'anonx' })
+      if (EXPENSIVE_SKUS.has(sku)) list.push({ key: `anonx:${ipHash}`, budget: l.anonExpensiveDailyMills, kind: 'anonx' })
       return list
     }
 
@@ -279,6 +292,30 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
       const shapeOk = !!data && (!list || entries === undefined || (Array.isArray(entries) && entries.every(entryOk)))
       if (r.ok && !shapeOk) throw new Refused(json({ error: 'unreadable Google reply' }, 502, h))
       return data ?? {}
+    }
+
+    /**
+     * The answer for a Google error reply. Google's own error body is never passed on (it can name
+     * the project, the key's restrictions or quota details); the client gets a short error and, for
+     * a request Google refused as invalid, Google's status code word (e.g. INVALID_ARGUMENT).
+     * - 400 stays 400 and 404 stays 404 (the client's request or id was wrong).
+     * - 429 (Google's quota) is a 503 with Retry-After: the proxy is busy, not this caller.
+     * - 401/403 mean the server's key was refused: a 502, logged, never shown as a session problem.
+     * - Anything else is a 502.
+     */
+    const upstreamError = (r: Response, data: Record<string, unknown>): Response => {
+      const word = asObject(data.error)?.status
+      const code = typeof word === 'string' && /^[A-Z_]{1,40}$/.test(word) ? word : undefined
+      if (r.status === 400) return json({ error: 'Google refused the request', ...(code ? { code } : {}) }, 400, h)
+      if (r.status === 404) return json({ error: 'not found' }, 404, h)
+      if (r.status === 429) return json({ error: 'Google is busy. Try again shortly.' }, 503, h, 0, { 'Retry-After': '30' })
+      if (r.status === 401 || r.status === 403) console.error(`google: upstream refused the server key (${r.status} ${code ?? ''})`)
+      return json({ error: 'Google error' }, 502, h)
+    }
+    /** A Google reply as the client's response: the body on success, upstreamError otherwise. */
+    const relay = async (r: Response, list?: 'places' | 'routes', cacheSeconds = 0): Promise<Response> => {
+      const data = await replyBody(r, list)
+      return r.ok ? json(data, 200, h, cacheSeconds) : upstreamError(r, data)
     }
 
     /** One Google call. `sku` is what it bills; null for the free id-only search. Upstream hosts
@@ -364,7 +401,10 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
         if (!user) return json({ error: 'invalid session' }, 401, h)
         if (!user.anonymous && user.id) userHash = await hmacHex(config.ipKey, `kova-google-user:${user.id}`)
       }
-      if (install) installHash = await hmacHex(config.ipKey, `kova-google-install:${install}`)
+      // An <img> photo request can't send a token: a valid photo ticket (POST /photo-ticket) names
+      // the signed-in user instead. A stale or bad ticket just means anonymous.
+      if (route === 'photo' && !userHash) userHash = await checkPhotoTicket(config.ipKey, url.searchParams.get('t'))
+      if (install && !userHash) installHash = await hmacHex(config.ipKey, `kova-google-install:${install}`)
 
       try {
         if (userHash && !(await store.takeMinute(`user:${userHash}`, config.limits.perUserPerMinute))) {
@@ -393,6 +433,12 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
     const b = body ?? {}
 
     try {
+      if (route === 'ticket') {
+        if (!userHash) return json({ error: 'sign in required' }, 403, h)
+        const day = utcDay()
+        return json({ ticket: await photoTicket(config.ipKey, userHash, day), day }, 200, h)
+      }
+
       if (route === 'search') {
         const { query, near } = b
         if (!isQuery(query)) return json({ error: 'query required' }, 400, h)
@@ -405,7 +451,7 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
           if (isLatLng(near)) search.locationBias = { circle: { center: { latitude: near.latitude, longitude: near.longitude }, radius: 500 } }
           const r = await google('https://places.googleapis.com/v1/places:searchText', { method: 'POST', body: JSON.stringify(search), fieldMask: SEARCH_ID_FIELDS }, null)
           const data = await replyBody(r, 'places')
-          if (!r.ok) throw new Refused(json(data, r.status, h))
+          if (!r.ok) throw new Refused(upstreamError(r, data))
           const id = asObject((data.places as unknown[] | undefined)?.[0])?.id
           return isPlaceId(id) ? id : null
         }
@@ -435,7 +481,7 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
           r = await details(id)
         }
         const place = await replyBody(r)
-        if (!r.ok) return json(place, r.status, h)
+        if (!r.ok) return upstreamError(r, place)
         if (!isPlaceId(place.id)) return json({ error: 'unreadable place details' }, 502, h)
         // Ids are exempt from Google's caching limits; keep one only once Details has accepted it.
         if (id !== cachedId) await store!.cachePut(key, 'search', { id }, CACHE_TTL_SECONDS.search)
@@ -472,7 +518,7 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
         if (!media) return json({ error: 'bad photo name' }, 400, h)
         const r = await google(media, { method: 'GET' }, 'photo')
         const data = await replyBody(r)
-        if (!r.ok) return json(data, r.status, h)
+        if (!r.ok) return upstreamError(r, data)
         if (!isHttpsUrl(data.photoUri)) return json({ error: 'unreadable Google reply' }, 502, h)
         // The redirect is the same for every caller. It names the allowed origin (never `*`), and
         // with a single allowed origin (production) it isn't varied by Origin, so a page's CORS
@@ -491,7 +537,7 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
           list.locationBias = { circle: { center: { latitude: center.latitude, longitude: center.longitude }, radius: Math.min(50000, Math.max(200, Number(radius) || 3000)) } }
         }
         const r = await google('https://places.googleapis.com/v1/places:searchText', { method: 'POST', body: JSON.stringify(list), fieldMask: LIST_FIELDS }, 'list')
-        return json(await replyBody(r, 'places'), r.status, h, r.ok ? 900 : 0)
+        return await relay(r, 'places', 900)
       }
 
       if (route === 'nearby') {
@@ -505,7 +551,7 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
           locationRestriction: { circle: { center: { latitude, longitude }, radius: Math.min(50000, Math.max(100, Number(radius) || 3000)) } },
         }
         const r = await google('https://places.googleapis.com/v1/places:searchNearby', { method: 'POST', body: JSON.stringify(nearby), fieldMask: LIST_FIELDS }, 'nearby')
-        return json(await replyBody(r, 'places'), r.status, h, r.ok ? 1800 : 0)
+        return await relay(r, 'places', 1800)
       }
 
       if (route === 'transit') {
@@ -523,7 +569,7 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
         if (arrivalTime) transit.arrivalTime = arrivalTime
         else if (departureTime) transit.departureTime = departureTime
         const r = await google('https://routes.googleapis.com/directions/v2:computeRoutes', { method: 'POST', body: JSON.stringify(transit), fieldMask: TRANSIT_FIELDS }, 'transit')
-        return json(await replyBody(r, 'routes'), r.status, h)
+        return await relay(r, 'routes')
       }
 
       // iOS and Android: the request is rebuilt from the allowed fields (requests.ts).
@@ -553,19 +599,25 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
           const { res: r, held } = await googleHeld(built.target, { method: built.method, body: built.body, mills: maxMills }, built.sku, built.api)
           const data = await replyBody(r)
           if (held) {
+            // Settle on what the reply says it used: give back the unused part, or add what it
+            // used beyond the estimate (thinking can run past it), so later calls see real spend.
             const used = geminiUsedMills(price, data.usageMetadata)
             if (used !== null && used < held.mills) await store!.release(held.keys, held.mills - used, held.day)
+            if (used !== null && used > held.mills) await store!.charge(held.keys, Math.min(1000, used - held.mills), held.day)
           }
-          return json(data, r.status, h)
+          return r.ok ? json(data, 200, h) : upstreamError(r, data)
         }
         const r = await google(built.target, { method: built.method, body: built.body, fieldMask: built.fieldMask }, built.sku, built.api)
-        return json(await replyBody(r, built.list), r.status, h)
+        return await relay(r, built.list)
       }
 
       return json({ error: 'not found' }, 404, h)
     } catch (e) {
       if (e instanceof Refused) return e.response
-      return json({ error: (e as Error).message }, 500, h)
+      // A timeout or dropped connection to Google, or a bug: logged here, never shown to the caller.
+      console.error('google: request failed', (e as Error).name, (e as Error).message)
+      if ((e as Error).name === 'TimeoutError' || e instanceof TypeError) return json({ error: 'Google did not answer' }, 504, h)
+      return json({ error: 'internal error' }, 500, h)
     }
   }
 }

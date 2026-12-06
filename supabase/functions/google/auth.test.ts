@@ -58,3 +58,39 @@ describe('session verifier', () => {
     expect(jwtPayload('a.!!!.c')).toBeNull()
   })
 })
+
+describe('session verifier: what counts as invalid', () => {
+  const t0 = 1_800_000_000_000
+  const token = (sub: string) => jwt({ sub, role: 'authenticated', exp: (t0 + 3_600_000) / 1000 })
+
+  it('only 400/401/403/404 from Auth mean an invalid session; 429 and 5xx mean "can’t tell" (503)', async () => {
+    for (const status of [400, 401, 403, 404]) {
+      const verify = createVerifier({ getUser: async () => ({ user: null, errorStatus: status }), now: () => t0 })
+      expect(await verify(token('u')), String(status)).toBeNull()
+    }
+    for (const status of [0, 408, 429, 500, 502, 503]) {
+      const verify = createVerifier({ getUser: async () => ({ user: null, errorStatus: status, errorMessage: 'x' }), now: () => t0 })
+      await expect(verify(token('u')), String(status)).rejects.toThrow()
+    }
+  })
+
+  it('a full cache drops its least recently used entry, and made-up tokens never enter it', async () => {
+    let calls = 0
+    const getUser: GetUser = async (t) => {
+      calls++
+      const sub = jwtPayload(t)?.sub as string
+      return sub.startsWith('junk') ? { user: null, errorStatus: 401 } : { user: { id: sub } }
+    }
+    const verify = createVerifier({ getUser, now: () => t0, maxEntries: 2 })
+    await verify(token('a'))
+    await verify(token('b'))
+    await verify(token('a')) // a is now the most recently used
+    for (let i = 0; i < 10; i++) await verify(token(`junk${i}`))
+    await verify(token('c')) // evicts b, not a
+    calls = 0
+    await verify(token('a'))
+    expect(calls).toBe(0)
+    await verify(token('b'))
+    expect(calls).toBe(1)
+  })
+})

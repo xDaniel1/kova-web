@@ -28,17 +28,18 @@ These are edge function secrets:
 |---|---|---|
 | `GOOGLE_DISABLED` | off | `1` or `true` makes every Google route return **503**. NYC cameras keep working. This is the kill switch. |
 | `GOOGLE_DAILY_BUDGET_USD` | 20 | Google spend per UTC day, across all callers, at list price. Over it: **429** until UTC midnight. |
-| `GOOGLE_IP_DAILY_BUDGET_USD` | 3 | The same, for one caller IP (IPv6: one /64), so one script can't use up the whole day. Known limit: a caller with many /64s (a /48 from a tunnel broker has 65,536) can still reach the global cap. Spend never passes it, but Google features then return 429 for everyone until UTC midnight. Lower the global cap or set `GOOGLE_DISABLED` if that happens. |
-| `GOOGLE_USER_DAILY_BUDGET_USD` | 3 | Google spend per UTC day for one signed-in user (JWT `sub`). Over it: **429** `limit: "user"`. |
-| `GOOGLE_INSTALL_DAILY_BUDGET_USD` | 2 | The same for one install (`x-kova-install`). Install ids are chosen by the client, so this only stops a runaway honest client; the IP and user budgets are the real bounds. |
+| `GOOGLE_IP_DAILY_BUDGET_USD` | 3 | The same, for **anonymous** callers from one IP (IPv6: one /64), so one script can't use up the whole anonymous share. Known limit: a caller with many /64s (a /48 from a tunnel broker has 65,536) can still reach the global cap. Spend never passes it, but Google features then return 429 for everyone until UTC midnight. Lower the global cap or set `GOOGLE_DISABLED` if that happens. |
+| `GOOGLE_USER_DAILY_BUDGET_USD` | 3 | Google spend per UTC day for one signed-in user (JWT `sub`). Over it: **429** `limit: "user"`. Signed-in users don't use the anonymous per-IP, per-install or expensive-call buckets. |
+| `GOOGLE_SIGNED_IN_IP_DAILY_BUDGET_USD` | 15 | Signed-in users from one IP together. A separate bucket from the anonymous one, so anonymous traffic on a shared network can't stop signed-in users there; it bounds many accounts behind one address. Over it: **429** `limit: "ip"`. |
+| `GOOGLE_INSTALL_DAILY_BUDGET_USD` | 2 | The same for one anonymous install (`x-kova-install`). Install ids are chosen by the client, so this only stops a runaway honest client; the IP budget is the real bound. |
 | `GOOGLE_ANON_EXPENSIVE_DAILY_USD` | 1 | Expensive calls (Enterprise/Atmosphere Places fields, traffic-aware routes, the web place panel, Gemini) by **anonymous** callers from one IP. About 40 place views. Signed-in users don't use this bucket. |
 | `GOOGLE_SIGNED_IN_RESERVED_SHARE` | 0.4 | Share of `GOOGLE_DAILY_BUDGET_USD` that only signed-in users may spend. Anonymous callers together stop at the rest (429 `limit: "anon"`). 0–0.9. |
-| `GOOGLE_USER_PER_MINUTE` | 60 | Requests per signed-in user per clock minute, on top of the per-IP cap. |
+| `GOOGLE_USER_PER_MINUTE` | 120 | Requests per signed-in user per clock minute, on top of the per-IP cap. (Web photos of a signed-in user count here too.) |
 | `GEMINI_API_KEY` | unset | Server-side Gemini key for `POST /gemini` (signed-in users only). Without it that route answers 500. |
 | `GEMINI_MODELS` | `gemini-3.8-flash,gemini-3.5-flash,gemini-3.1-flash-lite` | Models `/gemini` may call. Anything else is a 400. |
 | `GEMINI_MAX_OUTPUT_TOKENS` | 1024 | Larger `maxOutputTokens` requests are clamped to this (at most 8192). |
 | `GEMINI_PRICES` | default models at $0.50 in / $3.00 out per million tokens | `model=in:out,…` in $ per million tokens. An allowed model with no price is reserved at $2.50 / $15. Check these against Google's current price list. |
-| `GEMINI_MAX_THINKING_TOKENS` | 8192 | Thinking tokens assumed on top of the output cap when reserving (refunded from the reply's usage). |
+| `GEMINI_MAX_THINKING_TOKENS` | 8192 | Thinking tokens assumed on top of the output cap when reserving. The call then settles on the reply's usage: unused spend is given back, and spend beyond the estimate is added (`google_charge`). |
 | `KOVA_PUBLIC_KEYS` | unset | Extra public keys accepted as `apikey` / anonymous bearer, comma-separated (for example the legacy anon JWT a shipped app still sends). `SUPABASE_ANON_KEY` and `SUPABASE_PUBLISHABLE_KEY` are always accepted. |
 | `GOOGLE_IP_PER_MINUTE` | 120 | Requests per caller IP per clock minute. Over it: **429**, `Retry-After: 60`. The window is fixed, so up to twice this can pass across a minute boundary. |
 | `GOOGLE_IP_HEADER` | unset | **Set this during rollout** (step 4) to the one header that carries the caller's IP and can't be forged. While it is unset, billed Google calls return **503**, because the fallback headers (`cf-connecting-ip`, then `x-real-ip`, then the **last** `x-forwarded-for` entry) might be forgeable. Unbilled replies, such as the 400s the rollout probe uses, still answer. |
@@ -67,9 +68,10 @@ These are edge function secrets:
 **What $20 a day buys:** a place view is one Details call ($0.025) plus the hero and the tiles on screen (about 2 × $0.007), so about $0.04 per view. That's about 500 place views a day.
 - That's enough for current traffic, with plenty of room.
 - It's below the ~2,900 views a day of the 1,000-user model in `docs/photo-cache.md`. At that scale, raise it to about $120 a day.
-- **Shared addresses:** a mobile carrier (carrier-grade NAT), office or campus can put many users behind one IPv4 address, and they all share its $3.
-  - If the function logs show 429s with "Too many Google requests from this network today", raise `GOOGLE_IP_DAILY_BUDGET_USD`.
+- **Shared addresses:** a mobile carrier (carrier-grade NAT), office or campus can put many users behind one IPv4 address. Anonymous users there share its $3; signed-in users there share a separate $15 and each keeps their own $3.
+  - If the function logs show 429s with "Too many Google requests from this network today", raise `GOOGLE_IP_DAILY_BUDGET_USD` (anonymous) or `GOOGLE_SIGNED_IN_IP_DAILY_BUDGET_USD`.
   - The global budget still caps the total.
+- **Anonymous callers can't use up the day:** together they stop at the anonymous share ($12 of $20 by default). Seven busy networks used to be enough to spend the whole $20; now signed-in users always keep at least $8, each up to their own $3.
 - **What $3 per IP buys:** about 75 quick place views, or about 30 places opened and scrolled through (hero plus 9 tiles is about $0.09). A phone carrier or office that puts many users behind one address shares that, so raise it if 429s show up from shared networks.
 - Watch the counter with `select count / 1000.0 as usd from google_counters where bucket like 'day:%' order by bucket desc limit 7;`.
 
@@ -147,6 +149,10 @@ These are edge function secrets:
 
 ## Rollout
 
+**Order:** migrations, then the function, then (once it is live and the IP header is pinned) the
+web app and the app builds without Google keys. The deployed function's CORS doesn't allow the new
+`x-kova-install` / `x-kova-platform` headers, so a web deploy first would break every Google call.
+
 Apply the migration **before** deploying the function. The new function fails closed: without the migration, every Google route returns 503.
 
 1. `supabase db push`, or run `supabase/migrations/20261128120000_google_proxy_cache_and_limits.sql` and then `supabase/migrations/20261205120000_google_proxy_buckets.sql` in the SQL editor.
@@ -172,6 +178,17 @@ Apply the migration **before** deploying the function. The new function fails cl
    - Open a place on https://app.kovamaps.com. Its panel should show a rating.
    - `select bucket, count from google_counters where bucket like 'spend:global:%';` shows the spend counted (one place view is 25 for Details plus 7 per photo, so 32 or more), which proves the deployed function reaches the limiter.
 6. Merge the PR. The first `live-google` job confirms the live path.
+
+7. **Rotate the Google and Gemini keys** once the function serves every client. Taking a key out of
+   the apps doesn't revoke it: anyone who pulled it from a shipped build can still call Google
+   directly, outside every budget here.
+   - Create a server-only Maps key restricted by API (Places API (New), Routes API) and not by app
+     bundle ID or referrer, and set it as `GOOGLE_API_KEY`. Create a new Gemini key for
+     `GEMINI_API_KEY`.
+   - Delete the old app-embedded keys once the last app version that sends them directly is
+     retired (watch Google Cloud's per-key metrics drop to zero first).
+   - `IOS_BUNDLE_ID` is sent as `X-Ios-Bundle-Identifier` only for an iOS-restricted key; with a
+     server-only key it is ignored.
 
 **To roll back:** redeploy the previous function. The tables can stay.
 **Emergency stop:** `supabase secrets set GOOGLE_DISABLED=1`. Unset it to resume.

@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Security hardening (`sec/hardening`).**
+  - **Google proxy for every app.** The `google` edge function now serves the iOS and Android apps too: Places autocomplete, text and nearby search, Details, photo media, Routes, and Gemini (signed-in only). Each request is rebuilt from an allowlist of fields with pinned field masks, so the apps can ship without Google or Gemini keys. The contract is `supabase/functions/google/README.md`.
+  - **Spend limits per user, per network, per install and a hard global cap.** Signed-in users spend from their own budget and a per-network bucket only they share; anonymous callers stop at their share of the day (60% by default), so a handful of busy networks can no longer use up everyone's budget. Gemini settles on the reply's real usage, including thinking past the estimate.
+  - **Proxy errors are generic.** Google's error bodies (which can name the project or key restrictions) are never passed on; a Google 429 is a 503 with `Retry-After`, and Auth being busy is a 503, not "invalid session". Android language tags with extensions (`en-US-u-mu-celsius`) are trimmed instead of refused.
+  - **Signed-in web photos** carry a daily photo ticket, so they spend from the user's budget rather than the anonymous share.
+  - **Sign-in uses PKCE.** Saved places and recents are kept per account on this browser. Places saved while signed out join an account only when the user asks. Sign-out sends any unsynced change first (asking before dropping it if that fails), then removes the account's copy from the browser.
+  - **The first sync can't wipe the account.** Until the server copy has been fetched, changes wait on this browser; a browser that has never synced the account adds its places to the server copy instead of replacing it. A failed fetch is retried.
+  - **Content-Security-Policy** in `index.html`: scripts from this origin only (no inline scripts), fixed connect targets, no frames or plugins. The page refuses to run inside another site's frame. Remote links must be https.
+  - **Offline start** keeps icons and fonts: the service worker caches `/boot.js`.
+  - Traffic reports keep only whether a report is yours, never other drivers' ids. `client_errors` has length caps, a fixed app list, and reports only as yourself.
+  - **Before deploying:** see `docs/google-cost.md` → Rollout (migrations first, then the function, then the web and app builds; rotate the old keys).
+
 - **Lower Google cost.**
   - **Place panel:** looks places up with a free id-only search and then one Details call. Before, it used an Atmosphere Text Search.
   - **Lists:** ask for Pro fields only, so results rows no longer show stars or hours. The place panel still does.

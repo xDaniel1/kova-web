@@ -7,7 +7,9 @@
 //   POST /google/places/nearby   { latitude, longitude, radius, types: [...] }  → places for the guides shelves
 //   POST /google/transit         { origin, destination, departureTime?, arrivalTime? } → Routes API transit routes
 //   iOS and Android: POST /places/autocomplete, /places/textsearch, /places/nearbysearch,
-//   /places/details, /routes and /gemini (signed-in only). The contract is docs/google-proxy.md.
+//   /places/details, /routes and /gemini (signed-in only). The contract is README.md (next to this file).
+//   POST /google/photo-ticket (signed in)  → { ticket, day }: lets the web's <img> photo requests
+//   (…/places/photo?…&t=ticket) spend from the user's budget instead of the anonymous share.
 //
 // Callers must send the project's publishable key in `apikey` (the same thing the Supabase client
 // sends), and browsers must come from an allowed origin. Deployed with --no-verify-jwt because the
@@ -19,8 +21,8 @@
 //   - /places/search is an id-only Text Search (free) and then one Place Details call.
 //   - Lists and shelves ask for Pro fields only.
 //   - Spend is reserved at list price right before each billed call, in every bucket that applies:
-//     global, anonymous share, per IP, per user, per install, and anonymous expensive calls per IP
-//     (docs/google-proxy.md). Per-minute caps per IP and per user. Over any limit: 429. If the
+//     signed-in: global, per user, signed-in users per IP; anonymous: global, anonymous share, per
+//     IP, per install, expensive calls per IP (README.md). Per-minute caps per IP and per user. Over any limit: 429. If the
 //     limits can't be checked, Google routes return 503 (fail closed).
 //   - GOOGLE_DISABLED=1 turns every Google route off (503).
 //   - Billed calls answer 503 until GOOGLE_IP_HEADER is pinned (GOOGLE_IP_UNPINNED_OK=1 for local serve only).
@@ -66,6 +68,10 @@ function postgresStore(): Store | null {
     async release(keys, mills, day) {
       const { error } = await db.rpc('google_release', { p_keys: keys, p_mills: mills, p_day: day })
       if (error) console.error('google_release failed', error.message)
+    },
+    async charge(keys, mills, day) {
+      const { error } = await db.rpc('google_charge', { p_keys: keys, p_mills: mills, p_day: day })
+      if (error) console.error('google_charge failed', error.message)
     },
     async cacheGet(key) {
       const { data, error } = await db.from('google_cache').select('body').eq('key', key).gt('expires_at', new Date().toISOString()).maybeSingle()

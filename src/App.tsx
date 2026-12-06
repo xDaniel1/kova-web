@@ -32,14 +32,14 @@ import { allows } from './lib/remote'
 import { prefers3D, setPrefers3D } from './lib/mapStyle'
 import { VERSION_LABEL } from './lib/version'
 import { config } from './lib/config'
-import { listPlaces, toPlace, type NearbyPlace } from './lib/google'
+import { listPlaces, setPhotoTicketUser, toPlace, type NearbyPlace } from './lib/google'
 import { retrieve, reverseGeocode } from './lib/mapbox'
 import { deleteReport, fetchReports, flagReport, type Bounds, type TrafficReport } from './lib/reports'
 import { fetchRoutes } from './lib/routing'
-import { supabase, tidiedAuthURL } from './lib/supabase'
+import { signOut, supabase, tidiedAuthURL } from './lib/supabase'
 import {
-  claimLegacy, clearImportable, clearPending, commitTo, discardQuarantine, fetchRemote, forgetUser, importable, loadLocal, loadPending, mergeImport,
-  pushRemote, quarantined, reconcile, saveLocal, savePending, verifyQuarantine, visibleSnapshot, type OwnedSnapshot, type Owner, type Snapshot,
+  claimLegacy, clearImportable, clearPending, commitTo, discardQuarantine, fetchRemote, forgetUser, hydrate, importable, loadLocal, loadPending, markSynced, mergeImport, wasSynced,
+  pushRemote, quarantined, saveLocal, savePending, verifyQuarantine, visibleSnapshot, type OwnedSnapshot, type Owner, type Snapshot,
 } from './lib/sync'
 import { newUUID, type Place, type RecentSearch, type Route, type TravelMode } from './lib/types'
 import { decodeView, encodeView, type Stop } from './lib/url'
@@ -144,6 +144,9 @@ export default function App() {
   // Pushes go out one at a time, in order, so an older snapshot can't land after a newer one.
   const pushChain = useRef<Promise<void>>(Promise.resolve())
   const reportsGen = useRef(0)
+  /** The account whose server copy has been fetched and merged this session. Until then nothing is
+   *  pushed for it (changes wait as pending), so a copy that hasn't seen the server can't replace it. */
+  const hydrated = useRef<string | null>(null)
   useEffect(() => () => {
     if (pushTimer.current !== null) window.clearTimeout(pushTimer.current)
     pushTimer.current = null
@@ -198,9 +201,14 @@ export default function App() {
     const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
       const next = session?.user ?? null
       if (event === 'INITIAL_SESSION') claim(next?.id ?? null)
-      // Signing out leaves nothing of that account's places on this device, unless a change of
-      // theirs hasn't reached the server yet (it is pushed when they sign in again).
-      if (event === 'SIGNED_OUT' && lastUserId.current && !loadPending(lastUserId.current)) forgetUser(lastUserId.current)
+      // Signing out leaves nothing of that account's places on this device (signOutClean has
+      // already tried to send any unsynced change, and asked before dropping it).
+      if (event === 'SIGNED_OUT' && lastUserId.current) {
+        if (pushTimer.current) window.clearTimeout(pushTimer.current)
+        pushTimer.current = null
+        forgetUser(lastUserId.current)
+        hydrated.current = null
+      }
       lastUserId.current = next?.id ?? null
       setUser(next)
       // The sign-in redirect leaves the PKCE code (or "#") in the address bar; tidy it.
@@ -221,24 +229,43 @@ export default function App() {
     if (!user || !syncOn) return
     const id = user.id
     let cancelled = false
-    setSyncState('syncing')
-    fetchRemote(id)
-      .then(async (remote) => {
-        if (cancelled || ownerRef.current !== id) return
-        const local = loadLocal(id)
-        // A change that never reached the server (closed tab, offline) is the newest local copy.
-        const pending = loadPending(id)
-        const base = pending && Date.parse(pending.updatedAt) >= Date.parse(local.updatedAt) ? pending : local
-        const merged = reconcile(base, remote)
-        setOwned((prev) => (prev.owner === id ? { owner: id, snap: merged } : prev))
-        saveLocal(id, merged)
-        if (verifyQuarantine(remote)) setLegacyOffer(null)
-        if (merged === base && (!remote || base.updatedAt !== remote.updatedAt)) await queuePush(id, base)
-        if (pending) clearPending(id, pending)
-        setSyncState('idle')
-      })
-      .catch(() => !cancelled && setSyncState('error'))
-    return () => { cancelled = true }
+    let retry: number | null = null
+    let attempt = 0
+    const run = () => {
+      setSyncState('syncing')
+      fetchRemote(id)
+        .then(async (remote) => {
+          if (cancelled || ownerRef.current !== id) return
+          const local = loadLocal(id)
+          // A change that never reached the server (closed tab, offline, made before this fetch
+          // finished) is the newest local copy.
+          const pending = loadPending(id)
+          const base = pending && Date.parse(pending.updatedAt) >= Date.parse(local.updatedAt) ? pending : local
+          const { snap, push } = hydrate(base, remote, wasSynced(id), new Date().toISOString())
+          setOwned((prev) => (prev.owner === id ? { owner: id, snap } : prev))
+          saveLocal(id, snap)
+          hydrated.current = id
+          if (verifyQuarantine(remote)) setLegacyOffer(null)
+          if (push) await queuePush(id, snap)
+          // Signed out (or switched) while the push ran: that account's copy is already gone from
+          // this device, and must not come back as "synced".
+          if (cancelled || ownerRef.current !== id) return
+          markSynced(id)
+          if (pending) clearPending(id, pending)
+          setSyncState('idle')
+        })
+        .catch(() => {
+          if (cancelled) return
+          setSyncState('error')
+          // Keep trying (2 s, 5 s, 15 s, 30 s, then every minute); changes wait as pending meanwhile.
+          retry = window.setTimeout(run, [2_000, 5_000, 15_000, 30_000][attempt++] ?? 60_000)
+        })
+    }
+    run()
+    return () => {
+      cancelled = true
+      if (retry) window.clearTimeout(retry)
+    }
   }, [user, syncOn])
   /** One push, after any already queued for this tab. */
   const queuePush = useCallback((id: string, snap: Snapshot): Promise<void> => {
@@ -260,6 +287,9 @@ export default function App() {
         pushTimer.current = window.setTimeout(() => {
           pushTimer.current = null
           if (syncIdentity.current !== who) return
+          // Not merged with the server copy yet: the change waits as pending, and the first
+          // reconcile adds it to the server copy instead of replacing it.
+          if (hydrated.current !== who) return
           setSyncState('syncing')
           queuePush(who, next).then(() => { clearPending(who, next); setSyncState('idle') }).catch(() => setSyncState('error'))
         }, 800)
@@ -282,6 +312,39 @@ export default function App() {
     clearImportable()
     setImportOffer(null)
   }, [])
+  /** Sign-out: any change of this account's that hasn't reached the server is sent first; if that
+   *  fails the user is asked before it is dropped. Then the account's copy leaves this device. */
+  const signOutClean = useCallback(async () => {
+    const id = user?.id
+    if (id && syncOn) {
+      if (pushTimer.current) {
+        window.clearTimeout(pushTimer.current)
+        pushTimer.current = null
+      }
+      const pending = loadPending(id)
+      if (pending) {
+        const sent = hydrated.current === id
+          && (await Promise.race([
+            queuePush(id, pending).then(() => true, () => false),
+            new Promise<boolean>((done) => window.setTimeout(() => done(false), 5_000)),
+          ]))
+        if (sent) clearPending(id, pending)
+        else if (!window.confirm('Some changes to your saved places haven’t synced yet. Sign out anyway? They will be removed from this browser.')) return
+      }
+    }
+    await signOut()
+  }, [user, syncOn, queuePush])
+  // A signed-in user's photos spend from their own budget (a daily photo ticket), renewed just
+  // after each UTC midnight while the page stays open.
+  useEffect(() => {
+    const id = user?.id ?? null
+    void setPhotoTicketUser(id)
+    if (!id) return
+    const now = new Date()
+    const nextDay = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1) + 60_000
+    const t = window.setTimeout(() => void setPhotoTicketUser(id), nextDay - now.getTime())
+    return () => window.clearTimeout(t)
+  }, [user?.id])
   const discardLegacyPlaces = useCallback(() => {
     discardQuarantine()
     setLegacyOffer(null)
@@ -549,7 +612,7 @@ export default function App() {
             onDirections={() => startDirections()}
             onClose={closePanel}
             onCategory={(label, q) => runSearch(q, label)}
-            accessory={isNarrow ? <span className="search-account"><AccountButton user={user} syncState={syncState} syncOn={syncOn} /></span> : undefined}
+            accessory={isNarrow ? <span className="search-account"><AccountButton user={user} syncState={syncState} syncOn={syncOn} onSignOut={signOutClean} /></span> : undefined}
           />
           {!panelOpen && (
             <div className="dock">
@@ -645,7 +708,7 @@ export default function App() {
 
       <div className="top-right">
         <a className="get-app-pill" href={config.testFlightURL} target="_blank" rel="noreferrer"><Icon name="smartphone" size={18} /> Get the iPhone app</a>
-        <AccountButton user={user} syncState={syncState} syncOn={syncOn} />
+        <AccountButton user={user} syncState={syncState} syncOn={syncOn} onSignOut={signOutClean} />
       </div>
 
       <div className="map-controls">

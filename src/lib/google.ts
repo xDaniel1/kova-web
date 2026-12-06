@@ -107,7 +107,45 @@ export function photoWidth(wanted: number): number {
 export function photoURL(photo: PlacePhoto, maxWidth = 800): string {
   maxWidth = photoWidth(maxWidth)
   const q = new URLSearchParams({ name: photo.name, maxWidth: String(maxWidth), apikey: config.supabase.anonKey })
+  if (ticket) q.set('t', ticket.value)
   return `${BASE}/places/photo?${q}`
+}
+
+// An <img> can't send the user's token, so a signed-in user's photo URLs carry a photo ticket
+// instead (the proxy's POST /photo-ticket): the photos then spend from that user's budget, not the
+// anonymous share. One ticket per user per UTC day, so photo URLs stay the same all day and the
+// browser's cached redirects keep working. The ticket names no user id (it holds a keyed hash).
+let ticket: { user: string; value: string; day: string } | null = null
+let ticketWanted: string | null = null
+
+const utcDay = () => new Date().toISOString().slice(0, 10).replace(/-/g, '')
+
+/** The ticket for `user` (null: signed out, no ticket). Fetches one when there is none for today;
+ *  a failure just leaves photos anonymous. */
+export async function setPhotoTicketUser(user: string | null): Promise<void> {
+  ticketWanted = user
+  if (!user) {
+    ticket = null
+    return
+  }
+  if (ticket?.user === user && ticket.day === utcDay()) return
+  if (ticket?.user !== user) ticket = null
+  try {
+    const res = await fetch(`${BASE}/photo-ticket`, { method: 'POST', headers: await proxyHeaders(), body: '{}' })
+    if (!res.ok) return
+    const data = (await res.json()) as { ticket?: unknown; day?: unknown }
+    // Only for the user it was asked for, if they are still the one signed in.
+    if (ticketWanted === user && typeof data.ticket === 'string' && /^\d{8}\.[0-9a-f]{64}\.[0-9a-f]{32}$/.test(data.ticket) && typeof data.day === 'string') {
+      ticket = { user, value: data.ticket, day: data.day }
+    }
+  } catch {
+    // Offline or the proxy is down: photos stay anonymous.
+  }
+}
+
+/** For tests: the current photo ticket's value. */
+export function currentPhotoTicket(): string | null {
+  return ticket?.value ?? null
 }
 
 /** The URL for a timed retry of a photo that failed. The proxy's redirect is cached for a day,

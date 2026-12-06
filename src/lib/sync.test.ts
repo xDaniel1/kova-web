@@ -165,3 +165,57 @@ describe('tidying the sign-in redirect', () => {
     expect(tidiedAuthURL('https://app.kovamaps.com/?search=coffee')).toBeNull()
   })
 })
+
+describe('the first reconcile of a session (hydrate)', () => {
+  const now = '2026-12-05T12:00:00Z'
+  const server: Snapshot = { favorites: [fav('home'), fav('work', 41), fav('gym', 42)], recents: [recent('r1', '2026-11-30T00:00:00Z')], updatedAt: '2026-12-01T00:00:00Z' }
+
+  it('a never-synced copy changed before the fetch finished adds to the server copy, never replaces it', async () => {
+    const { hydrate } = await import('./sync')
+    // New browser: the user saved one place (stamped now) before the server copy arrived.
+    const local: Snapshot = { favorites: [fav('cafe', 43)], recents: [], updatedAt: '2026-12-05T11:59:00Z' }
+    const { snap, push } = hydrate(local, server, false, now)
+    expect(push).toBe(true)
+    expect(snap.favorites.map((f) => f.id)).toEqual(['home', 'work', 'gym', 'cafe'])
+    expect(snap.recents.map((r) => r.id)).toEqual(['r1'])
+    expect(snap.updatedAt).toBe(now)
+  })
+
+  it('guest places imported before the fetch finished are added the same way', async () => {
+    const { hydrate } = await import('./sync')
+    const imported = mergeImport(empty('1970-01-01T00:00:00.000Z'), { favorites: [fav('guest', 44)], recents: [], updatedAt: '2026-12-05T11:00:00Z' })
+    const { snap } = hydrate({ ...imported, updatedAt: '2026-12-05T11:59:00Z' }, server, false, now)
+    expect(snap.favorites).toHaveLength(4)
+  })
+
+  it('a never-synced copy with nothing new takes the server copy as is, and pushes nothing', async () => {
+    const { hydrate } = await import('./sync')
+    const { snap, push } = hydrate({ favorites: [fav('home')], recents: [], updatedAt: '2026-12-05T11:59:00Z' }, server, false, now)
+    expect(push).toBe(false)
+    expect(snap).toBe(server)
+  })
+
+  it('a copy synced before is newest-wins, so a deletion sticks', async () => {
+    const { hydrate } = await import('./sync')
+    const deleted: Snapshot = { favorites: [fav('home')], recents: [], updatedAt: '2026-12-02T00:00:00Z' }
+    const { snap, push } = hydrate(deleted, server, true, now)
+    expect(snap).toBe(deleted)
+    expect(push).toBe(true)
+    expect(hydrate(empty('2026-11-01T00:00:00Z'), server, true, now)).toEqual({ snap: server, push: false })
+  })
+
+  it('no server copy yet: the local copy is pushed (creates it)', async () => {
+    const { hydrate } = await import('./sync')
+    const local = withFav('a')
+    expect(hydrate(local, null, false, now)).toEqual({ snap: local, push: true })
+  })
+
+  it('sign-out forgets that the account was synced, so the next sign-in merges again', async () => {
+    const { markSynced, wasSynced } = await import('./sync')
+    markSynced('u1')
+    expect(wasSynced('u1')).toBe(true)
+    expect(wasSynced('u2')).toBe(false)
+    forgetUser('u1')
+    expect(wasSynced('u1')).toBe(false)
+  })
+})

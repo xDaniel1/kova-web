@@ -23,6 +23,7 @@ export const QUARANTINE_KEY = 'kova.snapshot.v1.unowned'
 const GUEST_KEY = 'kova.snapshot.v2.guest'
 const userKey = (id: string) => `kova.snapshot.v2.user.${id}`
 const pendingKey = (id: string) => `kova.pending.v2.user.${id}`
+const syncedKey = (id: string) => `kova.synced.v2.user.${id}`
 
 export const emptySnapshot = (): Snapshot => ({ favorites: [], recents: [], updatedAt: new Date(0).toISOString() })
 
@@ -146,6 +147,52 @@ export function clearPending(owner: string, pushed: Snapshot): void {
 export function forgetUser(owner: string): void {
   write(userKey(owner), null)
   write(pendingKey(owner), null)
+  try {
+    localStorage.removeItem(syncedKey(owner))
+  } catch {
+    // Storage blocked: nothing was kept.
+  }
+}
+
+/** Whether this account's copy on this device has been reconciled with its server copy before.
+ *  Until it has, it may be missing places the account has elsewhere, so it must never replace the
+ *  server copy (see hydrate). */
+export function wasSynced(owner: string): boolean {
+  try {
+    return localStorage.getItem(syncedKey(owner)) === '1'
+  } catch {
+    return false
+  }
+}
+
+export function markSynced(owner: string): void {
+  try {
+    localStorage.setItem(syncedKey(owner), '1')
+  } catch {
+    // Storage blocked: the next session merges again, which is safe.
+  }
+}
+
+/**
+ * The first reconcile of a session, once the server copy has been fetched: what to show and keep,
+ * and whether to push it.
+ * - No server copy yet: the local one (pushed, which creates it).
+ * - A local copy reconciled before (`synced`): newest wins, as on iPhone, so a deletion made here
+ *   or there sticks.
+ * - A local copy never reconciled (a new browser, or changes made before the first fetch
+ *   finished): nothing in the server copy may be lost. Local places are added to it; if that adds
+ *   anything it is pushed with `now`, otherwise the server copy is used as is.
+ */
+export function hydrate(local: Snapshot, remote: Snapshot | null, synced: boolean, now: string): { snap: Snapshot; push: boolean } {
+  if (!remote) return { snap: local, push: true }
+  if (synced) {
+    const snap = reconcile(local, remote)
+    return { snap, push: snap === local && local.updatedAt !== remote.updatedAt }
+  }
+  const merged = mergeImport(remote, local)
+  const added = merged.favorites.length !== remote.favorites.length
+    || merged.recents.some((r) => !remote.recents.some((x) => x.id === r.id))
+  return added ? { snap: { ...merged, updatedAt: now }, push: true } : { snap: remote, push: false }
 }
 
 export function hasContent(s: Snapshot | null): s is Snapshot {

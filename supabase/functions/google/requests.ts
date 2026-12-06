@@ -1,4 +1,4 @@
-// Request builders for the routes iOS and Android use (docs/google-proxy.md). Each takes the
+// Request builders for the routes iOS and Android use (supabase/functions/google/README.md). Each takes the
 // caller's JSON body, refuses anything outside the contract, and rebuilds the Google request from
 // the allowed fields only, so a caller can never pick the upstream host, path, SKU-raising options
 // or fields beyond the route's allowlist. Pure: no Deno or network APIs (requests.test.ts).
@@ -33,7 +33,20 @@ function onlyKeys(o: Record<string, unknown>, allowed: readonly string[]): strin
 
 const isBool = (v: unknown): v is boolean => typeof v === 'boolean'
 const isInt = (v: unknown, min: number, max: number): v is number => Number.isInteger(v) && (v as number) >= min && (v as number) <= max
-export const isLanguageCode = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8}){0,2}$/.test(v)
+/**
+ * A BCP-47 tag as clients send it, reduced to what Google uses: language, script, region and
+ * variants. Extensions and private use (`-u-…`, `-t-…`, `-x-…`, as Android's
+ * `Locale.toLanguageTag()` adds for regional preferences) are dropped rather than refused, so
+ * `en-US-u-mu-celsius` becomes `en-US`. Null when it isn't a language tag at all.
+ */
+export function languageTag(v: unknown): string | null {
+  if (typeof v !== 'string' || v.length > 64 || !/^[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8}){0,15}$/.test(v)) return null
+  const parts = v.split('-')
+  const cut = parts.findIndex((p, i) => i > 0 && p.length === 1)
+  const kept = cut === -1 ? parts : parts.slice(0, cut)
+  return kept.join('-').slice(0, 35).replace(/-+$/, '')
+}
+export const isLanguageCode = (v: unknown): v is string => languageTag(v) !== null
 export const isRegionCode = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z]{2}$/.test(v)
 const isSessionToken = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(v)
 
@@ -167,7 +180,7 @@ export function buildAutocomplete(b: Record<string, unknown>): BuildResult {
   }
   if (b.languageCode !== undefined) {
     if (!isLanguageCode(b.languageCode)) return bad('bad languageCode')
-    out.languageCode = b.languageCode
+    out.languageCode = languageTag(b.languageCode)
   }
   if (b.regionCode !== undefined) {
     if (!isRegionCode(b.regionCode)) return bad('bad regionCode')
@@ -195,7 +208,7 @@ export function buildTextSearch(b: Record<string, unknown>): BuildResult {
   }
   if (b.languageCode !== undefined) {
     if (!isLanguageCode(b.languageCode)) return bad('bad languageCode')
-    out.languageCode = b.languageCode
+    out.languageCode = languageTag(b.languageCode)
   }
   if (b.regionCode !== undefined) {
     if (!isRegionCode(b.regionCode)) return bad('bad regionCode')
@@ -231,7 +244,7 @@ export function buildNearbySearch(b: Record<string, unknown>): BuildResult {
   }
   if (b.languageCode !== undefined) {
     if (!isLanguageCode(b.languageCode)) return bad('bad languageCode')
-    out.languageCode = b.languageCode
+    out.languageCode = languageTag(b.languageCode)
   }
   if (b.regionCode !== undefined) {
     if (!isRegionCode(b.regionCode)) return bad('bad regionCode')
@@ -249,7 +262,7 @@ export function buildDetails(b: Record<string, unknown>): BuildResult {
   const query = new URLSearchParams()
   if (b.languageCode !== undefined) {
     if (!isLanguageCode(b.languageCode)) return bad('bad languageCode')
-    query.set('languageCode', b.languageCode)
+    query.set('languageCode', languageTag(b.languageCode)!)
   }
   if (b.regionCode !== undefined) {
     if (!isRegionCode(b.regionCode)) return bad('bad regionCode')
@@ -301,7 +314,7 @@ export function buildRoutes(b: Record<string, unknown>): BuildResult {
   }
   if (b.languageCode !== undefined) {
     if (!isLanguageCode(b.languageCode)) return bad('bad languageCode')
-    out.languageCode = b.languageCode
+    out.languageCode = languageTag(b.languageCode)
   }
   if (b.units !== undefined) {
     if (b.units !== 'METRIC' && b.units !== 'IMPERIAL') return bad('bad units')

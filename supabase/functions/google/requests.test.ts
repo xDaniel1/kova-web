@@ -71,3 +71,26 @@ describe('request builders', () => {
     if (r.ok) expect(JSON.parse(r.body!)).toEqual({ ...body, model: undefined })
   })
 })
+
+describe('language tags', () => {
+  it('keep language, script, region and variants; drop extensions and private use', async () => {
+    const { languageTag } = await import('./requests')
+    expect(languageTag('en')).toBe('en')
+    expect(languageTag('en-US')).toBe('en-US')
+    expect(languageTag('zh-Hant-TW')).toBe('zh-Hant-TW')
+    expect(languageTag('en-US-u-mu-celsius')).toBe('en-US')
+    expect(languageTag('ar-EG-u-nu-latn')).toBe('ar-EG')
+    expect(languageTag('de-DE-u-fw-mon-x-private')).toBe('de-DE')
+    expect(languageTag('sl-rozaj-biske')).toBe('sl-rozaj-biske')
+    for (const bad of ['', 'e', 'english!', 'x-private', '../en', 'en_US', 'en--US', 'a'.repeat(70), 7, null]) expect(languageTag(bad), String(bad)).toBeNull()
+  })
+
+  it('an Android tag with regional preferences reaches Google trimmed, not refused', () => {
+    const drive = { origin: { location: { latLng: { latitude: 40, longitude: -73 } } }, destination: { location: { latLng: { latitude: 40.1, longitude: -73 } } }, travelMode: 'DRIVE', fieldMask: 'routes.duration', languageCode: 'en-US-u-fw-mon' }
+    const built = buildRoutes(drive)
+    expect(built.ok).toBe(true)
+    if (built.ok) expect(JSON.parse(built.body!).languageCode).toBe('en-US')
+    const details = buildDetails({ placeId: 'ChIJOwg_06VPwokRYv534QaPC8g', fieldMask: 'id', languageCode: 'es-419-u-ca-gregory' })
+    expect(details.ok && details.target).toContain('languageCode=es-419')
+  })
+})

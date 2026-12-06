@@ -20,6 +20,10 @@ export function jwtPayload(token: string): Record<string, unknown> | null {
   }
 }
 
+/** Auth statuses that mean "this token is not a valid session" (malformed, bad signature, expired,
+ *  user gone). Every other failure is "can't tell right now". */
+export const INVALID_TOKEN_STATUSES: ReadonlySet<number> = new Set([400, 401, 403, 404])
+
 export interface VerifierOptions {
   getUser: GetUser
   now?: () => number
@@ -29,8 +33,8 @@ export interface VerifierOptions {
 }
 
 /**
- * A `verifyUser` for the handler. A token Auth rejects (4xx) is invalid (null); Auth being
- * unreachable (5xx, network) throws, which the handler turns into 503. Answers are cached by a
+ * A `verifyUser` for the handler. A token Auth rejects (400/401/403/404) is invalid (null); Auth
+ * rate limiting us (429), failing (5xx) or unreachable throws, which the handler turns into 503. Answers are cached by a
  * hash of the token for at most `ttlMs`, and never past the token's own `exp`.
  */
 export function createVerifier({ getUser, now = Date.now, ttlMs = 60_000, maxEntries = 5000 }: VerifierOptions) {
@@ -44,17 +48,25 @@ export function createVerifier({ getUser, now = Date.now, ttlMs = 60_000, maxEnt
     if (exp !== null && exp <= now()) return null // expired: no Auth call needed
     const key = await sha256(token)
     const hit = cache.get(key)
-    if (hit && now() < hit.until) return hit.user
+    if (hit && now() < hit.until) {
+      // Most recently used goes last, so eviction drops the least recently used entry.
+      cache.delete(key)
+      cache.set(key, hit)
+      return hit.user
+    }
+    if (hit) cache.delete(key)
     const { user, errorStatus = 0, errorMessage = '' } = await getUser(token)
     if (!user) {
-      if (errorStatus >= 400 && errorStatus < 500) {
-        // Invalid tokens aren't cached: each costs one lookup, and the IP minute limit bounds that.
-        return null
-      }
+      // Only Auth saying the token itself is bad makes it invalid. Anything else (429 when Auth is
+      // rate limiting us, 5xx, network) means we can't tell: throw, so the caller gets a 503 and
+      // can retry, rather than being told to sign in again.
+      if (INVALID_TOKEN_STATUSES.has(errorStatus)) return null // not cached; the IP minute limit bounds lookups
       throw new Error(`auth: ${errorMessage || `status ${errorStatus}`}`)
     }
     const verified = { id: user.id, anonymous: user.is_anonymous === true }
-    if (cache.size >= maxEntries) cache.clear()
+    // Only verified sessions are cached, so made-up tokens can't push real ones out. When full,
+    // the least recently used entry goes, not the whole cache.
+    while (cache.size >= maxEntries) cache.delete(cache.keys().next().value as string)
     cache.set(key, { until: Math.min(now() + ttlMs, exp ?? Infinity), user: verified })
     return verified
   }

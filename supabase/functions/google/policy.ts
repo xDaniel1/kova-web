@@ -24,7 +24,7 @@ export function hasEnterpriseFields(mask: string): boolean {
 }
 
 export type Route = 'search' | 'list' | 'nearby' | 'photo' | 'transit'
-  | 'autocomplete' | 'textsearch' | 'nearbysearch' | 'details' | 'routes' | 'gemini'
+  | 'autocomplete' | 'textsearch' | 'nearbysearch' | 'details' | 'routes' | 'gemini' | 'ticket'
 
 const DAY = 86_400
 /**
@@ -46,6 +46,7 @@ export const CACHE_TTL_SECONDS: Record<Route, number> = {
   details: 0,
   routes: 0,
   gemini: 0,
+  ticket: 0,
 }
 
 /**
@@ -100,11 +101,17 @@ export interface Limits {
   perUserPerMinute: number
   /** All callers together, per UTC day, in mills. */
   dailyBudgetMills: number
-  /** One caller IP, per UTC day, in mills: so one script can't spend the whole day's budget. */
+  /** Anonymous callers from one IP, per UTC day, in mills: so one script can't spend the whole
+   *  anonymous share. */
   ipDailyBudgetMills: number
+  /** Signed-in users from one IP together, per UTC day, in mills. Separate from the anonymous
+   *  per-IP bucket, so anonymous traffic on a shared network (carrier NAT, office Wi-Fi) can't use
+   *  up signed-in users' spend there; it bounds a farm of accounts behind one address. */
+  signedInIpDailyBudgetMills: number
   /** One signed-in user (JWT sub), per UTC day, in mills. */
   userDailyBudgetMills: number
-  /** One install (x-kova-install), per UTC day, in mills. */
+  /** One install (x-kova-install) of an anonymous caller, per UTC day, in mills. Signed-in users
+   *  are bounded by their user budget instead. */
   installDailyBudgetMills: number
   /** Expensive calls (EXPENSIVE_SKUS) by anonymous callers from one IP, per UTC day, in mills. */
   anonExpensiveDailyMills: number
@@ -128,9 +135,10 @@ export function limitsFrom(env: (name: string) => string | undefined): Limits {
   return {
     disabled: /^(1|true|yes|on)$/i.test(env('GOOGLE_DISABLED')?.trim() ?? ''),
     perIpPerMinute: Math.floor(positive(env('GOOGLE_IP_PER_MINUTE'), 120)),
-    perUserPerMinute: Math.floor(positive(env('GOOGLE_USER_PER_MINUTE'), 60)),
+    perUserPerMinute: Math.floor(positive(env('GOOGLE_USER_PER_MINUTE'), 120)),
     dailyBudgetMills: usd('GOOGLE_DAILY_BUDGET_USD', 20),
     ipDailyBudgetMills: usd('GOOGLE_IP_DAILY_BUDGET_USD', 3),
+    signedInIpDailyBudgetMills: usd('GOOGLE_SIGNED_IN_IP_DAILY_BUDGET_USD', 15),
     userDailyBudgetMills: usd('GOOGLE_USER_DAILY_BUDGET_USD', 3),
     installDailyBudgetMills: usd('GOOGLE_INSTALL_DAILY_BUDGET_USD', 2),
     anonExpensiveDailyMills: usd('GOOGLE_ANON_EXPENSIVE_DAILY_USD', 1),
@@ -197,6 +205,36 @@ export function geminiUsedMills(price: GeminiPrice, usage: unknown): number | nu
   const input = n('promptTokenCount') + n('toolUsePromptTokenCount')
   const output = n('candidatesTokenCount') + n('thoughtsTokenCount')
   return Math.max(1, toMills((input * price.inPerM + output * price.outPerM) / 1e6))
+}
+
+/**
+ * A photo ticket lets a signed-in web user's `<img>` photo requests (which can't send a token)
+ * spend from that user's budget rather than the anonymous share. It is
+ * `<YYYYMMDD>.<user bucket hash>.<signature>`, signed with the bucket key, and valid on the UTC day
+ * it names and the first hour of the next (a page open across midnight keeps working). The user
+ * part is already a keyed hash, so a ticket in a URL or log reveals no user id. One ticket per user
+ * per day keeps photo URLs stable for the browser's cache.
+ */
+export async function photoTicket(key: string, userHash: string, day: string): Promise<string> {
+  const sig = (await hmacHex(key, `kova-photo-ticket:${day}:${userHash}`)).slice(0, 32)
+  return `${day}.${userHash}.${sig}`
+}
+
+/** The user bucket hash a ticket was issued for, or null when it is forged, malformed or stale. */
+export async function checkPhotoTicket(key: string, ticket: string | null, now = new Date()): Promise<string | null> {
+  const m = /^(\d{8})\.([0-9a-f]{64})\.([0-9a-f]{32})$/.exec(ticket ?? '')
+  if (!m) return null
+  const [, day, userHash, sig] = m
+  const today = utcDay(now)
+  const graceDay = utcDay(new Date(now.getTime() - 3_600_000))
+  if (day !== today && day !== graceDay) return null
+  const want = (await hmacHex(key, `kova-photo-ticket:${day}:${userHash}`)).slice(0, 32)
+  return safeEqual(sig, want) ? userHash : null
+}
+
+/** The UTC day as YYYYMMDD. */
+export function utcDay(now = new Date()): string {
+  return now.toISOString().slice(0, 10).replace(/-/g, '')
 }
 
 /** Compares two secrets in time that doesn't depend on where they first differ. */
