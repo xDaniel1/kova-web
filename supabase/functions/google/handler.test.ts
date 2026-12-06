@@ -638,7 +638,7 @@ const anyGoogle = () => fakeGoogle((url) => {
   return { status: 404, body: {} }
 })
 const gemini = { model: 'gemini-3.8-flash', contents: [{ role: 'user', parts: [{ text: 'coffee near me?' }] }] }
-const geminiConfig = (over: Partial<Config['limits']> = {}): Config => ({ ...config({ perIpPerMinute: 100, ...over }), geminiKey: 'gk', gemini: { models: ['gemini-3.8-flash'], maxOutputTokens: 1024 } })
+const geminiConfig = (over: Partial<Config['limits']> = {}): Config => ({ ...config({ perIpPerMinute: 100, ...over }), geminiKey: 'gk', gemini: { models: ['gemini-3.8-flash'], maxOutputTokens: 1024, maxThinkingTokens: 8192, prices: { 'gemini-3.8-flash': { inPerM: 0.5, outPerM: 3 } } } })
 const placeDetails = (fieldMask = 'id,displayName,rating,reviews') => ({ placeId: PLACE_ID, fieldMask })
 const drive = { origin: { location: { latLng: { latitude: 40, longitude: -73 } } }, destination: { location: { latLng: { latitude: 40.1, longitude: -73 } } }, travelMode: 'DRIVE', routingPreference: 'TRAFFIC_AWARE_OPTIMAL', fieldMask: 'routes.duration,routes.polyline.encodedPolyline' }
 
@@ -680,8 +680,13 @@ describe('mobile routes', () => {
     expect(await spent('/routes', { ...drive, routingPreference: undefined })).toBe(COST_MILLS.routesEssentials)
     expect(await spent('/routes', { ...drive, routingPreference: 'TRAFFIC_AWARE' })).toBe(COST_MILLS.routesPro)
     expect(await spent('/routes', drive)).toBe(COST_MILLS.routesEnterprise)
+    expect(await spent('/routes', { ...drive, routingPreference: undefined, extraComputations: ['TRAFFIC_ON_POLYLINE'] })).toBe(COST_MILLS.routesEnterprise)
+    const transit = { ...drive, travelMode: 'TRANSIT', routingPreference: undefined, fieldMask: 'routes.legs.steps.transitDetails' }
+    expect(await spent('/routes', transit)).toBe(COST_MILLS.routesPro)
     expect(await spent('/places/autocomplete', { input: 'x' })).toBe(COST_MILLS.autocomplete)
-    expect(await spent('/gemini', gemini)).toBe(COST_MILLS.gemini)
+    // The fake reply has no usageMetadata, so the whole upper bound stays reserved.
+    const bodyBytes = new TextEncoder().encode(JSON.stringify({ contents: gemini.contents, generationConfig: { maxOutputTokens: 1024 } })).length
+    expect(await spent('/gemini', gemini)).toBe(Math.ceil((bodyBytes * 0.5 + (1024 + 8192) * 3) / 1e6 * 1000))
   })
 
   it('refuses masks, fields and values outside the contract before any spend or Google call', async () => {
@@ -733,6 +738,40 @@ describe('mobile routes', () => {
     expect(bodies[0]).toEqual({ system_instruction: { parts: [{ text: 'be brief' }] }, contents: gemini.contents, generationConfig: { maxOutputTokens: 1024, temperature: 0.4 } })
   })
 
+  it('Gemini reserves its upper bound, then gives back what the reply’s usage shows unspent', async () => {
+    const store = new MemoryStore()
+    const usage = { promptTokenCount: 1000, candidatesTokenCount: 200, thoughtsTokenCount: 300 }
+    const f = (async () => new Response(JSON.stringify({ candidates: [], usageMetadata: usage }))) as typeof fetch
+    const handle = createHandler({ config: geminiConfig(), store, fetch: f, verifyUser })
+    expect((await handle(request('/gemini', gemini, mobile(signedIn())))).status).toBe(200)
+    expect(store.daily).toBe(Math.ceil((1000 * 0.5 + 500 * 3) / 1e6 * 1000)) // 2 mills
+    expect(store.reserved[0]).toBeDefined()
+  })
+
+  it('Gemini reservations scale with the request: a big body can’t ride on a small reservation', async () => {
+    const store = new MemoryStore()
+    const handle = createHandler({ config: geminiConfig({ userDailyBudgetMills: 60 }), store, fetch: anyGoogle().f, verifyUser })
+    const big = { ...gemini, contents: [{ role: 'user', parts: [{ text: 'x'.repeat(100_000) }] }] }
+    const res = await handle(request('/gemini', big, mobile(signedIn())))
+    expect(res.status).toBe(429) // 100 KB at $0.50/M input plus the output bound is over 60 mills
+    expect((await res.json()).limit).toBe('user')
+  })
+
+  it('a streamed body over the cap is refused without reading it all', async () => {
+    const handle = createHandler({ config: config(), store: new MemoryStore(), fetch: anyGoogle().f, verifyUser })
+    let pulled = 0
+    const stream = new ReadableStream<Uint8Array>({
+      pull(c) {
+        pulled++
+        if (pulled > 100) return c.close()
+        c.enqueue(new Uint8Array(4096).fill(32))
+      },
+    })
+    const req = new Request('https://x.supabase.co/google/places/textsearch', { method: 'POST', body: stream, headers: { apikey: ANON, 'x-real-ip': '203.0.113.7' }, duplex: 'half' } as RequestInit)
+    expect((await handle(req)).status).toBe(413)
+    expect(pulled).toBeLessThan(10)
+  })
+
   it('Gemini without a key is a 500 for that route only; an oversized body is a 413', async () => {
     const handle = createHandler({ config: { ...geminiConfig(), geminiKey: '' }, store: new MemoryStore(), fetch: anyGoogle().f, verifyUser })
     expect((await handle(request('/gemini', gemini, mobile(signedIn())))).status).toBe(500)
@@ -757,6 +796,15 @@ describe('sessions and client headers', () => {
     expect((await handle(request('/places/details', placeDetails(), mobile({ authorization: 'Bearer expired' })))).status).toBe(401)
     expect((await handle(request('/places/details', placeDetails(), mobile({ authorization: `Bearer ${ANON}` })))).status).toBe(200)
     expect(g.calls).toHaveLength(1)
+  })
+
+  it('the IP minute limit applies before any session lookup', async () => {
+    let lookups = 0
+    const handle = createHandler({ config: config({ perIpPerMinute: 2 }), store: new MemoryStore(), fetch: anyGoogle().f, verifyUser: async () => { lookups++; return null } })
+    const statuses = []
+    for (let i = 0; i < 5; i++) statuses.push((await handle(request('/places/details', placeDetails(), mobile({ authorization: `Bearer made-up-${i}` })))).status)
+    expect(statuses).toEqual([401, 401, 429, 429, 429])
+    expect(lookups).toBe(2)
   })
 
   it('fails closed (503) when the session can’t be checked', async () => {

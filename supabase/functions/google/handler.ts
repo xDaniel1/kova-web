@@ -4,7 +4,7 @@
 import {
   CACHE_TTL_SECONDS, COST_MILLS, DETAIL_FIELDS, EXPENSIVE_SKUS, LIST_FIELDS, SEARCH_ID_FIELDS, SIGNED_IN_ONLY_SKUS, asObject, clientIp,
   isInstallId, isLatLng, isPlaceId, isPlatform, isHttpsUrl, isPlaceTypes, isQuery, isTimestamp, photoMediaUrl, safeEqual, searchCacheKey,
-  secondsToUtcMidnight, hmacHex, type Limits, type Route, type Sku,
+  secondsToUtcMidnight, hmacHex, geminiMaxMills, geminiPrice, geminiUsedMills, type GeminiSettings, type Limits, type Route, type Sku,
 } from './policy.ts'
 import {
   GEMINI_MAX_BODY_BYTES, buildAutocomplete, buildDetails, buildGemini, buildNearbySearch, buildRoutes, buildTextSearch, type BuildResult,
@@ -50,7 +50,7 @@ export interface Config {
   googleKey: string
   /** Gemini API key (GEMINI_API_KEY); /gemini answers 500 without it. */
   geminiKey?: string
-  gemini?: { models: string[]; maxOutputTokens: number }
+  gemini?: GeminiSettings
   /** The project's public keys (anon JWT and/or publishable key): any one is a valid `apikey`. */
   anonKeys: string[]
   bundleId: string
@@ -116,6 +116,38 @@ function json(body: unknown, status: number, headers: HeadersInit, cacheSeconds 
     status,
     headers: { ...headers, ...extra, 'Content-Type': 'application/json', 'Cache-Control': cacheSeconds ? `private, max-age=${cacheSeconds}` : 'no-store' },
   })
+}
+
+/** A reservation held for one call: which buckets, how much, and on which UTC day. */
+interface Held { keys: string[]; mills: number; day: string }
+
+/** The request body as text, or null once it passes `max` bytes (stops reading there). */
+async function readCapped(req: Request, max: number): Promise<string | null> {
+  if (!req.body) return ''
+  const reader = req.body.getReader()
+  const chunks: Uint8Array[] = []
+  let size = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      size += value.byteLength
+      if (size > max) {
+        await reader.cancel().catch(() => {})
+        return null
+      }
+      chunks.push(value)
+    }
+  } catch {
+    return ''
+  }
+  const all = new Uint8Array(size)
+  let at = 0
+  for (const c of chunks) {
+    all.set(c, at)
+    at += c.byteLength
+  }
+  return new TextDecoder().decode(all)
 }
 
 class Refused extends Error {
@@ -202,20 +234,21 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
       return list
     }
 
-    /** Reserves one billed call's cost right before it's made. Fails closed. */
-    const reserve = async (sku: Sku): Promise<{ day: string; keys: string[] }> => {
+    /** Reserves one billed call's cost (`mills`, by default the SKU's list price) right before it's
+     *  made. Fails closed. */
+    const reserve = async (sku: Sku, mills: number = COST_MILLS[sku]): Promise<Held> => {
       requirePin()
       const buckets = bucketsFor(sku)
       let r: Reservation
       try {
-        r = await store!.reserve(buckets, COST_MILLS[sku], config.limits.dailyBudgetMills)
+        r = await store!.reserve(buckets, mills, config.limits.dailyBudgetMills)
       } catch (e) {
         console.error('google daily reserve failed', (e as Error).message)
         throw new Refused(unavailable())
       }
       // Sent once a day (Postgres keeps the flag): hook a log alert to it.
       if (r.verdict === 'half') console.warn(`GOOGLE_SPEND_ALERT: today's Google spend passed 50% of $${config.limits.dailyBudgetMills / 1000}`)
-      if (r.verdict === 'ok' || r.verdict === 'half') return { day: r.day, keys: buckets.map((b) => b.key) }
+      if (r.verdict === 'ok' || r.verdict === 'half') return { day: r.day, keys: buckets.map((b) => b.key), mills }
       throw overBudget(buckets[r.over ?? 0]?.kind ?? 'global')
     }
 
@@ -250,8 +283,12 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
 
     /** One Google call. `sku` is what it bills; null for the free id-only search. Upstream hosts
      *  are fixed by the callers (never taken from a request). */
-    const google = async (target: string, init: RequestInit & { fieldMask?: string }, sku: Sku | null, api: 'maps' | 'gemini' = 'maps'): Promise<Response> => {
-      const held = sku ? await reserve(sku) : null
+    const google = async (target: string, init: RequestInit & { fieldMask?: string; mills?: number }, sku: Sku | null, api: 'maps' | 'gemini' = 'maps'): Promise<Response> => {
+      return (await googleHeld(target, init, sku, api)).res
+    }
+    /** As `google`, also returning what it reserved (null when nothing, or after a refund). */
+    const googleHeld = async (target: string, init: RequestInit & { fieldMask?: string; mills?: number }, sku: Sku | null, api: 'maps' | 'gemini' = 'maps'): Promise<{ res: Response; held: Held | null }> => {
+      const held = sku ? await reserve(sku, init.mills) : null
       const headers: Record<string, string> = api === 'gemini'
         ? { 'x-goog-api-key': config.geminiKey ?? '', 'Content-Type': 'application/json' }
         : { 'X-Goog-Api-Key': config.googleKey, 'X-Ios-Bundle-Identifier': config.bundleId, 'Content-Type': 'application/json' }
@@ -261,10 +298,13 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
       // it before the connection dropped.
       // A Google call that hangs is given up after 10 s (Gemini: 30 s); like any call without an
       // answer, it keeps its reservation.
-      const { fieldMask: _mask, ...rest } = init
+      const { fieldMask: _mask, mills: _mills, ...rest } = init
       const res = await fetchImpl(target, { ...rest, headers, redirect: 'manual', signal: AbortSignal.timeout(api === 'gemini' ? 30_000 : 10_000) })
-      if (sku && held && !res.ok) await store!.release(held.keys, COST_MILLS[sku], held.day)
-      return res
+      if (held && !res.ok) {
+        await store!.release(held.keys, held.mills, held.day)
+        return { res, held: null }
+      }
+      return { res, held }
     }
 
     if (route) {
@@ -279,21 +319,6 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
       if (install !== null && !isInstallId(install)) return json({ error: 'x-kova-install must be a lower-case UUID' }, 400, h)
       const platform = req.headers.get('x-kova-platform')
       if (platform !== null && !isPlatform(platform)) return json({ error: 'x-kova-platform must be ios, android or web' }, 400, h)
-
-      // The caller's session: a user access token, or the public key / nothing for anonymous.
-      const bearer = /^Bearer\s+(\S+)$/i.exec(req.headers.get('authorization') ?? '')?.[1]
-      if (bearer && !anonKeys.reduce((ok, k) => safeEqual(bearer, k) || ok, false)) {
-        let user: VerifiedUser | null
-        try {
-          user = verifyUser ? await verifyUser(bearer) : null
-        } catch (e) {
-          console.error('google: session check failed', (e as Error).message)
-          return unavailable()
-        }
-        if (!user) return json({ error: 'invalid session' }, 401, h)
-        if (!user.anonymous && user.id) userHash = await hmacHex(config.ipKey, `kova-google-user:${user.id}`)
-      }
-      if (install) installHash = await hmacHex(config.ipKey, `kova-google-install:${install}`)
 
       try {
         const { ip, source } = clientIp(req.headers, config.ipHeader)
@@ -317,9 +342,31 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
         // For the rollout check (scripts/check-ip-header.sh): every reply says which header set the
         // caller's bucket, and gives a short one-way tag of that bucket. Neither reveals an address.
         Object.assign(h, { 'X-Kova-Ip-Source': source, 'X-Kova-Ip-Bucket': ipHash.slice(0, 12) })
+        // The IP's minute limit comes first, so a flood of made-up tokens can't each cost an Auth lookup.
         if (!(await store.takeMinute(`ip:${ipHash}`, config.limits.perIpPerMinute))) {
           return json({ error: 'Too many requests. Try again in a minute.' }, 429, h, 0, { 'Retry-After': '60' })
         }
+      } catch (e) {
+        console.error('google rate limit failed', (e as Error).message)
+        return unavailable()
+      }
+
+      // The caller's session: a user access token, or the public key / nothing for anonymous.
+      const bearer = /^Bearer\s+(\S+)$/i.exec(req.headers.get('authorization') ?? '')?.[1]
+      if (bearer && !anonKeys.reduce((ok, k) => safeEqual(bearer, k) || ok, false)) {
+        let user: VerifiedUser | null
+        try {
+          user = verifyUser ? await verifyUser(bearer) : null
+        } catch (e) {
+          console.error('google: session check failed', (e as Error).message)
+          return unavailable()
+        }
+        if (!user) return json({ error: 'invalid session' }, 401, h)
+        if (!user.anonymous && user.id) userHash = await hmacHex(config.ipKey, `kova-google-user:${user.id}`)
+      }
+      if (install) installHash = await hmacHex(config.ipKey, `kova-google-install:${install}`)
+
+      try {
         if (userHash && !(await store.takeMinute(`user:${userHash}`, config.limits.perUserPerMinute))) {
           return json({ error: 'Too many requests. Try again in a minute.' }, 429, h, 0, { 'Retry-After': '60' })
         }
@@ -334,8 +381,8 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
     if (route && req.method === 'POST') {
       const max = route === 'gemini' ? GEMINI_MAX_BODY_BYTES : MAX_BODY_BYTES
       if (Number(req.headers.get('content-length') ?? 0) > max) return json({ error: 'request body too large' }, 413, h)
-      const text = await req.text().catch(() => '')
-      if (new TextEncoder().encode(text).length > max) return json({ error: 'request body too large' }, 413, h)
+      const text = await readCapped(req, max)
+      if (text === null) return json({ error: 'request body too large' }, 413, h)
       try {
         body = asObject(JSON.parse(text))
       } catch {
@@ -496,6 +543,21 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
         if (built.api === 'gemini' && !config.geminiKey) return json({ error: 'GEMINI_API_KEY not configured' }, 500, h)
         // The free id-only search still stops once this caller's budgets are used up.
         if (!built.sku) await ensureFits('textPro', 1)
+        if (built.api === 'gemini') {
+          // Reserve the most this request could cost at this model's prices (every body byte as an
+          // input token, the output cap plus thinking at the output price), then give back what the
+          // reply's usage shows wasn't spent.
+          const price = geminiPrice(config.gemini, String(b.model))
+          if (!price) return json({ error: 'model not allowed' }, 400, h)
+          const maxMills = geminiMaxMills(price, new TextEncoder().encode(built.body!).length, built.maxOutputTokens ?? 1024, config.gemini?.maxThinkingTokens ?? 8192)
+          const { res: r, held } = await googleHeld(built.target, { method: built.method, body: built.body, mills: maxMills }, built.sku, built.api)
+          const data = await replyBody(r)
+          if (held) {
+            const used = geminiUsedMills(price, data.usageMetadata)
+            if (used !== null && used < held.mills) await store!.release(held.keys, held.mills - used, held.day)
+          }
+          return json(data, r.status, h)
+        }
         const r = await google(built.target, { method: built.method, body: built.body, fieldMask: built.fieldMask }, built.sku, built.api)
         return json(await replyBody(r, built.list), r.status, h)
       }

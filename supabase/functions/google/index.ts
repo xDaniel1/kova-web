@@ -29,8 +29,9 @@
 // The handling itself is in handler.ts; this file wires it to Deno, Postgres and fetch.
 
 import { createClient } from 'npm:@supabase/supabase-js@2.49.0'
-import { createHandler, type Store, type VerifiedUser } from './handler.ts'
-import { allowedOrigins, geminiFrom, limitsFrom, sha256 } from './policy.ts'
+import { createVerifier } from './auth.ts'
+import { createHandler, type Store } from './handler.ts'
+import { allowedOrigins, geminiFrom, limitsFrom } from './policy.ts'
 import { DEFAULT_GEMINI_MODELS } from './requests.ts'
 
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL') ?? ''
@@ -83,35 +84,19 @@ function postgresStore(): Store | null {
   }
 }
 
-// Signed-in callers: their access token is checked with Supabase Auth (getUser), and the answer is
-// kept for a minute (keyed by a hash of the token) so a burst of calls costs one check.
-const sessions = new Map<string, { at: number; user: VerifiedUser | null }>()
-async function verifyUser(token: string): Promise<VerifiedUser | null> {
-  // A public anon JWT (role "anon", no user) is anonymous. Trusting the unverified payload here is
-  // safe: claiming to be anonymous only ever lowers what a caller may do.
-  try {
-    const payload = JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')))
-    if (payload?.role === 'anon' && !payload?.sub) return { id: '', anonymous: true }
-  } catch {
-    // not a JWT: Auth decides below
-  }
-  if (!SUPABASE_URL || !SERVICE_KEY) throw new Error('auth not configured')
-  const key = await sha256(token)
-  const hit = sessions.get(key)
-  if (hit && Date.now() - hit.at < 60_000) return hit.user
-  const auth = createClient(SUPABASE_URL, SERVICE_KEY, { auth: { persistSession: false, autoRefreshToken: false } }).auth
-  const { data, error } = await auth.getUser(token)
-  if (error) {
-    // 401/403 (and 400 for a malformed token) mean the token is no good; anything else is Auth
-    // being unreachable, which fails closed in the handler.
-    const status = (error as { status?: number }).status ?? 0
-    if (status < 400 || status >= 500) throw new Error(`auth: ${error.message}`)
-  }
-  const user = data?.user ? { id: data.user.id, anonymous: data.user.is_anonymous === true } : null
-  if (sessions.size > 5000) sessions.clear()
-  sessions.set(key, { at: Date.now(), user })
-  return user
-}
+// Signed-in callers: their access token is checked with Supabase Auth (getUser), cached briefly
+// and never past the token's expiry (auth.ts).
+const authClient = SUPABASE_URL && SERVICE_KEY
+  ? createClient(SUPABASE_URL, SERVICE_KEY, { auth: { persistSession: false, autoRefreshToken: false } }).auth
+  : null
+const verifyUser = createVerifier({
+  async getUser(token) {
+    if (!authClient) return { user: null, errorStatus: 503, errorMessage: 'auth not configured' }
+    const { data, error } = await authClient.getUser(token)
+    if (error) return { user: null, errorStatus: (error as { status?: number }).status ?? 0, errorMessage: error.message }
+    return { user: data.user ? { id: data.user.id, is_anonymous: data.user.is_anonymous } : null, errorStatus: data.user ? 0 : 401 }
+  },
+})
 
 const env = (n: string) => Deno.env.get(n)
 

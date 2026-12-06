@@ -17,6 +17,8 @@ export interface Built {
   api: 'maps' | 'gemini'
   /** Shape check for a successful reply. */
   list?: 'places' | 'routes'
+  /** Gemini: the output cap sent upstream. */
+  maxOutputTokens?: number
 }
 export interface Invalid { ok: false; error: string }
 export type BuildResult = Built | Invalid
@@ -318,7 +320,7 @@ export function buildRoutes(b: Record<string, unknown>): BuildResult {
     if (!Array.isArray(e) || e.length > 1 || !e.every((x) => x === 'TRAFFIC_ON_POLYLINE')) return bad('extraComputations: only TRAFFIC_ON_POLYLINE')
     if (e.length) {
       out.extraComputations = e
-      tier = Math.max(tier, 1)
+      tier = 2 // traffic on polyline: priced as Enterprise (the higher where uncertain)
     }
   }
   if (b.routeModifiers !== undefined) {
@@ -350,6 +352,8 @@ export function buildRoutes(b: Record<string, unknown>): BuildResult {
     }
     out.transitPreferences = tp
   }
+  // Transit routes carry transit details, which Google may bill above Essentials: reserve Pro.
+  if (mode === 'TRANSIT') tier = Math.max(tier, 1)
   const sku = (['routesEssentials', 'routesPro', 'routesEnterprise'] as const)[tier]
   return { ok: true, target: 'https://routes.googleapis.com/directions/v2:computeRoutes', method: 'POST', body: JSON.stringify(out), fieldMask: mask.join(','), sku, api: 'maps', list: 'routes' }
 }
@@ -464,5 +468,6 @@ export function buildGemini(b: Record<string, unknown>, models: readonly string[
     body: JSON.stringify(out),
     sku: 'gemini',
     api: 'gemini',
+    maxOutputTokens: gen.maxOutputTokens as number,
   }
 }

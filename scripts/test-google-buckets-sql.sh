@@ -16,7 +16,7 @@ pg_ctl -D "$DIR/db" -o "-p $PORT -c listen_addresses=127.0.0.1 -c unix_socket_di
 P() { psql -h 127.0.0.1 -p "$PORT" -U postgres -v ON_ERROR_STOP=1 -qAt "$@"; }
 fail() { echo "FAIL: $*"; exit 1; }
 check() { [ "$2" = "$3" ] || fail "$1: expected '$3', got '$2'"; echo "ok - $1"; }
-H() { printf '%s' "$1" | shasum -a 256 | cut -c1-64; } # a 64-hex id, like the function's HMACs
+H() { printf '%s' "$1" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64; } # a 64-hex id, like the function's HMACs
 IP1="ip:$(H a)"; IP2="ip:$(H b)"; U1="user:$(H u1)"; I1="install:$(H i1)"; X1="anonx:$(H a)"
 keys() { local IFS=,; echo "array['$(echo "$*" | sed "s/,/','/g")']"; }
 # google_reserve verdict without the day
@@ -25,7 +25,12 @@ spend() { P -c "select coalesce((select count from google_counters where bucket 
 
 P -c "create role anon; create role authenticated; create role service_role bypassrls; grant usage on schema public to service_role, anon, authenticated;"
 P -f "$BASE" >/dev/null
+# Spend counted by the previous version today must carry over.
+TODAY0="$(P -c "select to_char(now() at time zone 'utc', 'YYYYMMDD');")"
+P -c "insert into google_counters (bucket, count, expires_at, alerted) values ('day:$TODAY0', 600, now() + interval '1 day', true), ('ipday:$(H a):$TODAY0', 250, now() + interval '1 day', false);"
 P -f "$BUCKETS" >/dev/null
+check "today's spend carries over from the old counters" "$(P -c "select string_agg(bucket || '=' || count || '/' || alerted, ',' order by bucket) from google_counters where bucket like 'spend:%';")" "spend:global:$TODAY0=600/true,spend:ip:$(H a):$TODAY0=250/false"
+P -c "delete from google_counters;"
 P -f "$BUCKETS" >/dev/null 2>&1 || fail "bucket migration is not re-runnable"
 echo "ok - bucket migration applies twice"
 TODAY="$(P -c "select to_char(now() at time zone 'utc', 'YYYYMMDD');")"
@@ -39,11 +44,13 @@ check "a reservation reports its UTC day" "$(P -c "select google_reserve($(keys 
 check "  ...and is counted in every bucket" "$(spend global),$(spend "$IP1")" "10,10"
 P -c "delete from google_counters where bucket like 'spend:%';"
 
-# Order: global, anon, ip, user/install, anonx (the handler's order). Budgets: 100, 60, 50, 40.
-B="$(keys global anon "$IP1" "$X1"), array[100,60,50,40]"
+# Order: global, anon, ip, user/install, anonx (the handler order). Budgets: 100, 60, 100, 40.
+B="$(keys global anon "$IP1" "$X1"), array[100,60,100,40]"
 check "the smallest bucket refuses first and names its position (anonx = 4)" \
   "$(P -c "select concat_ws(',', $(R "$B, 20, 100"), $(R "$B, 20, 100"), $(R "$B, 20, 100"));")" "ok,ok,over4"
 check "  ...and a refused call reserves nothing anywhere" "$(spend global),$(spend anon),$(spend "$IP1"),$(spend "$X1")" "40,40,40,40"
+check "a refused call with a fresh install id creates no counter row" \
+  "$(P -c "select google_reserve(array['global','install:$(H fresh)'], array[40,100], 1, 1000) like 'over1:%', (select count(*) from google_counters where bucket like 'spend:install:%');")" "t|0"
 check "another network's anonx bucket is separate" "$(P -c "select $(R "$(keys global anon "$IP2" "anonx:$(H b)"), array[100,60,50,40], 20, 1000");")" "ok"
 check "the anonymous share stops anonymous callers (anon = 2)" "$(P -c "select $(R "$(keys global anon "ip:$(H c)"), array[100,60,50], 10, 1000");")" "over2"
 check "  ...while a signed-in caller (no anon bucket) still fits" "$(P -c "select $(R "$(keys global "ip:$(H c)" "$U1"), array[100,50,40], 10, 1000");")" "ok"
@@ -100,7 +107,7 @@ alter table public.client_errors enable row level security;
 create policy "Anyone can file an error report" on public.client_errors for insert to anon, authenticated
     with check (length(message) <= 2000 and (stack is null or length(stack) <= 8000));
 grant insert on public.client_errors to anon, authenticated;
-insert into public.client_errors (app, message) values ('legacy-app', repeat('x', 3000));
+insert into public.client_errors (app, message, user_id) values ('legacy-app', repeat('x', 3000), '22222222-2222-2222-2222-222222222222');
 SQL
 P -f "$ERRORS" >/dev/null
 P -f "$ERRORS" >/dev/null 2>&1 || fail "client_errors migration is not re-runnable"
@@ -120,5 +127,8 @@ ins anon "" "app, message, url" "'web', 'x', repeat('u', 2049)" && fail "a long 
 ins anon "" "app, message, user_agent" "'web', 'x', repeat('a', 513)" && fail "a long user agent was accepted"
 ins anon "" "app, message, created_at" "'web', 'x', '2000-01-01'" && fail "a caller set created_at"
 P -c "$(AS anon '') select count(*) from public.client_errors;" >/dev/null 2>&1 && fail "anon can read reports"
+check "old rows were brought within the limits" "$(P -c "select app || ':' || length(message) from public.client_errors where user_id = '22222222-2222-2222-2222-222222222222';")" "other:2000"
+P -c "delete from auth.users where id = '22222222-2222-2222-2222-222222222222';" >/dev/null || fail "deleting a user who filed an old report failed"
+echo "ok - deleting a user who filed an old (normalized) report works"
 echo "ok - other ids, unknown apps, oversize text, extra columns and reads are refused"
 echo "all bucket and client_errors checks passed"

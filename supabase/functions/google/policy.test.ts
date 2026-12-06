@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   CACHE_TTL_SECONDS, DEFAULT_ORIGINS, DETAIL_FIELDS, LIST_FIELDS, SEARCH_ID_FIELDS, allowedOrigins, clientIp,
-  geminiFrom, hasEnterpriseFields, ipBucket, isInstallId, isPlaceId, isPlatform, isTimestamp, limitsFrom, safeEqual, searchCacheKey,
+  DEFAULT_GEMINI_PRICE, UNLISTED_GEMINI_PRICE, geminiFrom, geminiMaxMills, geminiUsedMills, hasEnterpriseFields, ipBucket, isInstallId, isPlaceId, isPlatform, isTimestamp, limitsFrom, safeEqual, searchCacheKey,
   secondsToUtcMidnight,
 } from './policy'
 
@@ -64,8 +64,21 @@ describe('secrets and client headers', () => {
   })
   it('Gemini settings: allowlist from GEMINI_MODELS, output capped', () => {
     const env = (vars: Record<string, string>) => (n: string) => vars[n]
-    expect(geminiFrom(env({}), ['m-1'])).toEqual({ models: ['m-1'], maxOutputTokens: 1024 })
-    expect(geminiFrom(env({ GEMINI_MODELS: 'a-1, b-2 ,Bad Model', GEMINI_MAX_OUTPUT_TOKENS: '99999' }), ['m-1'])).toEqual({ models: ['a-1', 'b-2'], maxOutputTokens: 8192 })
+    expect(geminiFrom(env({}), ['m-1'])).toEqual({ models: ['m-1'], maxOutputTokens: 1024, maxThinkingTokens: 8192, prices: { 'm-1': DEFAULT_GEMINI_PRICE } })
+    const g = geminiFrom(env({ GEMINI_MODELS: 'a-1, m-1 ,Bad Model', GEMINI_MAX_OUTPUT_TOKENS: '99999', GEMINI_PRICES: 'a-1=0.3:2.5,junk' }), ['m-1'])
+    expect(g.models).toEqual(['a-1', 'm-1'])
+    expect(g.maxOutputTokens).toBe(8192)
+    expect(g.prices).toEqual({ 'a-1': { inPerM: 0.3, outPerM: 2.5 }, 'm-1': DEFAULT_GEMINI_PRICE })
+    // An allowed model with no listed price is priced like a large model, never for free.
+    expect(geminiFrom(env({ GEMINI_MODELS: 'other-9' }), ['m-1']).prices['other-9']).toEqual(UNLISTED_GEMINI_PRICE)
+  })
+  it('Gemini reservations bound the cost from above; usage gives the real cost', () => {
+    const price = { inPerM: 0.5, outPerM: 3 }
+    expect(geminiMaxMills(price, 10_000, 1024, 8192)).toBe(Math.ceil((10_000 * 0.5 + 9216 * 3) / 1e6 * 1000))
+    expect(geminiMaxMills({ inPerM: 1000, outPerM: 1000 }, 1e6, 8192, 8192)).toBe(1000) // capped for the SQL range
+    expect(geminiUsedMills(price, { promptTokenCount: 2000, candidatesTokenCount: 100, thoughtsTokenCount: 900 })).toBe(Math.ceil((2000 * 0.5 + 1000 * 3) / 1e6 * 1000))
+    expect(geminiUsedMills(price, undefined)).toBeNull()
+    expect(geminiUsedMills(price, { candidatesTokenCount: 5 })).toBeNull()
   })
 })
 

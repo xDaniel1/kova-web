@@ -59,7 +59,7 @@ export const COST_MILLS = {
   photo: 7, // Place Details Photos
   list: 32, // Text Search Pro
   nearby: 32, // Nearby Search Pro
-  transit: 5, // Routes: Compute Routes Essentials
+  transit: 10, // Routes: Compute Routes with transit details, priced as Pro (the higher of the two)
   // Mobile routes (requests.ts): priced by the field mask or options asked for.
   autocomplete: 3, // Autocomplete Requests (per request; sessions that end in Details are cheaper)
   detailsEssentials: 5,
@@ -73,10 +73,10 @@ export const COST_MILLS = {
   nearbyEnterprise: 35,
   nearbyAtmosphere: 40,
   routesEssentials: 5,
-  routesPro: 10, // traffic-aware, route modifiers, traffic on polyline
-  routesEnterprise: 15, // TRAFFIC_AWARE_OPTIMAL
-  // Gemini Flash generateContent, at most ~16k input + 1,024 output tokens (the body cap and the
-  // output clamp), rounded up.
+  routesPro: 10, // traffic-aware, route modifiers, transit (transit details)
+  routesEnterprise: 15, // TRAFFIC_AWARE_OPTIMAL, traffic on polyline
+  // Gemini: a nominal floor only. Each call reserves its own upper bound from the model's prices
+  // and the request's size (geminiMaxMills), and gives back the unused part from the reply's usage.
   gemini: 10,
 } as const
 export type Sku = keyof typeof COST_MILLS
@@ -138,11 +138,65 @@ export function limitsFrom(env: (name: string) => string | undefined): Limits {
   }
 }
 
-/** Gemini settings: the model allowlist (GEMINI_MODELS, comma-separated) and the output cap. */
-export function geminiFrom(env: (name: string) => string | undefined, defaults: readonly string[]): { models: string[]; maxOutputTokens: number } {
+/** Per-model Gemini prices, US dollars per million tokens (thinking tokens bill as output). */
+export interface GeminiPrice { inPerM: number; outPerM: number }
+export interface GeminiSettings {
+  models: string[]
+  maxOutputTokens: number
+  /** Thinking tokens assumed on top of the output cap when reserving (they bill as output). */
+  maxThinkingTokens: number
+  prices: Record<string, GeminiPrice>
+}
+
+/** Above every Flash model's list price, so a reservation errs high. */
+export const DEFAULT_GEMINI_PRICE: GeminiPrice = { inPerM: 0.5, outPerM: 3 }
+/** For a model on the allowlist that has no listed price: priced like a large model. */
+export const UNLISTED_GEMINI_PRICE: GeminiPrice = { inPerM: 2.5, outPerM: 15 }
+
+/**
+ * Gemini settings: the model allowlist (GEMINI_MODELS, comma-separated), the output cap, the
+ * thinking allowance, and prices (GEMINI_PRICES, "model=in:out,…" in $ per million tokens). The
+ * default models are priced at DEFAULT_GEMINI_PRICE; any other model without a price at
+ * UNLISTED_GEMINI_PRICE.
+ */
+export function geminiFrom(env: (name: string) => string | undefined, defaults: readonly string[]): GeminiSettings {
   const listed = (env('GEMINI_MODELS') ?? '').split(',').map((s) => s.trim()).filter((s) => /^[a-z0-9.-]{1,64}$/.test(s))
+  const models = listed.length ? listed : [...defaults]
   const max = Math.floor(positive(env('GEMINI_MAX_OUTPUT_TOKENS'), 1024))
-  return { models: listed.length ? listed : [...defaults], maxOutputTokens: Math.min(max, 8192) }
+  const thinking = Math.floor(positive(env('GEMINI_MAX_THINKING_TOKENS'), 8192))
+  const given: Record<string, GeminiPrice> = {}
+  for (const entry of (env('GEMINI_PRICES') ?? '').split(',')) {
+    const m = /^\s*([a-z0-9.-]{1,64})=(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)\s*$/.exec(entry)
+    if (m && Number(m[2]) > 0 && Number(m[3]) > 0) given[m[1]] = { inPerM: Number(m[2]), outPerM: Number(m[3]) }
+  }
+  const prices: Record<string, GeminiPrice> = {}
+  for (const model of models) prices[model] = given[model] ?? (defaults.includes(model) ? DEFAULT_GEMINI_PRICE : UNLISTED_GEMINI_PRICE)
+  return { models, maxOutputTokens: Math.min(max, 8192), maxThinkingTokens: Math.min(thinking, 32_768), prices }
+}
+
+/** The price of an allowed model, or null. */
+export function geminiPrice(settings: GeminiSettings | undefined, model: string): GeminiPrice | null {
+  return settings && settings.models.includes(model) ? settings.prices[model] ?? UNLISTED_GEMINI_PRICE : null
+}
+
+const toMills = (usd: number) => Math.ceil(usd * 1000)
+
+/** The most a request can cost: every body byte as an input token (a token is at least a byte),
+ *  plus the output cap and the thinking allowance at the output price. 1–1000 mills. */
+export function geminiMaxMills(price: GeminiPrice, bodyBytes: number, maxOutputTokens: number, maxThinkingTokens: number): number {
+  const usd = (bodyBytes * price.inPerM + (maxOutputTokens + maxThinkingTokens) * price.outPerM) / 1e6
+  return Math.min(1000, Math.max(1, toMills(usd)))
+}
+
+/** What a reply's usageMetadata says the call cost, or null when it doesn't say. */
+export function geminiUsedMills(price: GeminiPrice, usage: unknown): number | null {
+  const u = asObject(usage)
+  if (!u) return null
+  const n = (k: string) => (Number.isFinite(u[k]) && (u[k] as number) >= 0 ? (u[k] as number) : 0)
+  if (!Number.isFinite(u.promptTokenCount)) return null
+  const input = n('promptTokenCount') + n('toolUsePromptTokenCount')
+  const output = n('candidatesTokenCount') + n('thoughtsTokenCount')
+  return Math.max(1, toMills((input * price.inPerM + output * price.outPerM) / 1e6))
 }
 
 /** Compares two secrets in time that doesn't depend on where they first differ. */

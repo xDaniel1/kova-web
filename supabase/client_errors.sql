@@ -3,7 +3,7 @@
 -- Browser and app error reports. Insert-only for everyone, as themselves; only admins (is_admin()) read.
 create table if not exists public.client_errors (
     id bigint generated always as identity primary key,
-    app text not null default 'web' check (app in ('web', 'ios', 'android', 'tower')),
+    app text not null default 'web' check (app in ('web', 'ios', 'android', 'tower', 'other')), -- 'other': rows from before the check
     message text not null,
     stack text,
     url text,

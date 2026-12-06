@@ -1,11 +1,23 @@
 -- client_errors: caps on every text column, a fixed set of apps, and no reports filed in someone
 -- else's name. NOT applied automatically (the table was created by hand; see supabase/client_errors.sql).
 --
--- Constraints are added NOT VALID so rows filed before this aren't checked; every new row is.
+-- Rows filed before this are brought within the limits first (text trimmed, unknown apps kept as
+-- 'other'), so the constraints are fully validated: a NOT VALID check would still fire when an old
+-- row is updated, e.g. by the user_id foreign key's ON DELETE SET NULL, and block deleting a user.
+
+update public.client_errors set
+    app = case when app in ('web', 'ios', 'android', 'tower') then app else 'other' end,
+    message = left(coalesce(nullif(message, ''), '(empty)'), 2000),
+    stack = left(stack, 8000),
+    url = left(url, 2048),
+    user_agent = left(user_agent, 512)
+where app not in ('web', 'ios', 'android', 'tower') or message = '' or length(message) > 2000
+   or length(stack) > 8000 or length(url) > 2048 or length(user_agent) > 512;
 
 alter table public.client_errors drop constraint if exists client_errors_app_check;
+-- 'other' is for rows filed before the check; the insert policy below admits only the four apps.
 alter table public.client_errors add constraint client_errors_app_check
-    check (app in ('web', 'ios', 'android', 'tower')) not valid;
+    check (app in ('web', 'ios', 'android', 'tower', 'other'));
 
 alter table public.client_errors drop constraint if exists client_errors_lengths_check;
 alter table public.client_errors add constraint client_errors_lengths_check check (
@@ -13,7 +25,7 @@ alter table public.client_errors add constraint client_errors_lengths_check chec
     and (stack is null or length(stack) <= 8000)
     and (url is null or length(url) <= 2048)
     and (user_agent is null or length(user_agent) <= 512)
-) not valid;
+);
 
 -- Anyone may file a report, but only as themselves: anonymous callers with no user, signed-in
 -- users with no user or their own id. The table's defaults (id, created_at) can't be set by callers.

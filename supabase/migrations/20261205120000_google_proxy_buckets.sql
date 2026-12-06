@@ -33,6 +33,21 @@ begin
 end;
 $$;
 
+-- Read-only: the 1-based position of the first bucket p_mills more would pass today, or 0 when
+-- all fit. Reserves nothing and takes no locks.
+create or replace function public.google_fits(p_keys text[], p_budgets integer[], p_mills integer)
+returns integer
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+    select coalesce(min(t.i), 0)::integer
+    from unnest(p_keys, p_budgets) with ordinality as t(k, b, i)
+    where coalesce((select c.count from public.google_counters c
+                    where c.bucket = 'spend:' || t.k || ':' || to_char(now() at time zone 'utc', 'YYYYMMDD')), 0) + p_mills > t.b;
+$$;
+
 -- Reserves p_mills (thousandths of a dollar, Google list price) of today's (UTC) spend in every
 -- bucket, or in none. Returns '<verdict>:<YYYYMMDD>': 'ok'; 'half' for the first reservation of
 -- the day that takes the global bucket past half of p_alert_budget; or 'over<n>' with nothing
@@ -50,6 +65,7 @@ declare
     v_day text := to_char(v_now at time zone 'utc', 'YYYYMMDD');
     v_expires timestamptz := (date_trunc('day', v_now at time zone 'utc') + interval '2 days') at time zone 'utc';
     v_done text[] := '{}';
+    v_over integer;
     r record;
 begin
     if p_mills is null or p_mills <= 0 or p_mills > 1000
@@ -59,6 +75,14 @@ begin
        or exists (select 1 from unnest(p_keys) k where k !~ '^(global|anon|(ip|user|install|anonx):[0-9a-f]{64})$')
        or exists (select 1 from unnest(p_budgets) b where b is null or b < 0) then
         raise exception 'bad buckets';
+    end if;
+
+    -- A read-only check first: a call that can't fit creates no rows (so refused calls, e.g. with
+    -- a fresh install id each time, can't grow the table). The conditional updates below still
+    -- decide under concurrency.
+    v_over := public.google_fits(p_keys, p_budgets, p_mills);
+    if v_over > 0 then
+        return 'over' || v_over || ':' || v_day;
     end if;
 
     insert into public.google_counters (bucket, count, expires_at)
@@ -111,20 +135,19 @@ begin
 end;
 $$;
 
--- Read-only: the 1-based position of the first bucket p_mills more would pass today, or 0 when
--- all fit. Reserves nothing and takes no locks.
-create or replace function public.google_fits(p_keys text[], p_budgets integer[], p_mills integer)
-returns integer
-language sql
-stable
-security definer
-set search_path = ''
-as $$
-    select coalesce(min(t.i), 0)::integer
-    from unnest(p_keys, p_budgets) with ordinality as t(k, b, i)
-    where coalesce((select c.count from public.google_counters c
-                    where c.bucket = 'spend:' || t.k || ':' || to_char(now() at time zone 'utc', 'YYYYMMDD')), 0) + p_mills > t.b;
-$$;
+
+-- Carry today's spend over from the counters the previous function version used ('day:' and
+-- 'ipday:<ip hash>:' rows; the IP hashes are the same HMACs), so switching versions mid-day doesn't
+-- reopen spent budget. Re-running keeps the larger of the two counts.
+insert into public.google_counters (bucket, count, expires_at, alerted)
+select 'spend:global:' || substr(bucket, 5), count, expires_at, alerted
+from public.google_counters where bucket ~ '^day:[0-9]{8}$'
+on conflict (bucket) do update set count = greatest(public.google_counters.count, excluded.count),
+    alerted = public.google_counters.alerted or excluded.alerted;
+insert into public.google_counters (bucket, count, expires_at)
+select 'spend:ip:' || substr(bucket, 7), count, expires_at
+from public.google_counters where bucket ~ '^ipday:[0-9a-f]{64}:[0-9]{8}$'
+on conflict (bucket) do update set count = greatest(public.google_counters.count, excluded.count);
 
 revoke all on function public.google_take_minute(text, integer) from public, anon, authenticated;
 revoke all on function public.google_reserve(text[], integer[], integer, integer) from public, anon, authenticated;
