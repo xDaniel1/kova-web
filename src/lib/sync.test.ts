@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
-  LEGACY_KEY, QUARANTINE_KEY, clearImportable, clearPending, forgetUser, importable, loadLocal, loadPending, localKey, mergeImport,
-  quarantineLegacy, reconcile, saveLocal, savePending, type Snapshot,
+  LEGACY_KEY, QUARANTINE_KEY, claimLegacy, clearImportable, clearPending, commitTo, discardQuarantine, forgetUser, importable, loadLocal, loadPending,
+  localKey, mergeImport, quarantined, reconcile, saveLocal, savePending, verifyQuarantine, visibleSnapshot, type Snapshot,
 } from './sync'
 import { tidiedAuthURL } from './supabase'
 
@@ -75,30 +75,72 @@ describe('pending writes', () => {
 })
 
 describe('the old shared key', () => {
-  it('is quarantined, never read as anyone’s copy, and offered only as an import', () => {
+  it('signed in when first seen: it becomes that account’s copy (the old app had synced it)', () => {
     storage.set(LEGACY_KEY, JSON.stringify(withFav('old')))
-    quarantineLegacy()
+    claimLegacy('user-a')
+    expect(storage.has(LEGACY_KEY)).toBe(false)
+    expect(loadLocal('user-a').favorites.map((f) => f.id)).toEqual(['old'])
+    expect(loadLocal(null).favorites).toEqual([])
+    expect(quarantined()).toBeNull()
+  })
+  it('signed out when first seen: quarantined, never shown, imported or offered except for removal', () => {
+    storage.set(LEGACY_KEY, JSON.stringify(withFav('old')))
+    claimLegacy(null)
     expect(storage.has(LEGACY_KEY)).toBe(false)
     expect(loadLocal(null).favorites).toEqual([])
     expect(loadLocal('user-a').favorites).toEqual([])
-    expect(importable()?.favorites.map((f) => f.id)).toEqual(['old'])
+    expect(importable()).toBeNull() // not part of the guest import
+    expect(quarantined()?.favorites.map((f) => f.id)).toEqual(['old'])
+    discardQuarantine()
+    expect(quarantined()).toBeNull()
+  })
+  it('an account that already has a copy doesn’t take the old key; it is quarantined', () => {
+    saveLocal('user-a', withFav('mine'))
+    storage.set(LEGACY_KEY, JSON.stringify(withFav('old')))
+    claimLegacy('user-a')
+    expect(loadLocal('user-a').favorites.map((f) => f.id)).toEqual(['mine'])
+    expect(quarantined()).not.toBeNull()
+  })
+  it('the quarantine is dropped once an account’s server copy already holds all of it', () => {
+    storage.set(QUARANTINE_KEY, JSON.stringify({ favorites: [fav('f1')], recents: [recent('r1', '2026-11-01T00:00:00Z')], updatedAt: '2026-11-01T00:00:00Z' }))
+    expect(verifyQuarantine({ favorites: [fav('f1')], recents: [], updatedAt: '2026-11-02T00:00:00Z' })).toBe(false)
+    expect(quarantined()).not.toBeNull()
+    expect(verifyQuarantine({ favorites: [fav('f1'), fav('f2')], recents: [recent('r1', '2026-11-01T00:00:00Z')], updatedAt: '2026-11-02T00:00:00Z' })).toBe(true)
+    expect(quarantined()).toBeNull()
   })
   it('an empty or broken old key is simply removed', () => {
     storage.set(LEGACY_KEY, 'garbage')
-    quarantineLegacy()
+    claimLegacy(null)
     expect(storage.has(LEGACY_KEY)).toBe(false)
     expect(storage.has(QUARANTINE_KEY)).toBe(false)
   })
 })
 
+describe('owner and places change together', () => {
+  it('while the new owner’s copy isn’t loaded, nothing shows — never the previous owner’s', () => {
+    const state = { owner: 'user-a', snap: withFav('a') }
+    expect(visibleSnapshot(state, 'user-a').favorites.map((f) => f.id)).toEqual(['a'])
+    expect(visibleSnapshot(state, 'user-b').favorites).toEqual([])
+    expect(visibleSnapshot(state, null).favorites).toEqual([])
+  })
+  it('a change made for an owner that is no longer current is dropped', () => {
+    const state = { owner: 'user-b', snap: withFav('b') }
+    expect(commitTo(state, 'user-a', () => ({ favorites: [] }), '2026-12-01T00:00:00Z')).toBe(state)
+    const next = commitTo(state, 'user-b', (s) => ({ favorites: [...s.favorites, fav('c', 45)] }), '2026-12-01T00:00:00Z')
+    expect(next.snap.favorites.map((f) => f.id)).toEqual(['b', 'c'])
+    expect(next.snap.updatedAt).toBe('2026-12-01T00:00:00Z')
+  })
+})
+
 describe('importing places saved while signed out', () => {
-  it('offers the guest copy and the quarantined key together, and nothing when both are empty', () => {
+  it('offers only the guest copy, and nothing when it is empty', () => {
     expect(importable()).toBeNull()
     saveLocal(null, withFav('guest', '2026-11-01T00:00:00Z', 40))
     storage.set(QUARANTINE_KEY, JSON.stringify(withFav('old', '2026-10-01T00:00:00Z', 42)))
-    expect(importable()?.favorites.map((f) => f.id).sort()).toEqual(['guest', 'old'])
+    expect(importable()?.favorites.map((f) => f.id)).toEqual(['guest'])
     clearImportable()
     expect(importable()).toBeNull()
+    expect(quarantined()).not.toBeNull() // the import never touches the quarantine
   })
   it('adds only places the account doesn’t have (by id or spot), keeps recents newest first', () => {
     const account: Snapshot = { favorites: [fav('a', 40, -73)], recents: [recent('r1', '2026-11-03T00:00:00Z')], updatedAt: '2026-11-03T00:00:00Z' }

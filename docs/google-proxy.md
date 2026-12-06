@@ -121,6 +121,10 @@ Shared shapes:
 
 ### `GET /places/photo?name=places/{id}/photos/{ref}&maxWidth=400|800|1600`
 
+- The web app loads photos with `<img>`, which can't send a user token, so web photos always
+  count as anonymous (they aren't expensive calls, but they do use the anonymous share). Mobile
+  clients should send their headers on photo requests too.
+
 - 302 to Google's short-lived image URL (follow the redirect; the image host needs no key).
 - `maxWidth` is clamped to 100–1600. Use a few fixed widths: each width is a separately billed photo.
 
@@ -164,6 +168,10 @@ Shared shapes:
 - `systemInstruction` is accepted as a synonym for `system_instruction`.
 - `model` must be on the allowlist (`GEMINI_MODELS`, default `gemini-3.8-flash`,
   `gemini-3.5-flash`, `gemini-3.1-flash-lite`). Anything else is a 400.
+- Each call reserves the most it could cost at that model's price (`GEMINI_PRICES`), counting every
+  body byte as an input token plus the output cap and a thinking allowance, then gets back what the
+  reply's `usageMetadata` shows wasn't spent. Keep requests small: a 100 KB body reserves about
+  $0.08 up front.
 - A `Part` is one of `{ "text" }`, `{ "functionCall": { "name", "args" } }` or
   `{ "functionResponse": { "name", "response" } }`, each optionally with `thoughtSignature`. No
   files, inline data, URLs, code execution or Google Search tools.
@@ -184,7 +192,7 @@ error. Each call must fit **every** bucket that applies to it, per UTC day:
 | Global, anonymous share | anonymous callers | global × (1 − `GOOGLE_SIGNED_IN_RESERVED_SHARE`), share default 0.4 |
 | Per IP (pinned header, IPv6 /64) | everyone | `GOOGLE_IP_DAILY_BUDGET_USD` = 3 |
 | Per user (JWT `sub`) | signed-in | `GOOGLE_USER_DAILY_BUDGET_USD` = 3 |
-| Per install (`x-kova-install`) | callers sending it | `GOOGLE_INSTALL_DAILY_BUDGET_USD` = 2 |
+| Per install (`x-kova-install`) | callers sending it | `GOOGLE_INSTALL_DAILY_BUDGET_USD` = 2 (honest-client cap: a caller can change its id; the IP and user budgets are the hard bounds) |
 | Anonymous expensive, per IP | anonymous, expensive calls | `GOOGLE_ANON_EXPENSIVE_DAILY_USD` = 1 |
 
 Plus per-minute request caps: `GOOGLE_IP_PER_MINUTE` (120) per IP and

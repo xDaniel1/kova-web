@@ -17,8 +17,7 @@ export interface Snapshot {
 /** Whose copy: a Supabase user id, or null for signed out. */
 export type Owner = string | null
 
-/** The key before copies were kept per account. Nobody's data can be told apart in it, so it is
- *  moved aside (quarantined) and only ever offered for an explicit import. */
+/** The key before copies were kept per account (see claimLegacy). */
 export const LEGACY_KEY = 'kova.snapshot.v1'
 export const QUARANTINE_KEY = 'kova.snapshot.v1.unowned'
 const GUEST_KEY = 'kova.snapshot.v2.guest'
@@ -60,17 +59,64 @@ function write(key: string, snapshot: Snapshot | null): void {
   }
 }
 
-/** Moves the old shared key aside, once. Call before reading anything. */
-export function quarantineLegacy(): void {
+/**
+ * Resolves the old shared key, once, when the session is first known.
+ * - Signed in then: the old app had already synced this copy with that account (it merged the
+ *   two and pushed), so it becomes that account's copy, unless the account already has one.
+ * - Otherwise nobody can tell whose places these are (a guest's, or an account that signed out on
+ *   this browser), so they are quarantined: never shown or imported, only offered for removal, and
+ *   dropped once an account's server copy is seen to contain them (verifyQuarantine).
+ */
+export function claimLegacy(owner: Owner): void {
   try {
     const raw = localStorage.getItem(LEGACY_KEY)
     if (raw === null) return
     const old = parse(raw)
-    if (old && hasContent(old) && !localStorage.getItem(QUARANTINE_KEY)) localStorage.setItem(QUARANTINE_KEY, JSON.stringify(old))
+    if (old && hasContent(old)) {
+      if (owner && !read(userKey(owner))) write(userKey(owner), old)
+      else if (!localStorage.getItem(QUARANTINE_KEY)) localStorage.setItem(QUARANTINE_KEY, JSON.stringify(old))
+    }
     localStorage.removeItem(LEGACY_KEY)
   } catch {
     // Storage blocked: nothing to move.
   }
+}
+
+/** The quarantined old copy, if any (for the "remove from this device" offer only). */
+export function quarantined(): Snapshot | null {
+  const q = read(QUARANTINE_KEY)
+  return hasContent(q) ? q : null
+}
+
+/** Drops the quarantined copy when `remote` (an account's server copy) already holds every place
+ *  in it: it was that account's synced data, so nothing is lost. True when dropped. */
+export function verifyQuarantine(remote: Snapshot | null): boolean {
+  const q = quarantined()
+  if (!q || !remote) return false
+  const has = (list: { id: string }[], id: string) => list.some((x) => x.id === id)
+  const covered = q.favorites.every((f) => has(remote.favorites, f.id)) && q.recents.every((r) => has(remote.recents, r.id))
+  if (covered) write(QUARANTINE_KEY, null)
+  return covered
+}
+
+export function discardQuarantine(): void {
+  write(QUARANTINE_KEY, null)
+}
+
+/** A snapshot together with whose it is, so the two always change together. */
+export interface OwnedSnapshot { owner: Owner; snap: Snapshot }
+
+const EMPTY: Snapshot = Object.freeze({ favorites: [], recents: [], updatedAt: new Date(0).toISOString() }) as Snapshot
+
+/** What to show for `owner`: their copy, or nothing while it is still another owner's. */
+export function visibleSnapshot(state: OwnedSnapshot, owner: Owner): Snapshot {
+  return state.owner === owner ? state.snap : EMPTY
+}
+
+/** Applies a change made by `who`; a change from an owner that is no longer current is dropped. */
+export function commitTo(state: OwnedSnapshot, who: Owner, update: (s: Snapshot) => Partial<Snapshot>, now: string): OwnedSnapshot {
+  if (state.owner !== who) return state
+  return { owner: who, snap: { ...state.snap, ...update(state.snap), updatedAt: now } }
 }
 
 export function loadLocal(owner: Owner): Snapshot {
@@ -106,18 +152,16 @@ export function hasContent(s: Snapshot | null): s is Snapshot {
   return !!s && (s.favorites.length > 0 || s.recents.length > 0)
 }
 
-/** Places on this device that belong to no account: the guest copy and the quarantined old key.
- *  Offered to a signed-in user for an explicit import; null when there are none. */
+/** Places saved on this device while signed out, offered to a signed-in user for an explicit
+ *  import; null when there are none. The quarantined old copy is never offered. */
 export function importable(): Snapshot | null {
-  const parts = [read(GUEST_KEY), read(QUARANTINE_KEY)].filter(hasContent)
-  if (!parts.length) return null
-  return parts.reduce((a, b) => mergeImport(a, b), emptySnapshot())
+  const guest = read(GUEST_KEY)
+  return hasContent(guest) ? guest : null
 }
 
-/** Drops the guest copy and the quarantined key (after an import, or when the user discards them). */
+/** Drops the guest copy (after an import, or when the user discards it). */
 export function clearImportable(): void {
   write(GUEST_KEY, null)
-  write(QUARANTINE_KEY, null)
 }
 
 const near = (a: { latitude: number; longitude: number }, b: { latitude: number; longitude: number }) =>

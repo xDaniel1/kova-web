@@ -37,6 +37,8 @@ These are edge function secrets:
 | `GEMINI_API_KEY` | unset | Server-side Gemini key for `POST /gemini` (signed-in users only). Without it that route answers 500. |
 | `GEMINI_MODELS` | `gemini-3.8-flash,gemini-3.5-flash,gemini-3.1-flash-lite` | Models `/gemini` may call. Anything else is a 400. |
 | `GEMINI_MAX_OUTPUT_TOKENS` | 1024 | Larger `maxOutputTokens` requests are clamped to this (at most 8192). |
+| `GEMINI_PRICES` | default models at $0.50 in / $3.00 out per million tokens | `model=in:out,…` in $ per million tokens. An allowed model with no price is reserved at $2.50 / $15. Check these against Google's current price list. |
+| `GEMINI_MAX_THINKING_TOKENS` | 8192 | Thinking tokens assumed on top of the output cap when reserving (refunded from the reply's usage). |
 | `KOVA_PUBLIC_KEYS` | unset | Extra public keys accepted as `apikey` / anonymous bearer, comma-separated (for example the legacy anon JWT a shipped app still sends). `SUPABASE_ANON_KEY` and `SUPABASE_PUBLISHABLE_KEY` are always accepted. |
 | `GOOGLE_IP_PER_MINUTE` | 120 | Requests per caller IP per clock minute. Over it: **429**, `Retry-After: 60`. The window is fixed, so up to twice this can pass across a minute boundary. |
 | `GOOGLE_IP_HEADER` | unset | **Set this during rollout** (step 4) to the one header that carries the caller's IP and can't be forged. While it is unset, billed Google calls return **503**, because the fallback headers (`cf-connecting-ip`, then `x-real-ip`, then the **last** `x-forwarded-for` entry) might be forgeable. Unbilled replies, such as the 400s the rollout probe uses, still answer. |
@@ -51,7 +53,7 @@ These are edge function secrets:
 | Place photo | 7 |
 | List (Text Search Pro) | 32 |
 | Shelf (Nearby Search Pro) | 32 |
-| Transit (Compute Routes) | 5 |
+| Transit (Compute Routes with transit details, priced as Pro) | 10 |
 | Id-only search | free, not counted |
 
 - **Before** each billed call, its price is reserved from both the caller's budget and the global one. If either would go over, nothing is reserved and Google isn't called.
@@ -148,7 +150,9 @@ These are edge function secrets:
 Apply the migration **before** deploying the function. The new function fails closed: without the migration, every Google route returns 503.
 
 1. `supabase db push`, or run `supabase/migrations/20261128120000_google_proxy_cache_and_limits.sql` and then `supabase/migrations/20261205120000_google_proxy_buckets.sql` in the SQL editor.
-   - The second migration adds the bucket functions (`google_reserve`, `google_release`, `google_fits`, `google_take_minute`) that the function has used since the mobile routes were added. Spend counted by the old functions (`day:` rows) isn't carried over, so the day of the switch starts from zero.
+   - Then `20261205130000_client_errors_hardening.sql` and `20261205140000_sync_snapshots_newest_wins.sql`.
+   - The bucket migration copies today's spend from the old counters, so switching mid-day doesn't reopen spent budget. Rolling the function back to the old version does: the old version counts only its own rows. Roll back at a UTC midnight, or lower `GOOGLE_DAILY_BUDGET_USD` for the rest of that day.
+   - The second migration adds the bucket functions (`google_reserve`, `google_release`, `google_fits`, `google_take_minute`) that the function has used since the mobile routes were added. 
    - Check: `select public.google_take_minute('ip:' || repeat('0', 64), 120);` returns `true`; then `delete from google_counters where bucket like 'min:ip:0000%';`.
    - Check: `select public.google_take_ip('rollout-check', 120);` returns `true`.
    - Then `delete from google_counters where bucket like 'ip:rollout-check:%';`.

@@ -131,4 +131,14 @@ check "old rows were brought within the limits" "$(P -c "select app || ':' || le
 P -c "delete from auth.users where id = '22222222-2222-2222-2222-222222222222';" >/dev/null || fail "deleting a user who filed an old report failed"
 echo "ok - deleting a user who filed an old (normalized) report works"
 echo "ok - other ids, unknown apps, oversize text, extra columns and reads are refused"
-echo "all bucket and client_errors checks passed"
+# ── sync_snapshots: newest write wins ─────────────────────────────────────────────────────────
+P -c "create table public.sync_snapshots (user_id uuid primary key, favorites jsonb not null default '[]', recents jsonb not null default '[]', updated_at timestamptz not null);"
+P -f "$ROOT/supabase/migrations/20261205140000_sync_snapshots_newest_wins.sql" >/dev/null
+P -f "$ROOT/supabase/migrations/20261205140000_sync_snapshots_newest_wins.sql" >/dev/null 2>&1 || fail "sync_snapshots migration is not re-runnable"
+UP() { P -c "insert into public.sync_snapshots (user_id, favorites, updated_at) values ('11111111-1111-1111-1111-111111111111', '[\"$1\"]', '$2') on conflict (user_id) do update set favorites = excluded.favorites, updated_at = excluded.updated_at;"; }
+UP new 2026-12-02T00:00:00Z
+UP old 2026-12-01T00:00:00Z
+check "an older upsert doesn't replace a newer snapshot" "$(P -c "select favorites->>0 from public.sync_snapshots;")" "new"
+UP newer 2026-12-03T00:00:00Z
+check "a newer upsert does" "$(P -c "select favorites->>0 from public.sync_snapshots;")" "newer"
+echo "all bucket, client_errors and sync_snapshots checks passed"

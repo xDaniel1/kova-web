@@ -3,13 +3,16 @@ import type { FavoritePlace, RecentSearch } from '../lib/types'
 import { Icon } from './Icon'
 import { VERSION_LABEL } from '../lib/version'
 
-export function SavedPanel({ favorites, signedIn, importCount = 0, onImport, onDiscardImport, onPick, onRemove }: {
+export function SavedPanel({ favorites, signedIn, importCount = 0, onImport, onDiscardImport, legacyCount = 0, onDiscardLegacy, onPick, onRemove }: {
   favorites: FavoritePlace[]
   signedIn: boolean
   /** Places and recents saved on this device while signed out, offered for import. */
   importCount?: number
   onImport?: () => void
   onDiscardImport?: () => void
+  /** Places from an earlier version of Kova on this device whose owner can't be told. */
+  legacyCount?: number
+  onDiscardLegacy?: () => void
   onPick: (f: FavoritePlace) => void
   onRemove: (f: FavoritePlace) => void
 }) {
@@ -24,6 +27,12 @@ export function SavedPanel({ favorites, signedIn, importCount = 0, onImport, onD
             <button className="link-plain" onClick={onImport}>Add to my account</button>
             <button className="link-plain muted" onClick={onDiscardImport}>Remove from this device</button>
           </div>
+        </div>
+      )}
+      {legacyCount > 0 && (
+        <div className="pad import-offer" role="region" aria-label="Places from an earlier version">
+          <p className="small">This browser has {legacyCount === 1 ? 'one place' : `${legacyCount} places`} from an earlier version of Kova Maps that may belong to someone else who used it. They are hidden and aren’t added to any account. Places of yours that were synced are still in your account.</p>
+          <button className="link-plain" onClick={onDiscardLegacy}>Remove them from this browser</button>
         </div>
       )}
       {favorites.length === 0 && <p className="muted pad">Places you save appear here. Open a place and tap Save.</p>}

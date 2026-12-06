@@ -38,8 +38,8 @@ import { deleteReport, fetchReports, flagReport, type Bounds, type TrafficReport
 import { fetchRoutes } from './lib/routing'
 import { supabase, tidiedAuthURL } from './lib/supabase'
 import {
-  clearImportable, clearPending, fetchRemote, forgetUser, importable, loadLocal, loadPending, mergeImport, pushRemote, quarantineLegacy, reconcile,
-  saveLocal, savePending, type Owner, type Snapshot,
+  claimLegacy, clearImportable, clearPending, commitTo, discardQuarantine, fetchRemote, forgetUser, importable, loadLocal, loadPending, mergeImport,
+  pushRemote, quarantined, reconcile, saveLocal, savePending, verifyQuarantine, visibleSnapshot, type OwnedSnapshot, type Owner, type Snapshot,
 } from './lib/sync'
 import { newUUID, type Place, type RecentSearch, type Route, type TravelMode } from './lib/types'
 import { decodeView, encodeView, type Stop } from './lib/url'
@@ -78,12 +78,11 @@ function usePrefersDark() {
 
 export default function App() {
   const [user, setUser] = useState<User | null>(null)
-  // Starts as the signed-out copy; switches to the account's own copy once the session is known.
-  const [snapshot, setSnapshot] = useState<Snapshot>(() => {
-    quarantineLegacy()
-    return loadLocal(null)
-  })
+  // The saved places shown, and whose they are; they change together. Starts as the signed-out
+  // copy and switches to the account's own copy once the session is known.
+  const [owned, setOwned] = useState<OwnedSnapshot>(() => ({ owner: null, snap: loadLocal(null) }))
   const [importOffer, setImportOffer] = useState<Snapshot | null>(null)
+  const [legacyOffer, setLegacyOffer] = useState<Snapshot | null>(null)
   const [syncState, setSyncState] = useState<'idle' | 'syncing' | 'error'>('idle')
   const [view, setView] = useState<View>(viewFromURL)
   const [collapsed, setCollapsed] = useState(false)
@@ -136,10 +135,15 @@ export default function App() {
   const pushTimer = useRef<number | null>(null)
   const syncIdentity = useRef<string | null>(null)
   syncIdentity.current = syncOn ? user?.id ?? null : null
-  // Whose copy `snapshot` is. Changes in the same effect that loads that copy.
+  // Whose places should show. Until the owner's copy is loaded, nothing shows (never the previous one's).
   const owner: Owner = user?.id ?? null
+  const snapshot = visibleSnapshot(owned, owner)
   const ownerRef = useRef<Owner>(null)
   const lastUserId = useRef<string | null>(null)
+  const legacyClaimed = useRef(false)
+  // Pushes go out one at a time, in order, so an older snapshot can't land after a newer one.
+  const pushChain = useRef<Promise<void>>(Promise.resolve())
+  const reportsGen = useRef(0)
   useEffect(() => () => {
     if (pushTimer.current !== null) window.clearTimeout(pushTimer.current)
     pushTimer.current = null
@@ -180,9 +184,20 @@ export default function App() {
 
   // ---- auth + sync (same sync_snapshots row as the iPhone app)
   useEffect(() => {
-    supabase.auth.getSession().then(({ data }) => setUser(data.session?.user ?? null))
+    // The old shared key is resolved once, against the first session seen (claimLegacy).
+    const claim = (id: string | null) => {
+      if (legacyClaimed.current) return
+      legacyClaimed.current = true
+      claimLegacy(id)
+      setLegacyOffer(quarantined())
+    }
+    supabase.auth.getSession().then(({ data }) => {
+      claim(data.session?.user.id ?? null)
+      setUser(data.session?.user ?? null)
+    })
     const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
       const next = session?.user ?? null
+      if (event === 'INITIAL_SESSION') claim(next?.id ?? null)
       // Signing out leaves nothing of that account's places on this device, unless a change of
       // theirs hasn't reached the server yet (it is pushed when they sign in again).
       if (event === 'SIGNED_OUT' && lastUserId.current && !loadPending(lastUserId.current)) forgetUser(lastUserId.current)
@@ -197,7 +212,7 @@ export default function App() {
   // A different account (or signing out) shows that owner's own copy, never the previous one.
   useEffect(() => {
     ownerRef.current = owner
-    setSnapshot(loadLocal(owner))
+    setOwned({ owner, snap: loadLocal(owner) })
     const offer = owner ? importable() : null
     setImportOffer(offer)
     if (offer) notify('Places saved on this device while signed out can be added to your account from Saved.')
@@ -215,33 +230,43 @@ export default function App() {
         const pending = loadPending(id)
         const base = pending && Date.parse(pending.updatedAt) >= Date.parse(local.updatedAt) ? pending : local
         const merged = reconcile(base, remote)
-        setSnapshot(merged)
+        setOwned((prev) => (prev.owner === id ? { owner: id, snap: merged } : prev))
         saveLocal(id, merged)
-        if (merged === base && (!remote || base.updatedAt !== remote.updatedAt)) await pushRemote(id, base)
+        if (verifyQuarantine(remote)) setLegacyOffer(null)
+        if (merged === base && (!remote || base.updatedAt !== remote.updatedAt)) await queuePush(id, base)
         if (pending) clearPending(id, pending)
         setSyncState('idle')
       })
       .catch(() => !cancelled && setSyncState('error'))
     return () => { cancelled = true }
   }, [user, syncOn])
+  /** One push, after any already queued for this tab. */
+  const queuePush = useCallback((id: string, snap: Snapshot): Promise<void> => {
+    const run = pushChain.current.catch(() => {}).then(() => pushRemote(id, snap))
+    pushChain.current = run.catch(() => {})
+    return run
+  }, [])
   const commit = useCallback((update: (s: Snapshot) => Partial<Snapshot>) => {
-    const who = ownerRef.current
-    setSnapshot((prev) => {
-      const next: Snapshot = { ...prev, ...update(prev), updatedAt: new Date().toISOString() }
+    // The owner of this render: a change made for an account that is no longer signed in is dropped.
+    const who = owner
+    setOwned((prev) => {
+      const nextState = commitTo(prev, who, update, new Date().toISOString())
+      if (nextState === prev) return prev
+      const next = nextState.snap
       saveLocal(who, next)
       if (who) savePending(who, next)
-      if (who && user?.id === who && syncOn) {
+      if (who && syncOn) {
         if (pushTimer.current) window.clearTimeout(pushTimer.current)
         pushTimer.current = window.setTimeout(() => {
           pushTimer.current = null
           if (syncIdentity.current !== who) return
           setSyncState('syncing')
-          pushRemote(who, next).then(() => { clearPending(who, next); setSyncState('idle') }).catch(() => setSyncState('error'))
+          queuePush(who, next).then(() => { clearPending(who, next); setSyncState('idle') }).catch(() => setSyncState('error'))
         }, 800)
       }
-      return next
+      return nextState
     })
-  }, [user, syncOn])
+  }, [owner, syncOn, queuePush])
   // Places saved while signed out join an account only when the user asks.
   const importGuestPlaces = useCallback(() => {
     const incoming = importable()
@@ -257,6 +282,10 @@ export default function App() {
     clearImportable()
     setImportOffer(null)
   }, [])
+  const discardLegacyPlaces = useCallback(() => {
+    discardQuarantine()
+    setLegacyOffer(null)
+  }, [])
   const addRecent = useCallback((place: Place) => {
     commit((s) => {
       const entry: RecentSearch = { id: newUUID(), title: place.title, subtitle: place.subtitle, latitude: place.latitude, longitude: place.longitude, date: new Date().toISOString() }
@@ -266,8 +295,10 @@ export default function App() {
 
   // ---- traffic reports (signed in only, per RLS)
   const reloadReports = useCallback(() => {
+    // A reply for an earlier account or view is dropped: only the latest request may set reports.
+    const gen = ++reportsGen.current
     if (!user || !camera || !showReports || !reportsOn || camera.zoom < 10) return setReports([])
-    fetchReports(camera.bounds, user.id).then(setReports).catch(() => {})
+    fetchReports(camera.bounds, user.id).then((r) => { if (gen === reportsGen.current) setReports(r) }).catch(() => {})
   }, [user, camera, showReports, reportsOn])
   useEffect(() => {
     reloadReports()
@@ -595,6 +626,8 @@ export default function App() {
               importCount={importOffer ? importOffer.favorites.length + importOffer.recents.length : 0}
               onImport={importGuestPlaces}
               onDiscardImport={discardGuestPlaces}
+              legacyCount={legacyOffer ? legacyOffer.favorites.length + legacyOffer.recents.length : 0}
+              onDiscardLegacy={discardLegacyPlaces}
               onPick={(f) => openPlace({ title: f.customTitle || f.title, subtitle: f.subtitle, latitude: f.latitude, longitude: f.longitude }, { back: { kind: 'saved' } as View })}
               onRemove={(f) => commit((s) => ({ favorites: s.favorites.filter((x) => x.id !== f.id) }))}
             />
