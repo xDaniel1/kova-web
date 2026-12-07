@@ -39,7 +39,7 @@ import { fetchRoutes } from './lib/routing'
 import { endedSession, persistedSession, sessionIdOf, signOut, supabase, tidiedAuthURL } from './lib/supabase'
 import {
   claimLegacy, clearImportable, commitTo, discardQuarantine, endAccount, fetchRemote, importable, setSessionCheck, loadLocal, loadRecord, mergeImport, editLocal, syncAccount, ClockAhead,
-  discardHeld, heldPending, heldRevision, markUserSignOut, userSignedOut, sessionTag, localKey, locked, pushRemote, quarantined, restoreHeld, saveGuest, SyncConflict, verifyQuarantine, visibleSnapshot,
+  discardHeld, heldOffer, StorageFailed, persistAccounts, markUserSignOut, userSignedOut, sessionTag, localKey, locked, pushRemote, quarantined, restoreHeld, saveGuest, SyncConflict, verifyQuarantine, visibleSnapshot,
   type OwnedSnapshot, type Owner, type Snapshot,
 } from './lib/sync'
 import { newUUID, type Place, type RecentSearch, type Route, type TravelMode } from './lib/types'
@@ -294,6 +294,7 @@ export default function App() {
   // A different account (or signing out) shows that owner's own copy, never the previous one.
   useEffect(() => {
     setOwned({ owner, snap: loadLocal(owner) })
+    if (owner && !persistAccounts()) notify('This browser can’t keep saved-place changes after this tab closes: any not yet synced are lost then.')
     const offer = owner ? importable() : null
     setImportOffer(offer)
     if (offer) notify('Places saved on this device while signed out can be added to your account from Saved.')
@@ -342,21 +343,20 @@ export default function App() {
   /** Unsent edits kept from a session that expired: offered once, in one tab only, after the first
    *  sync, and added to the current copy (with anything else unsent) before the held copy goes. */
   const offerHeld = useCallback(async (id: string) => {
-    if (!heldPending(id)) return
+    if (!heldOffer(id)) return
     await locked(`kova-held:${id}`, async () => {
-      const edits = heldPending(id) // another tab may have just handled it
-      const revision = heldRevision(id)
-      if (!edits || ownerRef.current !== id) return
+      // A read-only snapshot of what is held; the answer is checked against it under the account
+      // lock (restoreHeld / discardHeld), so a change meanwhile (another tab, an expiry) wins.
+      const offer = heldOffer(id)
+      if (!offer || ownerRef.current !== id) return
       const session = sessionTagRef.current ?? ''
       if (window.confirm('Some changes to your saved places weren’t sent before your session ended. Add them to your account now?')) {
-        // Re-read under the account lock: if the held edits changed while the user was asked, keep
-        // them for the next offer rather than apply a stale copy.
-        const rec = await restoreHeld(id, edits, undefined, session, revision).catch(() => null)
+        const rec = await restoreHeld(id, offer, session).catch(() => null)
         if (!rec) return
         if (ownerRef.current === id) setOwned((prev) => (prev.owner === id ? { owner: id, snap: rec.local } : prev))
         if (syncIdentity.current === id) await runSync(id).catch((error: unknown) => syncFailed(id, error))
       } else if (window.confirm('Discard those changes? Cancel keeps them to offer next time (for up to 48 hours).')) {
-        await discardHeld(id, revision)
+        await discardHeld(id, offer)
       }
     }, { ifAvailable: true })
   }, [runSync, syncFailed])
@@ -417,7 +417,11 @@ export default function App() {
           if (error instanceof SyncConflict) retrySync((n) => n + 1)
         })
       }, 800)
-    }, () => {}) // the session ended first: the edit is dropped with the account's copy
+    }, (error: unknown) => {
+      // Storage full: the edit wasn't kept, and the earlier copy is untouched. A session that ended
+      // first drops the edit with the account's copy, silently.
+      if (error instanceof StorageFailed && ownerRef.current === who) notify('This browser’s storage is full, so that change wasn’t saved.')
+    })
   }, [owner, syncOn, runSync, syncFailed])
   // Places saved while signed out join an account only when the user asks.
   const importGuestPlaces = useCallback(() => {

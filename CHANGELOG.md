@@ -61,6 +61,10 @@
     - **Each expired session's held edits keep their own 48 hours:** they are stored as batches, pruned one by one, so a later expiry no longer keeps older edits alive.
     - **The held-edits offer is answered against what was offered:** restoring or discarding re-reads the held edits under the account lock and does nothing if they changed meanwhile. Without Web Locks, the one-tab claim uses a fresh token per acquisition (written, then read back) and refuses re-entry in the same tab.
     - **Tests:** the no-Web-Locks paths now run without Node's own `navigator.locks`; a browser test covers the photo-ticket check when a tab is shown again.
+  - **Review round 8 (Sol 8.0 on `7322e9e`):**
+    - **No Web Locks, no stored account data:** a browser without `navigator.locks` (older than Safari 15.4, Chrome 69, Firefox 96) keeps a signed-in account's places only in that tab's memory. There are no held edits and no cross-tab offer, unsent edits are lost at tab close, and a one-line notice says so. The localStorage claim and the cross-tab fallback are removed. Documented in `docs/SUPABASE.md`.
+    - **The held-edits offer is a read-only snapshot:** adding re-checks, under one account lock, both the revision and each batch's 48-hour expiry, then applies and clears. Discarding re-checks the same way. Reading never prunes or migrates; the next hold does, under the lock.
+    - **A full storage is reported:** a record or held-edits write that fails throws `StorageFailed`, and the keys it replaces (an earlier build's copy or held change, the held edits being restored) stay until the new write succeeds. An edit that can't be stored shows a "storage is full" notice. An expiry whose hold can't be stored still forgets the account. Unit tests cover quota failures.
   - **Before deploying:** see `docs/google-cost.md` → Rollout (migrations first, then the function, then the web and app builds; rotate the old keys).
 
 - **Lower Google cost.**

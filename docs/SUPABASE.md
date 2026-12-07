@@ -58,14 +58,19 @@ Disabled speed limits hide signs and the viewport control, abort overlay work an
   server copy it was last reconciled with (with its database `version`), and whether it holds edits not
   yet sent. Every tab edits it inside a `navigator.locks` lock, from the stored record, and every write
   checks, right before it is made, that the session it was made in is still the one stored (so nothing
-  is written back after a sign-out in any tab). Browsers without Web Locks get a per-tab queue and the
-  same last-moment session check: cross-tab safety there is best effort (another tab's sign-out could
-  land between the check and the write).
+  is written back after a sign-out in any tab). A write that fails (storage full) is reported, and the
+  keys it replaces (an earlier build's copy, held edits) are only removed after the new write succeeded.
+- **Browsers without Web Locks** (older than Safari 15.4, Chrome 69, Firefox 96) never store a signed-in
+  account's places in localStorage: they live only in that tab's memory. There are no held edits and no
+  cross-tab offer; edits not yet sent when the tab closes are lost, and the app says so once when the
+  account loads. This replaces any cross-tab fallback: without a shared lock, the shared copy is not kept.
 - Signing out removes it. If the session **expires** on its own with edits unsent, only those edits (the
   places added, changed or removed, not the rest of the account's places) are kept, under
   `kova.held.v3.user.<id>`, for **48 hours** (each expired session's edits are a batch with its own
   48 hours; a later one doesn't extend an earlier one), and offered once (in one tab) when the same account signs in
-  again. Nothing is kept after a sign-out the user asked for or a session revoked by "sign out everywhere".
+  again. The offer is a read-only snapshot: adding or discarding re-checks, under one account lock, that
+  the held edits are unchanged and unexpired, then applies and clears them; expired batches are pruned
+  only by the next hold, under the same lock. Nothing is kept after a sign-out the user asked for or a session revoked by "sign out everywhere".
   The privacy policy (kova-privacy) should say so.
 - Photo URLs carry a photo ticket that changes every 4 hours (6 times a day), so the browser's HTTP cache
   holds a photo for at most that window.

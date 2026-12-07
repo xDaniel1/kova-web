@@ -385,7 +385,9 @@ test('a tab shown again after its photo ticket ran out gets a new one at once, n
   await page.route('**/functions/v1/google/photo-ticket', (r) => {
     if (r.request().method() !== 'POST') return r.fallback() // CORS preflight: the shared mock
     asks.push(Date.now())
-    return r.fulfill({ json: { ticket: `2026120508.${'a'.repeat(64)}.${'b'.repeat(32)}`, window: '2026120508', secondsLeft: 1 }, headers: { 'Access-Control-Allow-Origin': '*' } })
+    // Only the first ticket runs out at once; the renewed one is good for an hour.
+    const secondsLeft = asks.length === 1 ? 1 : 3_600
+    return r.fulfill({ json: { ticket: `2026120508.${'a'.repeat(64)}.${'b'.repeat(32)}`, window: '2026120508', secondsLeft }, headers: { 'Access-Control-Allow-Origin': '*' } })
   })
   await page.goto('/')
   await expect.poll(() => asks.length).toBe(1)
