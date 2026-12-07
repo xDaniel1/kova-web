@@ -554,16 +554,20 @@ export function forgetUser(owner: string, { keepHeld = false } = {}): void {
 
 /** The end of an account's session on this device, inside the account's lock so no edit or push
  *  is halfway through: its unsent edits are held first when `hold` (holdPending), then its copy is
- *  removed (forgetUser). */
-export function endAccount(owner: string, { hold }: { hold: boolean }): Promise<void> {
+ *  removed (forgetUser). `lost` is true when there were unsent edits to hold and they couldn't be
+ *  stored even after freeing the account's copy: the caller tells the user (never silent). */
+export function endAccount(owner: string, { hold }: { hold: boolean }): Promise<{ lost: boolean }> {
   return locked(`kova-local:${owner}`, () => {
+    let lost = false
     try {
       if (hold) holdPending(owner)
     } catch (e) {
       // Couldn't store them (storage full): the account still leaves this device.
       console.warn('kova: unsent edits could not be kept', (e as Error).message)
+      lost = true
     }
     forgetUser(owner, { keepHeld: hold })
+    return { lost }
   })
 }
 
@@ -573,12 +577,23 @@ export function endAccount(owner: string, { hold }: { hold: boolean }): Promise<
  *  earlier one's 48 hours. Nothing is kept when nothing was unsent, or when account data isn't
  *  persisted (no Web Locks). Call inside the account lock (endAccount); expired batches are pruned
  *  and an earlier build's held change is moved over here, the old key removed only once the new
- *  record is stored (StorageFailed otherwise). */
+ *  record is stored (StorageFailed otherwise). If storage is full, the account's own copy (about to
+ *  be removed anyway) is removed first and the write retried once with only the unsent edits; a
+ *  second failure throws StorageFailed, the earlier held edits left as they were. */
 export function holdPending(owner: string, now = Date.now()): void {
   if (!persistAccounts()) return
   const rec = loadRecord(owner)
   if (!rec.dirty) return
-  acctWrite(heldKey(owner), { v: 4, batches: [...heldBatches(owner, now), { heldAt: now, edits: diffEdits(rec.base, rec.local) }] })
+  const held = { v: 4, batches: [...heldBatches(now, readHeld(owner)), { heldAt: now, edits: diffEdits(rec.base, rec.local) }] }
+  try {
+    acctWrite(heldKey(owner), held)
+  } catch (e) {
+    if (!(e instanceof StorageFailed)) throw e
+    // Make room: the edits are in `held` now; the full copy they came from goes.
+    acctRemove(recordKey(owner))
+    for (const key of Object.values(v2)) acctRemove(key(owner))
+    acctWrite(heldKey(owner), held)
+  }
   acctRemove(v2HeldKey(owner))
 }
 
@@ -589,13 +604,23 @@ function asBatch(v: unknown): HeldBatch | null {
   const edits = asEdits(x?.edits)
   return edits && typeof x?.heldAt === 'number' ? { heldAt: x.heldAt, edits } : null
 }
-/** The unexpired held batches, oldest first: the current record (v4, or v3's single batch) and an
- *  earlier build's held change (v2). Read only. */
-function heldBatches(owner: string, now: number): HeldBatch[] {
-  const rec = acctRead(heldKey(owner))
+/** The stored held values, read once: everything an offer and its revision are built from. */
+interface HeldRead { held: string | null; v2: string | null }
+const readHeld = (owner: string): HeldRead => ({ held: acctGet(heldKey(owner)), v2: acctGet(v2HeldKey(owner)) })
+const parseObj = (raw: string | null): Record<string, unknown> | null => {
+  if (!raw) return null
+  try {
+    const v: unknown = JSON.parse(raw)
+    return v && typeof v === 'object' ? v as Record<string, unknown> : null
+  } catch { return null }
+}
+/** The unexpired held batches in `read`, oldest first: the current record (v4, or v3's single
+ *  batch) and an earlier build's held change (v2). Read only. */
+function heldBatches(now: number, read: HeldRead): HeldBatch[] {
+  const rec = parseObj(read.held)
   const raw: unknown[] = !rec ? [] : rec.v === 4 && Array.isArray(rec.batches) ? rec.batches : rec.v === 3 ? [{ heldAt: rec.heldAt, edits: rec.edits }] : []
   const batches = raw.map(asBatch)
-  const old = acctRead(v2HeldKey(owner))
+  const old = parseObj(read.v2)
   const pending = asSnapshot(old?.pending)
   if (old && pending) batches.push(asBatch({ heldAt: old.heldAt, edits: diffEdits(asSnapshot(old.base), pending) }))
   return batches.filter((b) => freshBatch(b, now)).sort((a, b) => a.heldAt - b.heldAt)
@@ -626,21 +651,29 @@ function asEdits(v: unknown): Edits | null {
 
 /** The edits held for this account (every unexpired batch, applied in order), or null. Read only. */
 export function heldPending(owner: string, now = Date.now()): Edits | null {
-  const batches = heldBatches(owner, now)
+  const batches = heldBatches(now, readHeld(owner))
   return batches.length ? batches.map((b) => b.edits).reduce(mergeEdits) : null
 }
 
 /** What to offer the user: the held edits and a revision naming exactly what was read (stored
- *  values and the batches still fresh). A read-only snapshot; answered with restoreHeld or
- *  discardHeld, which re-check it. */
+ *  values and the batches still fresh), both built from ONE read made under the account's lock,
+ *  which is released before the user is asked. Answered with restoreHeld or discardHeld, which
+ *  re-check it. */
 export interface HeldOffer { edits: Edits; revision: string }
-export function heldOffer(owner: string, now = Date.now()): HeldOffer | null {
-  const batches = heldBatches(owner, now)
-  if (!batches.length) return null
-  return { edits: batches.map((b) => b.edits).reduce(mergeEdits), revision: heldRevisionAt(owner, now) }
+export function heldOffer(owner: string, now?: number): Promise<HeldOffer | null> {
+  return locked(`kova-local:${owner}`, () => offerFrom(readHeld(owner), now ?? Date.now()))
 }
-function heldRevisionAt(owner: string, now: number): string {
-  return JSON.stringify([acctGet(heldKey(owner)), acctGet(v2HeldKey(owner)), heldBatches(owner, now).map((b) => b.heldAt)])
+function offerFrom(read: HeldRead, now: number): HeldOffer | null {
+  const batches = heldBatches(now, read)
+  if (!batches.length) return null
+  return { edits: batches.map((b) => b.edits).reduce(mergeEdits), revision: revisionOf(read, batches) }
+}
+const revisionOf = (read: HeldRead, batches: HeldBatch[]): string => JSON.stringify([read.held, read.v2, batches.map((b) => b.heldAt)])
+/** True when what is held now (read under the lock, at `now`) is still exactly `offer`. */
+function stillOffered(owner: string, offer: HeldOffer, now: number): boolean {
+  const read = readHeld(owner)
+  const batches = heldBatches(now, read)
+  return batches.length > 0 && revisionOf(read, batches) === offer.revision
 }
 
 export class HeldChanged extends Error {}
@@ -650,9 +683,10 @@ export class HeldChanged extends Error {}
  *  a session added a batch, or one expired meanwhile), the session to still be the signed-in one,
  *  the edits applied to the account's copy (with whatever was already unsent) and stored, and only
  *  then the held edits removed. A failed store (StorageFailed) leaves them held. */
-export function restoreHeld(owner: string, offer: HeldOffer, session?: string, now = Date.now()): Promise<SyncRecord> {
+export function restoreHeld(owner: string, offer: HeldOffer, session?: string, now?: number): Promise<SyncRecord> {
   return locked(`kova-local:${owner}`, () => {
-    if (heldRevisionAt(owner, now) !== offer.revision) throw new HeldChanged('Held edits changed')
+    // The time is read once the lock is held: an offer that expired while queued is refused.
+    if (!stillOffered(owner, offer, now ?? Date.now())) throw new HeldChanged('Held edits changed')
     if (session !== undefined && !sessionIsCurrent(session)) throw new SyncPaused('The session has ended')
     const r = loadRecord(owner)
     const updatedAt = new Date(Math.max(syncNow(), after(r.local.updatedAt), after(r.base?.updatedAt))).toISOString()
@@ -669,9 +703,9 @@ export function restoreHeld(owner: string, offer: HeldOffer, session?: string, n
 
 /** The user discarded `offer`: removed under the account's lock, only if still exactly what was
  *  offered. False when it changed meanwhile. */
-export function discardHeld(owner: string, offer: HeldOffer, now = Date.now()): Promise<boolean> {
+export function discardHeld(owner: string, offer: HeldOffer, now?: number): Promise<boolean> {
   return locked(`kova-local:${owner}`, () => {
-    if (heldRevisionAt(owner, now) !== offer.revision) return false
+    if (!stillOffered(owner, offer, now ?? Date.now())) return false
     clearHeld(owner)
     return true
   })

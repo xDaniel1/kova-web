@@ -39,7 +39,7 @@ import { fetchRoutes } from './lib/routing'
 import { endedSession, persistedSession, sessionIdOf, signOut, supabase, tidiedAuthURL } from './lib/supabase'
 import {
   claimLegacy, clearImportable, commitTo, discardQuarantine, endAccount, fetchRemote, importable, setSessionCheck, loadLocal, loadRecord, mergeImport, editLocal, syncAccount, ClockAhead,
-  discardHeld, heldOffer, StorageFailed, persistAccounts, markUserSignOut, userSignedOut, sessionTag, localKey, locked, pushRemote, quarantined, restoreHeld, saveGuest, SyncConflict, verifyQuarantine, visibleSnapshot,
+  discardHeld, heldOffer, heldPending, StorageFailed, persistAccounts, markUserSignOut, userSignedOut, sessionTag, localKey, locked, pushRemote, quarantined, restoreHeld, saveGuest, SyncConflict, verifyQuarantine, visibleSnapshot,
   type OwnedSnapshot, type Owner, type Snapshot,
 } from './lib/sync'
 import { newUUID, type Place, type RecentSearch, type Route, type TravelMode } from './lib/types'
@@ -259,7 +259,9 @@ export default function App() {
           // (here or in another tab; it has already sent them or asked before dropping them), or a
           // session revoked by "sign out everywhere", leaves nothing of the account behind.
           const asked = userSignedOut(sessionTagRef.current) || (ended?.userId === previous && ended.revoked)
-          void endAccount(previous, { hold: !asked })
+          void endAccount(previous, { hold: !asked }).then(({ lost }) => {
+            if (lost) notify('Your session ended and this browser’s storage is full: changes to your saved places that hadn’t synced couldn’t be kept.')
+          })
           forgetCamera(previous)
         }
         hydrated.current = null
@@ -343,15 +345,20 @@ export default function App() {
   /** Unsent edits kept from a session that expired: offered once, in one tab only, after the first
    *  sync, and added to the current copy (with anything else unsent) before the held copy goes. */
   const offerHeld = useCallback(async (id: string) => {
-    if (!heldOffer(id)) return
+    if (!heldPending(id)) return // nothing held: no lock needed
     await locked(`kova-held:${id}`, async () => {
-      // A read-only snapshot of what is held; the answer is checked against it under the account
-      // lock (restoreHeld / discardHeld), so a change meanwhile (another tab, an expiry) wins.
-      const offer = heldOffer(id)
+      // A read-only snapshot of what is held, read once under the account lock (released before
+      // asking); the answer is checked against it under that lock again (restoreHeld /
+      // discardHeld), so a change meanwhile (another tab, an expiry) wins.
+      const offer = await heldOffer(id)
       if (!offer || ownerRef.current !== id) return
       const session = sessionTagRef.current ?? ''
       if (window.confirm('Some changes to your saved places weren’t sent before your session ended. Add them to your account now?')) {
-        const rec = await restoreHeld(id, offer, session).catch(() => null)
+        const rec = await restoreHeld(id, offer, session).catch((error: unknown) => {
+          // Storage full: nothing was changed and the held changes stay, offered again next time.
+          if (error instanceof StorageFailed && ownerRef.current === id) notify('This browser’s storage is full, so those changes couldn’t be added. They’re kept, and offered again the next time this page opens.')
+          return null
+        })
         if (!rec) return
         if (ownerRef.current === id) setOwned((prev) => (prev.owner === id ? { owner: id, snap: rec.local } : prev))
         if (syncIdentity.current === id) await runSync(id).catch((error: unknown) => syncFailed(id, error))
@@ -359,7 +366,7 @@ export default function App() {
         await discardHeld(id, offer)
       }
     }, { ifAvailable: true })
-  }, [runSync, syncFailed])
+  }, [runSync, syncFailed, notify])
   useEffect(() => {
     if (!owner || !syncOn) return
     const id = owner
@@ -396,14 +403,15 @@ export default function App() {
         if (nextState !== prev) saveGuest(nextState.snap)
         return nextState
       })
-      return
+      return Promise.resolve(true)
     }
     // An account's copy changes from the stored copy, inside its lock (editLocal), so another
     // tab's edit is never undone by this tab's older state.
-    void editLocal(who, update, undefined, sessionTagRef.current ?? '').then((rec) => {
-      if (ownerRef.current !== who) return
+    // Resolves true once the change is stored (false: storage full, or the session ended first).
+    return editLocal(who, update, undefined, sessionTagRef.current ?? '').then((rec) => {
+      if (ownerRef.current !== who) return true
       setOwned((prev) => (prev.owner === who ? { owner: who, snap: rec.local } : prev))
-      if (!syncOn) return
+      if (!syncOn) return true
       if (pushTimer.current) window.clearTimeout(pushTimer.current)
       pushTimer.current = window.setTimeout(() => {
         pushTimer.current = null
@@ -417,20 +425,24 @@ export default function App() {
           if (error instanceof SyncConflict) retrySync((n) => n + 1)
         })
       }, 800)
+      return true
     }, (error: unknown) => {
       // Storage full: the edit wasn't kept, and the earlier copy is untouched. A session that ended
       // first drops the edit with the account's copy, silently.
       if (error instanceof StorageFailed && ownerRef.current === who) notify('This browser’s storage is full, so that change wasn’t saved.')
+      return false
     })
   }, [owner, syncOn, runSync, syncFailed])
   // Places saved while signed out join an account only when the user asks.
-  const importGuestPlaces = useCallback(() => {
+  const importGuestPlaces = useCallback(async () => {
     const incoming = importable()
     if (!incoming || !ownerRef.current) return
-    commit((s) => {
+    // The guest copy goes only once the account's copy holding them is stored.
+    const stored = await commit((s) => {
       const merged = mergeImport(s, incoming)
       return { favorites: merged.favorites, recents: merged.recents }
     })
+    if (!stored) return
     clearImportable()
     setImportOffer(null)
   }, [commit])

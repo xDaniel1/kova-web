@@ -320,7 +320,7 @@ describe('a browser without Web Locks: account data stays in this tab’s memory
     // An expiry keeps nothing (no held edits), and the account leaves memory.
     await editLocal('mem', addFav('c', 42))
     await endAccount('mem', { hold: true })
-    expect(heldOffer('mem')).toBeNull()
+    expect(await heldOffer('mem')).toBeNull()
     expect(loadLocal('mem').favorites).toEqual([])
     expect([...storage.keys()].filter((k) => k.includes('.user.'))).toEqual([])
   })
@@ -474,7 +474,7 @@ describe('a session that ended without the user asking', () => {
     forgetUser('user-a', { keepHeld: true })
     await syncAccount('user-a', s.deps, { fetchFirst: true })
     await editLocal('user-a', addFav('fresh', 48)) // unsent in this session already
-    const rec = await restoreHeld('user-a', heldOffer('user-a')!)
+    const rec = await restoreHeld('user-a', (await heldOffer('user-a'))!)
     expect(ids(rec.local)).toEqual(['a', 'b', 'fresh', 'held'])
     expect(rec.dirty).toBe(true)
     expect(heldPending('user-a')).toBeNull()
@@ -527,7 +527,7 @@ describe('a session that ended without the user asking', () => {
     const t0 = Date.now()
     holdPending('user-a', t0)
     const before = storage.get('kova.held.v3.user.user-a')
-    const offer = heldOffer('user-a', t0 + 1)!
+    const offer = (await heldOffer('user-a', t0 + 1))!
     expect(storage.get('kova.held.v3.user.user-a')).toBe(before) // offering wrote nothing
     // Meanwhile another expired session added a batch: the answer to the old offer does nothing.
     await editLocal('user-a', addFav('two', 48))
@@ -535,11 +535,11 @@ describe('a session that ended without the user asking', () => {
     await expect(restoreHeld('user-a', offer)).rejects.toBeInstanceOf(HeldChanged)
     expect(await discardHeld('user-a', offer)).toBe(false)
     // An offer whose batch expired while the user was deciding is refused too.
-    const fresh = heldOffer('user-a', t0 + 3)!
+    const fresh = (await heldOffer('user-a', t0 + 3))!
     await expect(restoreHeld('user-a', fresh, undefined, t0 + HELD_FOR_MS + 1)).rejects.toBeInstanceOf(HeldChanged)
     expect(heldPending('user-a', t0 + 3)).not.toBeNull()
     // Answered against what is held now, it applies and clears.
-    expect(await discardHeld('user-a', heldOffer('user-a', t0 + 4)!, t0 + 4)).toBe(true)
+    expect(await discardHeld('user-a', (await heldOffer('user-a', t0 + 4))!, t0 + 4)).toBe(true)
     expect(heldPending('user-a', t0 + 4)).toBeNull()
   })
   it('a full storage is reported, and nothing the failed write would replace is removed', async () => {
@@ -552,17 +552,62 @@ describe('a session that ended without the user asking', () => {
     expect(storage.has('kova.snapshot.v2.user.q')).toBe(true)
     // Held edits: a restore that can't store the merged copy leaves them held.
     storage.set('kova.held.v3.user.q', JSON.stringify({ v: 4, batches: [{ heldAt: Date.now(), edits: { addOnly: false, favorites: { set: [fav('h', 46)], removed: [] }, recents: { set: [], removed: [] } } }] }))
-    await expect(restoreHeld('q', heldOffer('q')!)).rejects.toBeInstanceOf(StorageFailed)
-    expect(heldOffer('q')).not.toBeNull()
+    await expect(restoreHeld('q', (await heldOffer('q'))!)).rejects.toBeInstanceOf(StorageFailed)
+    expect(await heldOffer('q')).not.toBeNull()
     // An earlier build's held change stays when the new held record can't be stored.
     storage.set('kova.held.v2.user.q', JSON.stringify({ heldAt: Date.now(), pending: withFav('p', '2026-12-02T00:00:00.000Z'), base: null }))
     full('kova.held.v3.')
     expect(() => holdPending('q')).toThrow(StorageFailed)
     expect(storage.has('kova.held.v2.user.q')).toBe(true)
-    // An expiry whose hold can't be stored still forgets the account's places.
-    await endAccount('q', { hold: true })
+    // An expiry whose hold can't be stored, even after freeing the account's copy, still forgets the
+    // account's places and reports the loss (never silent).
+    storage.set('kova.snapshot.v2.user.q', JSON.stringify(withFav('a')))
+    expect(await endAccount('q', { hold: true })).toEqual({ lost: true })
     expect(storage.has('kova.snapshot.v2.user.q')).toBe(false)
     expect(storage.has('kova.held.v2.user.q')).toBe(true)
+  })
+  it('an expiry with storage full frees the account’s copy and keeps only the unsent edits', async () => {
+    const realSet = localStorage.setItem
+    await editLocal('c', addFav('unsent', 45))
+    // Full while the account's full copy is still stored; room once it goes.
+    vi.stubGlobal('localStorage', { ...localStorage, setItem: (k: string, v: string) => { if (k.startsWith('kova.held.') && storage.has('kova.sync.v3.user.c')) throw new DOMException('quota', 'QuotaExceededError'); realSet(k, v) } })
+    expect(await endAccount('c', { hold: true })).toEqual({ lost: false })
+    expect(storage.has('kova.sync.v3.user.c')).toBe(false)
+    expect(heldPending('c')!.favorites.set.map((f) => f.id)).toEqual(['unsent'])
+  })
+  it('restore and discard read the time once the lock is theirs: an offer that expired while queued is refused', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      await editLocal('t', addFav('h', 44))
+      holdPending('t')
+      const offer = (await heldOffer('t'))!
+      let release!: () => void
+      const busy = locked('kova-local:t', () => new Promise<void>((r) => { release = r }))
+      const restore = restoreHeld('t', offer)
+      const discard = discardHeld('t', offer)
+      vi.setSystemTime(Date.now() + HELD_FOR_MS + 1) // expires while both wait for the lock
+      release()
+      await busy
+      await expect(restore).rejects.toBeInstanceOf(HeldChanged)
+      expect(await discard).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+  it('the offer is built from one read under the account lock: a hold in progress is included whole', async () => {
+    await editLocal('o', addFav('first', 43))
+    holdPending('o', 1_000)
+    let release!: () => void
+    const busy = locked('kova-local:o', () => new Promise<void>((r) => { release = r }))
+    const pending = heldOffer('o', 2_000)
+    // Another session's hold lands while the offer waits for the lock.
+    await editLocal('o2', addFav('x', 42)) // unrelated account: not blocked
+    storage.set('kova.held.v3.user.o', JSON.stringify({ v: 4, batches: [...JSON.parse(storage.get('kova.held.v3.user.o')!).batches, { heldAt: 1_500, edits: { addOnly: true, favorites: { set: [fav('second', 41)], removed: [] }, recents: { set: [], removed: [] } } }] }))
+    release()
+    await busy
+    const offer = (await pending)!
+    expect(offer.edits.favorites.set.map((f) => f.id).sort()).toEqual(['first', 'second'])
+    expect(await discardHeld('o', offer, 2_000)).toBe(true)
   })
   it('a sign-out the user asked for names its session, is seen for a minute in any tab, and keeps no account id', () => {
     const tag = sessionTag('user-a', 'session-1')

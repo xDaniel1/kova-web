@@ -65,6 +65,11 @@
     - **No Web Locks, no stored account data:** a browser without `navigator.locks` (older than Safari 15.4, Chrome 69, Firefox 96) keeps a signed-in account's places only in that tab's memory. There are no held edits and no cross-tab offer, unsent edits are lost at tab close, and a one-line notice says so. The localStorage claim and the cross-tab fallback are removed. Documented in `docs/SUPABASE.md`.
     - **The held-edits offer is a read-only snapshot:** adding re-checks, under one account lock, both the revision and each batch's 48-hour expiry, then applies and clears. Discarding re-checks the same way. Reading never prunes or migrates; the next hold does, under the lock.
     - **A full storage is reported:** a record or held-edits write that fails throws `StorageFailed`, and the keys it replaces (an earlier build's copy or held change, the held edits being restored) stay until the new write succeeds. An edit that can't be stored shows a "storage is full" notice. An expiry whose hold can't be stored still forgets the account. Unit tests cover quota failures.
+  - **Review round 9 (Sol 8.0 on `fb2fc17`):**
+    - **Unsent edits are never dropped silently at expiry:** if storage is full, the account's copy (being removed anyway) is freed and only the unsent edits are written again; if that also fails, a notice says they were lost. Importing signed-out places waits for the account's copy to be stored before clearing the signed-out copy.
+    - **Restore and discard read the time once they hold the account lock**, so an offer that expired while queued is refused (tested).
+    - **The held-edits offer is built from one read under the account lock**, released before the user is asked.
+    - **A restore that fails on a full storage says so** and leaves the edits held, offered again next time.
   - **Before deploying:** see `docs/google-cost.md` → Rollout (migrations first, then the function, then the web and app builds; rotate the old keys).
 
 - **Lower Google cost.**
