@@ -39,7 +39,7 @@ import { fetchRoutes } from './lib/routing'
 import { endedSession, persistedSession, sessionIdOf, signOut, supabase, tidiedAuthURL } from './lib/supabase'
 import {
   claimLegacy, clearImportable, commitTo, discardQuarantine, endAccount, fetchRemote, importable, setSessionCheck, loadLocal, loadRecord, mergeImport, editLocal, syncAccount, ClockAhead,
-  clearHeld, heldPending, markUserSignOut, userSignedOut, sessionTag, localKey, locked, pushRemote, quarantined, restoreHeld, saveGuest, SyncConflict, verifyQuarantine, visibleSnapshot,
+  discardHeld, heldPending, heldRevision, markUserSignOut, userSignedOut, sessionTag, localKey, locked, pushRemote, quarantined, restoreHeld, saveGuest, SyncConflict, verifyQuarantine, visibleSnapshot,
   type OwnedSnapshot, type Owner, type Snapshot,
 } from './lib/sync'
 import { newUUID, type Place, type RecentSearch, type Route, type TravelMode } from './lib/types'
@@ -345,13 +345,18 @@ export default function App() {
     if (!heldPending(id)) return
     await locked(`kova-held:${id}`, async () => {
       const edits = heldPending(id) // another tab may have just handled it
+      const revision = heldRevision(id)
       if (!edits || ownerRef.current !== id) return
+      const session = sessionTagRef.current ?? ''
       if (window.confirm('Some changes to your saved places weren’t sent before your session ended. Add them to your account now?')) {
-        const rec = await restoreHeld(id, edits, undefined, sessionTagRef.current ?? '')
+        // Re-read under the account lock: if the held edits changed while the user was asked, keep
+        // them for the next offer rather than apply a stale copy.
+        const rec = await restoreHeld(id, edits, undefined, session, revision).catch(() => null)
+        if (!rec) return
         if (ownerRef.current === id) setOwned((prev) => (prev.owner === id ? { owner: id, snap: rec.local } : prev))
         if (syncIdentity.current === id) await runSync(id).catch((error: unknown) => syncFailed(id, error))
       } else if (window.confirm('Discard those changes? Cancel keeps them to offer next time (for up to 48 hours).')) {
-        clearHeld(id)
+        await discardHeld(id, revision)
       }
     }, { ifAvailable: true })
   }, [runSync, syncFailed])

@@ -210,11 +210,10 @@ function migrateV2(id: string): SyncRecord {
     base,
     dirty: !!pending || (!synced && hasContent(newest)),
   }
-  for (const key of Object.values(v2)) writeJSON(key(id), null)
   return rec
 }
 
-/** This account's record on this device (an empty one when there is none). */
+/** This account's record on this device (an empty one when there is none). Never writes. */
 export function loadRecord(id: string): SyncRecord {
   const rec = parseRecord(readJSON(recordKey(id)))
   if (rec) return rec
@@ -224,10 +223,9 @@ export function loadRecord(id: string): SyncRecord {
   } catch {
     // Storage blocked.
   }
-  if (!legacy) return { v: 3, rev: 0, local: emptySnapshot(), base: null, dirty: false }
-  const migrated = migrateV2(id)
-  writeJSON(recordKey(id), migrated)
-  return migrated
+  // Read only: the earlier keys become the record when it is next written (updateRecord, with its
+  // session check), and are removed then.
+  return legacy ? migrateV2(id) : { v: 3, rev: 0, local: emptySnapshot(), base: null, dirty: false }
 }
 
 /** Runs `fn` holding the named lock, across this browser's tabs (navigator.locks); without
@@ -243,8 +241,9 @@ export function locked<T>(name: string, fn: () => Promise<T> | T, opts: { ifAvai
   // No navigator.locks: an ifAvailable lock is a claim in localStorage (shared by the tabs), taken
   // only when nobody else's is fresh, and given up afterwards; an abandoned one lapses after TTL.
   if (opts.ifAvailable) {
-    if (!claim(name)) return Promise.resolve(undefined)
-    return Promise.resolve().then(fn).finally(() => unclaim(name))
+    const token = claim(name)
+    if (!token) return Promise.resolve(undefined)
+    return Promise.resolve().then(fn).finally(() => unclaim(name, token))
   }
   const run = (tabChains.get(name) ?? Promise.resolve()).catch(() => {}).then(fn)
   tabChains.set(name, run.catch(() => {}))
@@ -259,16 +258,25 @@ export function setSessionCheck(check: (session: string) => boolean): void {
 }
 
 const CLAIM_TTL_MS = 2 * 60_000
-const tabId = Math.random().toString(36).slice(2)
 const claimKey = (name: string) => `kova.claim.${name}`
-export function claim(name: string, now = Date.now()): boolean {
+/** Claims this tab holds now, by name: the token each acquisition wrote. */
+const myClaims = new Map<string, string>()
+/** A one-tab claim in localStorage: refused while anyone's (this tab's included) is fresh;
+ *  otherwise a fresh random token is written and read back, and the claim is ours only if it is
+ *  still our token (another tab writing in between wins). Returns the token, or null. */
+export function claim(name: string, now = Date.now()): string | null {
+  if (myClaims.has(name)) return null // this tab is already inside it
   const held = readJSON(claimKey(name))
-  if (held && held.by !== tabId && typeof held.at === 'number' && now - held.at >= 0 && now - held.at < CLAIM_TTL_MS) return false
-  writeJSON(claimKey(name), { by: tabId, at: now })
-  return readJSON(claimKey(name))?.by === tabId // another tab's write in between wins
+  if (held && typeof held.at === 'number' && now - held.at >= 0 && now - held.at < CLAIM_TTL_MS) return null
+  const token = `${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`
+  writeJSON(claimKey(name), { by: token, at: now })
+  if (readJSON(claimKey(name))?.by !== token) return null
+  myClaims.set(name, token)
+  return token
 }
-function unclaim(name: string): void {
-  if (readJSON(claimKey(name))?.by === tabId) writeJSON(claimKey(name), null)
+export function unclaim(name: string, token: string): void {
+  if (myClaims.get(name) === token) myClaims.delete(name)
+  if (readJSON(claimKey(name))?.by === token) writeJSON(claimKey(name), null)
 }
 
 /** Read-modify-write of an account's record inside its lock, from the stored record. `fn` returns
@@ -277,11 +285,15 @@ function unclaim(name: string): void {
  *  the lock: a push or edit that finishes after its session ended never brings the account back. */
 export function updateRecord(id: string, fn: (rec: SyncRecord) => SyncRecord | null, session?: string): Promise<SyncRecord> {
   return locked(`kova-local:${id}`, () => {
-    if (session !== undefined && !sessionIsCurrent(session)) throw new SyncPaused('The session that made this change has ended')
     const rec = loadRecord(id)
     const next = fn(rec)
     if (!next) return rec
+    // Checked last, right before the write and in the same task (nothing in this tab can run in
+    // between). With Web Locks no other tab can either; without them (older browsers) another tab's
+    // sign-out could still land between this check and the write: best effort only there.
+    if (session !== undefined && !sessionIsCurrent(session)) throw new SyncPaused('The session that made this change has ended')
     writeJSON(recordKey(id), next)
+    for (const key of Object.values(v2)) writeJSON(key(id), null) // migrated into the record now
     return next
   })
 }
@@ -549,10 +561,28 @@ export function endAccount(owner: string, { hold }: { hold: boolean }): Promise<
 export function holdPending(owner: string, now = Date.now()): void {
   const rec = loadRecord(owner)
   if (!rec.dirty) return
-  // Edits already held (from an earlier expired session) stay too: the newer ones apply on top.
-  const earlier = heldPending(owner, now)
-  const edits = diffEdits(rec.base, rec.local)
-  writeJSON(heldKey(owner), { v: 3, heldAt: now, edits: earlier ? mergeEdits(earlier, edits) : edits })
+  // Each expired session's edits are a batch with its own time: an older batch still expires 48
+  // hours after it was held, however many later sessions add batches after it.
+  writeJSON(heldKey(owner), { v: 4, batches: [...heldBatches(owner, now), { heldAt: now, edits: diffEdits(rec.base, rec.local) }] })
+}
+
+interface HeldBatch { heldAt: number; edits: Edits }
+/** The unexpired held batches, oldest first; expired ones (and an unreadable record) are pruned
+ *  from storage here. Reads the v3 single-batch shape too. */
+function heldBatches(owner: string, now: number): HeldBatch[] {
+  migrateHeldV2(owner, now)
+  const rec = readJSON(heldKey(owner))
+  if (!rec) return []
+  const raw: unknown[] = rec.v === 4 && Array.isArray(rec.batches) ? rec.batches : rec.v === 3 ? [{ heldAt: rec.heldAt, edits: rec.edits }] : []
+  const all = raw.map((b) => {
+    const x = b as { heldAt?: unknown; edits?: unknown }
+    const edits = asEdits(x?.edits)
+    return edits && typeof x.heldAt === 'number' ? { heldAt: x.heldAt, edits } : null
+  })
+  const fresh = all.filter((b): b is HeldBatch => !!b && now >= b.heldAt && now - b.heldAt <= HELD_FOR_MS)
+    .sort((a, b) => a.heldAt - b.heldAt)
+  if (fresh.length !== raw.length || rec.v !== 4) writeJSON(heldKey(owner), fresh.length ? { v: 4, batches: fresh } : null)
+  return fresh
 }
 
 function mergeLists<T extends { id: string }>(a: ListEdits<T>, b: ListEdits<T>): ListEdits<T> {
@@ -579,7 +609,7 @@ function migrateHeldV2(owner: string, now: number): void {
   const pending = asSnapshot(old.pending)
   const fresh = typeof old.heldAt === 'number' && now >= old.heldAt && now - old.heldAt <= HELD_FOR_MS
   if (pending && fresh && !readJSON(heldKey(owner))) {
-    writeJSON(heldKey(owner), { v: 3, heldAt: old.heldAt, edits: diffEdits(asSnapshot(old.base), pending) })
+    writeJSON(heldKey(owner), { v: 4, batches: [{ heldAt: old.heldAt, edits: diffEdits(asSnapshot(old.base), pending) }] })
     if (!readJSON(heldKey(owner))) return // not stored (storage full or blocked): keep the old one
   }
   writeJSON(v2HeldKey(owner), null)
@@ -592,28 +622,48 @@ function asEdits(v: unknown): Edits | null {
   return e && typeof e.addOnly === 'boolean' && ok(e.favorites) && ok(e.recents) ? e as Edits : null
 }
 
-/** The edits held for this account, if any and less than 48 hours old (older ones are dropped). */
+/** The edits held for this account (every unexpired batch, applied in order), or null. */
 export function heldPending(owner: string, now = Date.now()): Edits | null {
-  migrateHeldV2(owner, now)
-  const rec = readJSON(heldKey(owner))
-  const edits = asEdits(rec?.edits)
-  if (!rec || rec.v !== 3 || !edits || typeof rec.heldAt !== 'number' || now - rec.heldAt > HELD_FOR_MS || now < rec.heldAt) {
-    if (rec) writeJSON(heldKey(owner), null)
-    return null
-  }
-  return edits
+  const batches = heldBatches(owner, now)
+  return batches.length ? batches.map((b) => b.edits).reduce(mergeEdits) : null
 }
 
+/** What is held now, as stored, to tell whether it changed between an offer and its answer. */
+export function heldRevision(owner: string): string {
+  try {
+    return localStorage.getItem(heldKey(owner)) ?? ''
+  } catch {
+    return ''
+  }
+}
+
+export class HeldChanged extends Error {}
+
 /** Adds the held edits to the account's current copy as unsent edits (with whatever this browser
- *  already had unsent), then drops the held copy: only after the merged copy is stored. */
-export async function restoreHeld(owner: string, edits: Edits, now = syncNow(), session?: string): Promise<SyncRecord> {
+ *  already had unsent), then drops the held copy, all inside the account's lock. With `revision`
+ *  (heldRevision when the user was asked), nothing happens (HeldChanged) if the held edits have
+ *  changed since: another tab restored or discarded them, or a session added a batch. */
+export async function restoreHeld(owner: string, edits: Edits, now = syncNow(), session?: string, revision?: string): Promise<SyncRecord> {
   const rec = await updateRecord(owner, (r) => {
+    if (revision !== undefined && heldRevision(owner) !== revision) throw new HeldChanged('Held edits changed')
     const updatedAt = new Date(Math.max(now, after(r.local.updatedAt), after(r.base?.updatedAt))).toISOString()
     const local = applyDiff(r.local, edits, updatedAt)
     return sameContent(local, r.local) ? null : { ...r, rev: r.rev + 1, dirty: true, local }
   }, session)
-  clearHeld(owner)
+  await locked(`kova-local:${owner}`, () => {
+    if (revision === undefined || heldRevision(owner) === revision) clearHeld(owner)
+  })
   return rec
+}
+
+/** The user discarded the held edits: dropped inside the account's lock, and only if they are
+ *  still what was offered (`revision`). False when they changed meanwhile. */
+export function discardHeld(owner: string, revision: string): Promise<boolean> {
+  return locked(`kova-local:${owner}`, () => {
+    if (heldRevision(owner) !== revision) return false
+    clearHeld(owner)
+    return true
+  })
 }
 
 /** Drops the held edits (restored, or discarded by the user). */

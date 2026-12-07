@@ -378,6 +378,27 @@ test('a signed-in user’s photo requests carry the day’s photo ticket', async
   for (const u of photos) expect(new URL(u).searchParams.get('t')).toMatch(/^\d{10}\.[0-9a-f]{64}\.[0-9a-f]{32}$/)
 })
 
+test('a tab shown again after its photo ticket ran out gets a new one at once, not at its next timer', async ({ page }) => {
+  await signedInAs(page, USER_A)
+  const asks: number[] = []
+  // A ticket whose window ends in one second; the page's own renewal timer is at least 30 s away.
+  await page.route('**/functions/v1/google/photo-ticket', (r) => {
+    if (r.request().method() !== 'POST') return r.fallback() // CORS preflight: the shared mock
+    asks.push(Date.now())
+    return r.fulfill({ json: { ticket: `2026120508.${'a'.repeat(64)}.${'b'.repeat(32)}`, window: '2026120508', secondsLeft: 1 }, headers: { 'Access-Control-Allow-Origin': '*' } })
+  })
+  await page.goto('/')
+  await expect.poll(() => asks.length).toBe(1)
+  await page.waitForTimeout(1500)
+  expect(asks).toHaveLength(1) // no request while the tab stays hidden from view (no event)
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  await expect.poll(() => asks.length, { timeout: 5_000 }).toBe(2)
+  // Shown again while the ticket is still good: nothing is asked.
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  await page.waitForTimeout(500)
+  expect(asks).toHaveLength(2)
+})
+
 test('signing out while Auth is down still ends the session here and removes the account’s copy', async ({ page }) => {
   await signedInAs(page, USER_A, { [`kova.snapshot.v2.user.${USER_A}`]: snap('Alpha Secret Place') })
   await page.route('**/auth/v1/logout**', (r) => r.fulfill({ status: 503, json: { message: 'unavailable' } }))

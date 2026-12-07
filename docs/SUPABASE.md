@@ -56,10 +56,15 @@ Disabled speed limits hide signs and the viewport control, abort overlay work an
 
 - Each account's places are one record in localStorage (`kova.sync.v3.user.<id>`): the copy shown, the
   server copy it was last reconciled with (with its database `version`), and whether it holds edits not
-  yet sent. Every tab edits it inside a `navigator.locks` lock, from the stored record.
+  yet sent. Every tab edits it inside a `navigator.locks` lock, from the stored record, and every write
+  checks, right before it is made, that the session it was made in is still the one stored (so nothing
+  is written back after a sign-out in any tab). Browsers without Web Locks get a per-tab queue and the
+  same last-moment session check: cross-tab safety there is best effort (another tab's sign-out could
+  land between the check and the write).
 - Signing out removes it. If the session **expires** on its own with edits unsent, only those edits (the
   places added, changed or removed, not the rest of the account's places) are kept, under
-  `kova.held.v3.user.<id>`, for **48 hours**, and offered once (in one tab) when the same account signs in
+  `kova.held.v3.user.<id>`, for **48 hours** (each expired session's edits are a batch with its own
+  48 hours; a later one doesn't extend an earlier one), and offered once (in one tab) when the same account signs in
   again. Nothing is kept after a sign-out the user asked for or a session revoked by "sign out everywhere".
   The privacy policy (kova-privacy) should say so.
 - Photo URLs carry a photo ticket that changes every 4 hours (6 times a day), so the browser's HTTP cache

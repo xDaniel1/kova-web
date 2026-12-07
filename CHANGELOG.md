@@ -56,6 +56,11 @@
     - **Identical Bus Time misses share one reservation:** the shared promise (reservation and call) is published before anything is awaited.
     - **A Gemini answer is returned even if settling its reservation fails** (logged as `GOOGLE_SPEND_ALERT`).
     - **The photo ticket is re-checked when the page is shown again,** so a tab that slept through its renewal catches up.
+  - **Review round 7 (Sol 8.2 on `31cfc6f`):**
+    - **Every write to an account's record is session-checked, the migration from the previous build included:** reading never writes; the earlier keys become the record (and are removed) on its next checked write. The session is re-read right before each write; without Web Locks that makes cross-tab safety best effort, as documented.
+    - **Each expired session's held edits keep their own 48 hours:** they are stored as batches, pruned one by one, so a later expiry no longer keeps older edits alive.
+    - **The held-edits offer is answered against what was offered:** restoring or discarding re-reads the held edits under the account lock and does nothing if they changed meanwhile. Without Web Locks, the one-tab claim uses a fresh token per acquisition (written, then read back) and refuses re-entry in the same tab.
+    - **Tests:** the no-Web-Locks paths now run without Node's own `navigator.locks`; a browser test covers the photo-ticket check when a tab is shown again.
   - **Before deploying:** see `docs/google-cost.md` → Rollout (migrations first, then the function, then the web and app builds; rotate the old keys).
 
 - **Lower Google cost.**
