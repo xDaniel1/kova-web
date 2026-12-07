@@ -28,7 +28,7 @@ describe('local copies are per account', () => {
   it('each account and the signed-out copy have their own key', async () => {
     await editLocal('user-a', addFav('a'))
     await editLocal('user-b', addFav('b'))
-    saveGuest(withFav('guest'))
+    await saveGuest(withFav('guest'))
     expect(ids(loadLocal('user-a'))).toEqual(['a'])
     expect(ids(loadLocal('user-b'))).toEqual(['b'])
     expect(ids(loadLocal(null))).toEqual(['guest'])
@@ -152,14 +152,38 @@ describe('owner and places change together', () => {
 })
 
 describe('importing places saved while signed out', () => {
-  it('offers only the guest copy, and nothing when it is empty', () => {
+  it('offers only the guest copy, and nothing when it is empty', async () => {
     expect(importable()).toBeNull()
-    saveGuest(withFav('guest', '2026-11-01T00:00:00Z', 40))
+    await saveGuest(withFav('guest', '2026-11-01T00:00:00Z', 40))
     storage.set(QUARANTINE_KEY, JSON.stringify(withFav('old', '2026-10-01T00:00:00Z', 42)))
     expect(importable()?.favorites.map((f) => f.id)).toEqual(['guest'])
-    clearImportable()
+    await clearImportable(importable()!)
     expect(importable()).toBeNull()
     expect(quarantined()).not.toBeNull() // the import never touches the quarantine
+  })
+  it('a place another signed-out tab saves while the account write is queued survives the import', async () => {
+    const shown = withFav('guest', '2026-11-01T00:00:00Z', 40)
+    await saveGuest(shown)
+    const incoming = importable()!
+    // The import's account write waits behind another operation on the account.
+    let release!: () => void
+    const busy = locked('kova-local:user-a', () => new Promise<void>((r) => { release = r }))
+    const imported = editLocal('user-a', (s) => mergeImport(s, incoming)).then(() => clearImportable(incoming))
+    // Meanwhile a signed-out tab saves another place (its copy: the shown one plus the new place).
+    await saveGuest({ ...shown, favorites: [...shown.favorites, fav('later', 39)], updatedAt: '2026-11-02T00:00:00.000Z' })
+    release()
+    await busy
+    await imported
+    expect(ids(loadLocal('user-a'))).toEqual(['guest'])
+    expect(importable()?.favorites.map((f) => f.id)).toEqual(['later']) // only what was imported went
+    // A guest write queued behind the clear lands after it, never undone by it.
+    let hold!: () => void
+    const guestBusy = locked('kova-guest', () => new Promise<void>((r) => { hold = r }))
+    const clear = clearImportable(importable()!)
+    const save = saveGuest(withFav('newest', '2026-11-03T00:00:00Z', 38))
+    hold()
+    await Promise.all([guestBusy, clear, save])
+    expect(importable()?.favorites.map((f) => f.id)).toEqual(['newest'])
   })
   it('adds only places the account doesn’t have (by id or spot), keeps recents newest first', () => {
     const account: Snapshot = { favorites: [fav('a', 40, -73)], recents: [recent('r1', '2026-11-03T00:00:00Z')], updatedAt: '2026-11-03T00:00:00Z' }

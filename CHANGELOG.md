@@ -70,6 +70,7 @@
     - **Restore and discard read the time once they hold the account lock**, so an offer that expired while queued is refused (tested).
     - **The held-edits offer is built from one read under the account lock**, released before the user is asked.
     - **A restore that fails on a full storage says so** and leaves the edits held, offered again next time.
+  - **Before the Opus review (Sol 8.5 on `2ba9d71`):** importing (or discarding) signed-out places removes only what was shown, under a lock shared with every signed-out write, so a place another signed-out tab saved while the account write was pending stays and is offered again. Regression test with the account write queued while another tab updates the signed-out copy.
   - **Before deploying:** see `docs/google-cost.md` → Rollout (migrations first, then the function, then the web and app builds; rotate the old keys).
 
 - **Lower Google cost.**

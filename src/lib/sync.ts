@@ -216,10 +216,13 @@ export function loadLocal(owner: Owner): Snapshot {
   return owner ? loadRecord(owner).local : read(GUEST_KEY) ?? emptySnapshot()
 }
 
-/** The signed-out copy only; an account's copy changes through editLocal. */
-export function saveGuest(snapshot: Snapshot): void {
-  write(GUEST_KEY, snapshot)
+/** The signed-out copy only; an account's copy changes through editLocal. Written under the
+ *  `kova-guest` lock that clearImportable also takes, so an import in another tab never removes a
+ *  place saved here meanwhile. Writes from one tab keep their order (the lock's queue). */
+export function saveGuest(snapshot: Snapshot): Promise<void> {
+  return locked(GUEST_LOCK, () => write(GUEST_KEY, snapshot))
 }
+const GUEST_LOCK = 'kova-guest'
 
 function asServerCopy(v: unknown): ServerCopy | null {
   const snap = asSnapshot(v)
@@ -424,9 +427,25 @@ export function importable(): Snapshot | null {
   return hasContent(guest) ? guest : null
 }
 
-/** Drops the guest copy (after an import, or when the user discards it). */
-export function clearImportable(): void {
-  write(GUEST_KEY, null)
+/** Drops what was imported (or discarded) from the guest copy: `shown` is the copy importable()
+ *  returned. Under the guest writers' lock, the stored copy is removed only if it is still exactly
+ *  that; if another signed-out tab saved meanwhile, only the places that were shown (same id, same
+ *  content) go and the rest stays, to be offered again. */
+export function clearImportable(shown: Snapshot): Promise<void> {
+  return locked(GUEST_LOCK, () => {
+    const now = read(GUEST_KEY)
+    if (!now) return
+    if (JSON.stringify(now) === JSON.stringify(shown)) return write(GUEST_KEY, null)
+    const gone = (list: { id: string }[]) => new Set(list.map((x) => JSON.stringify(x)))
+    const favs = gone(shown.favorites)
+    const recs = gone(shown.recents)
+    const rest: Snapshot = {
+      ...now,
+      favorites: now.favorites.filter((f) => !favs.has(JSON.stringify(f))),
+      recents: now.recents.filter((r) => !recs.has(JSON.stringify(r))),
+    }
+    write(GUEST_KEY, hasContent(rest) ? rest : null)
+  })
 }
 
 const near = (a: { latitude: number; longitude: number }, b: { latitude: number; longitude: number }) =>

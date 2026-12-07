@@ -400,7 +400,7 @@ export default function App() {
       setOwned((prev) => {
         if (ownerRef.current !== null) return prev
         const nextState = commitTo(prev, null, update, new Date().toISOString())
-        if (nextState !== prev) saveGuest(nextState.snap)
+        if (nextState !== prev) void saveGuest(nextState.snap)
         return nextState
       })
       return Promise.resolve(true)
@@ -443,13 +443,16 @@ export default function App() {
       return { favorites: merged.favorites, recents: merged.recents }
     })
     if (!stored) return
-    clearImportable()
-    setImportOffer(null)
+    // Only what was imported leaves the guest copy (a place another signed-out tab saved meanwhile
+    // stays, and is offered again).
+    await clearImportable(incoming)
+    setImportOffer(importable())
   }, [commit])
-  const discardGuestPlaces = useCallback(() => {
-    clearImportable()
-    setImportOffer(null)
-  }, [])
+  const discardGuestPlaces = useCallback(async () => {
+    const shown = importOffer ?? importable()
+    if (shown) await clearImportable(shown)
+    setImportOffer(importable())
+  }, [importOffer])
   /** Sign-out: any change of this account's that hasn't reached the server is sent first; if that
    *  fails the user is asked before it is dropped. Then the account's copy leaves this device. */
   const signOutClean = useCallback(async () => {
