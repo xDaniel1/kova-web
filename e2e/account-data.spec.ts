@@ -10,10 +10,22 @@ const b64 = (o: unknown) => Buffer.from(JSON.stringify(o)).toString('base64url')
 const fav = (id: string, title: string) => ({ id, title, subtitle: 'Test', latitude: 40.75, longitude: -73.98 })
 const snap = (title: string) => ({ favorites: [fav(`id-${title}`, title)], recents: [], updatedAt: '2026-12-01T00:00:00.000Z' })
 
+/** The database's version, counted up by every accepted write (the newest-wins trigger). */
+let serverVersion = 1
 function confirmSnapshot(route: Route) {
   const { updated_at } = route.request().postDataJSON()
-  return route.fulfill({ status: 200, json: [{ updated_at }] })
+  return route.fulfill({ status: 200, json: [{ updated_at, version: ++serverVersion }] })
 }
+const REC = `kova.sync.v3.user.${USER_A}`
+type Rec = { v: 3; rev: number; dirty: boolean; local: { favorites: unknown[]; recents: unknown[]; updatedAt: string }; base: unknown }
+/** A change that hasn't reached the server (as after a failed push), written as the app writes one. */
+async function setUnsent(page: Page, local: Rec['local']) {
+  await page.evaluate(([k, v]) => {
+    const rec = JSON.parse(localStorage.getItem(k) ?? 'null') as Rec | null
+    localStorage.setItem(k, JSON.stringify({ v: 3, rev: (rec?.rev ?? 0) + 1, dirty: true, base: rec?.base ?? null, local: JSON.parse(v) }))
+  }, [REC, JSON.stringify(local)] as const)
+}
+const record = (page: Page) => page.evaluate((k) => JSON.parse(localStorage.getItem(k) ?? 'null') as Rec | null, REC)
 
 function sessionFor(userId: string, expiresIn = 3600) {
   const exp = Math.floor(Date.now() / 1000) + expiresIn
@@ -63,7 +75,7 @@ test('signing out with Saved open never shows the account’s places again and l
   await expect(page.getByText('Guest Corner')).toBeVisible() // the signed-out copy
   await expect(page.getByText('Alpha Secret Place')).toHaveCount(0)
   expect(await page.evaluate(() => (window as unknown as { leaked: boolean }).leaked)).toBe(false)
-  expect(await page.evaluate((k) => localStorage.getItem(k), `kova.snapshot.v2.user.${USER_A}`)).toBeNull()
+  expect(await page.evaluate(() => Object.keys(localStorage).filter((k) => k.includes('.user.')))).toEqual([])
 })
 
 test('the old shared key is never shown when nobody is signed in', async ({ page }) => {
@@ -91,7 +103,7 @@ test('places added before the first sync finishes join the account’s server co
   await page.route('**/rest/v1/sync_snapshots**', async (r) => {
     if (r.request().method() === 'GET') {
       await held
-      return r.fulfill({ json: { favorites: [fav('id-phone', 'Phone Favourite')], recents: [], updated_at: '2026-12-01T00:00:00.000Z' } })
+      return r.fulfill({ json: { favorites: [fav('id-phone', 'Phone Favourite')], recents: [], updated_at: '2026-12-01T00:00:00.000Z', version: 1 } })
     }
     pushes.push(r.request().postDataJSON())
     return confirmSnapshot(r)
@@ -126,14 +138,14 @@ test('signing out sends an unsynced change first, then removes the account’s c
   await expect.poll(() => pushes.length).toBeGreaterThan(0) // the first sync is done
   // A change that hasn't reached the server (as after a failed push).
   failPushes = true
-  await page.evaluate(([k, v]) => localStorage.setItem(k, v), [`kova.pending.v2.user.${USER_A}`, JSON.stringify(pending)] as const)
+  await setUnsent(page, pending)
   // The push fails: the user is asked, and keeping the account signed in keeps the change.
   const asked = page.waitForEvent('dialog')
   await page.getByRole('button', { name: /^Account:/ }).click()
   await page.getByRole('button', { name: 'Sign out' }).click()
   await (await asked).dismiss()
   await expect(page.getByRole('button', { name: /^Account:/ })).toBeVisible()
-  expect(await page.evaluate((k) => localStorage.getItem(k), `kova.pending.v2.user.${USER_A}`)).not.toBeNull()
+  expect((await record(page))?.dirty).toBe(true)
   // The push works now: signing out sends the change, then nothing of the account is left.
   failPushes = false
   await page.getByRole('button', { name: /^Account:/ }).click()
@@ -151,11 +163,11 @@ test('a write the server skipped (another device wrote first) is not taken as sy
     [`kova.snapshot.v2.user.${USER_A}`]: base, [`kova.synced.v2.user.${USER_A}`]: 1,
     [`kova.pending.v2.user.${USER_A}`]: pending, [`kova.pending-base.v2.user.${USER_A}`]: { pendingAt: pending.updatedAt, base },
   })
-  const phone = { favorites: [...base.favorites, fav('id-phone', 'Phone Place')], recents: [], updated_at: '2026-12-05T00:00:00.000Z' }
+  const phone = { favorites: [...base.favorites, fav('id-phone', 'Phone Place')], recents: [], updated_at: '2026-12-05T00:00:00.000Z', version: 2 }
   let phoneWrote = false
   const writes: { url: string; body: { favorites: { title: string }[] } }[] = []
   await page.route('**/rest/v1/sync_snapshots**', (r) => {
-    if (r.request().method() === 'GET') return r.fulfill({ json: phoneWrote ? phone : { favorites: base.favorites, recents: [], updated_at: base.updatedAt } })
+    if (r.request().method() === 'GET') return r.fulfill({ json: phoneWrote ? phone : { favorites: base.favorites, recents: [], updated_at: base.updatedAt, version: 1 } })
     writes.push({ url: r.request().url(), body: r.request().postDataJSON() })
     if (writes.length === 1) {
       phoneWrote = true // the phone's newer copy landed first: the conditional update matches no row
@@ -166,31 +178,46 @@ test('a write the server skipped (another device wrote first) is not taken as sy
   await page.goto('/')
   await page.getByRole('button', { name: /^Saved/ }).click()
   await expect.poll(() => writes.length, { timeout: 15_000 }).toBeGreaterThan(1)
-  expect(decodeURIComponent(writes[0].url)).toContain('updated_at=eq.2026-12-01')
+  expect(decodeURIComponent(writes[0].url)).toContain('version=eq.1')
+  expect(decodeURIComponent(writes[1].url)).toContain('version=eq.2')
   expect(writes[1].body.favorites.map((f) => f.title).sort()).toEqual(['Alpha Secret Place', 'Phone Place', 'Unsynced Place'])
   await expect(page.getByText('Phone Place')).toBeVisible()
-  await expect.poll(() => page.evaluate((k) => localStorage.getItem(k), `kova.pending.v2.user.${USER_A}`)).toBeNull()
+  await expect.poll(async () => (await record(page))?.dirty).toBe(false)
 })
 
 /** A sync_snapshots row on a fake server that behaves like PostgREST with the newest-wins trigger:
- *  conditional updates match only the stored version, a first write only creates the row. */
+ *  conditional updates match only the stored version, a first write only creates the row. A write
+ *  can be held (`hold()`) until the test releases it, as a slow network would. */
 function fakeSnapshotServer(initial: { favorites: unknown[]; recents: unknown[]; updated_at: string } | null) {
-  const state = { row: initial, writes: 0 }
-  const handle = (r: Route) => {
+  const state = { row: initial ? { ...initial, version: 1 } : null, writes: 0 }
+  let gate: Promise<void> | null = null
+  let held = false
+  const handle = async (r: Route) => {
     const req = r.request()
     if (req.method() === 'GET') return r.fulfill({ json: state.row ?? [] })
     state.writes++
+    if (gate) {
+      held = true
+      await gate
+    }
     const body = req.postDataJSON() as { favorites: unknown[]; recents: unknown[]; updated_at: string }
-    const expected = /updated_at=eq\.([^&]+)/.exec(req.url())?.[1]
-    const matches = expected === undefined ? state.row === null : !!state.row && Date.parse(decodeURIComponent(expected)) === Date.parse(state.row.updated_at)
+    const expected = /version=eq\.(\d+)/.exec(req.url())?.[1]
+    const matches = expected === undefined ? state.row === null : !!state.row && Number(expected) === state.row.version
     if (!matches) return r.fulfill({ status: 200, json: [] })
-    state.row = { favorites: body.favorites, recents: body.recents, updated_at: body.updated_at }
-    return r.fulfill({ status: 200, json: [{ updated_at: body.updated_at }] })
+    state.row = { favorites: body.favorites, recents: body.recents, updated_at: body.updated_at, version: (state.row?.version ?? 0) + 1 }
+    return r.fulfill({ status: 200, json: [{ updated_at: body.updated_at, version: state.row.version }] })
   }
-  return { state, handle }
+  let release = () => {}
+  return {
+    state, handle,
+    hold() { held = false; gate = new Promise<void>((done) => { release = () => { gate = null; done() } }) },
+    release: () => release(),
+    isHolding: () => held,
+  }
 }
+const ids = (server: ReturnType<typeof fakeSnapshotServer>) => (server.state.row?.favorites as { id: string }[]).map((f) => f.id).join()
 
-test('two tabs of one account: each tab’s removal sticks, neither brings the other’s back', async ({ page, context }) => {
+test('two tabs of one account: edits made at once in both tabs all stick, neither brings the other’s back', async ({ page, context }) => {
   const server = fakeSnapshotServer({ favorites: [fav('p1', 'Place One'), fav('p2', 'Place Two'), fav('p3', 'Place Three')], recents: [], updated_at: '2026-12-01T00:00:00.000Z' })
   const open = async (tab: Page) => {
     await signedInAs(tab, USER_A, { [`kova.synced.v2.user.${USER_A}`]: 1 })
@@ -202,41 +229,81 @@ test('two tabs of one account: each tab’s removal sticks, neither brings the o
   await open(page)
   const tabB = await context.newPage()
   await open(tabB)
-  // Tab A removes one place and its push lands.
+  // Tab A removes one place; its push is still in flight when tab B, which hasn't heard of it yet,
+  // removes another straight away.
+  server.hold()
   await page.getByRole('button', { name: 'Remove Place One' }).click()
-  await expect.poll(() => (server.state.row?.favorites as { id: string }[]).map((f) => f.id).join()).toBe('p2,p3')
-  // Tab B sees it gone (it reloads the shared copy) before making its own change.
-  await expect(tabB.getByText('Place One')).toHaveCount(0)
+  await expect.poll(server.isHolding).toBe(true)
   await tabB.getByRole('button', { name: 'Remove Place Two' }).click()
-  await expect.poll(() => (server.state.row?.favorites as { id: string }[]).map((f) => f.id).join(), { timeout: 15_000 }).toBe('p3')
-  await expect(page.getByText('Place Two')).toHaveCount(0)
-  await expect(page.getByText('Place One')).toHaveCount(0)
-  await expect.poll(() => page.evaluate((k) => localStorage.getItem(k), `kova.pending.v2.user.${USER_A}`)).toBeNull()
+  server.release()
+  await expect.poll(() => ids(server), { timeout: 15_000 }).toBe('p3')
+  for (const tab of [page, tabB]) {
+    await expect(tab.getByText('Place One')).toHaveCount(0)
+    await expect(tab.getByText('Place Two')).toHaveCount(0)
+    await expect(tab.getByText('Place Three')).toBeVisible()
+  }
+  await expect.poll(async () => (await record(page))?.dirty).toBe(false)
   await tabB.close()
+})
+
+test('a place saved and then removed while the save is still being sent ends up removed', async ({ page }) => {
+  // Two places at different spots (Save/Saved matches a place by where it is).
+  const server = fakeSnapshotServer({ favorites: [fav('p1', 'Place One'), { ...fav('p2', 'Place Two'), latitude: 40.70, longitude: -74.01 }], recents: [], updated_at: '2026-12-01T00:00:00.000Z' })
+  await signedInAs(page, USER_A, { [`kova.synced.v2.user.${USER_A}`]: 1 })
+  await page.route('**/rest/v1/sync_snapshots**', server.handle)
+  await page.goto('/')
+  await page.getByRole('button', { name: /^Saved/ }).click()
+  await page.getByRole('button', { name: 'Place One Test', exact: true }).click()
+  const toggle = page.locator('.round-actions button').nth(1) // Save / Saved
+  // Unsave it and let that land, so the next step is a fresh save.
+  await expect(toggle).toHaveText(/Saved$/)
+  await toggle.click()
+  await expect.poll(() => ids(server)).toBe('p2')
+  // Save it again; while that push is in flight, unsave it.
+  const before = server.state.row!.version
+  server.hold()
+  await toggle.click()
+  await expect.poll(server.isHolding).toBe(true)
+  await expect(toggle).toHaveText(/Saved$/)
+  await toggle.click()
+  await expect(toggle).toHaveText(/Save$/)
+  server.release()
+  // The save landed first (one version); the removal made during it was still unsent, and went
+  // next (a second version), so the server ends without the place.
+  await expect.poll(() => server.state.row!.version, { timeout: 15_000 }).toBe(before + 2)
+  expect(ids(server)).toBe('p2')
+  await expect.poll(async () => (await record(page))?.dirty).toBe(false)
+  expect((await record(page))?.local.favorites).toHaveLength(1)
 })
 
 test('a sign-out the user didn’t ask for (expired session) keeps the unsent change and offers it at the next sign-in', async ({ page }) => {
   await page.clock.install()
-  const pending = { favorites: [fav('id-new', 'Unsent Place')], recents: [], updatedAt: '2026-12-04T00:00:00.000Z' }
+  const pending = { favorites: [...snap('Alpha Secret Place').favorites, fav('id-new', 'Unsent Place')], recents: [], updatedAt: '2026-12-04T00:00:00.000Z' }
   await signedInAs(page, USER_A, { [`kova.snapshot.v2.user.${USER_A}`]: snap('Alpha Secret Place'), [`kova.synced.v2.user.${USER_A}`]: 1 }, 150)
-  let down = true
+  let down = false
   const pushes: { favorites: { title: string }[] }[] = []
   await page.route('**/rest/v1/sync_snapshots**', (r) => {
-    if (r.request().method() === 'GET') return down ? r.fulfill({ status: 500, json: { message: 'down' } }) : r.fulfill({ json: [] })
+    if (r.request().method() === 'GET') return down ? r.fulfill({ status: 500, json: { message: 'down' } }) : r.fulfill({ json: { favorites: snap('Alpha Secret Place').favorites, recents: [], updated_at: '2026-12-01T00:00:00.000Z', version: 1 } })
     pushes.push(r.request().postDataJSON())
     return confirmSnapshot(r)
   })
-  // The refresh token was revoked (signed out everywhere): refreshing fails for good.
-  await page.route('**/auth/v1/token**', (r) => r.fulfill({ status: 400, json: { error: 'invalid_grant', error_description: 'Invalid Refresh Token: Revoked' } }))
+  // The session timed out: refreshing fails for good.
+  await page.route('**/auth/v1/token**', (r) => r.fulfill({ status: 400, json: { error_code: 'session_expired', msg: 'Session expired' } }))
   await page.goto('/')
   await expect(page.getByRole('button', { name: /^Account:/ })).toBeVisible()
-  await page.evaluate(([k, v]) => localStorage.setItem(k, v), [`kova.pending.v2.user.${USER_A}`, JSON.stringify(pending)] as const)
+  // Synced once (so the edit has a known base), then the server goes down and an edit stays unsent.
+  await expect.poll(async () => (await record(page))?.base).not.toBeNull()
+  down = true
+  await setUnsent(page, pending)
   // Past the access token's expiry: the next refresh fails and the session is gone.
   for (let i = 0; i < 8; i++) await page.clock.runFor(30_000)
   await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible({ timeout: 15_000 })
-  // Nothing of the account is shown or left in its normal places; the change is held aside.
+  // Nothing of the account is shown or left in its normal places; only the unsent edit is held.
   const keys = await page.evaluate(() => Object.keys(localStorage).filter((k) => k.includes('.user.')))
-  expect(keys).toEqual([`kova.held.v2.user.${USER_A}`])
+  expect(keys).toEqual([`kova.held.v3.user.${USER_A}`])
+  const held = await page.evaluate((k) => localStorage.getItem(k) ?? '', `kova.held.v3.user.${USER_A}`)
+  expect(held).toContain('Unsent Place')
+  expect(held).not.toContain('Alpha Secret Place') // a place the edit didn't touch is not kept
   // Signing in again as the same account offers it; accepting sends it.
   down = false
   await page.evaluate(([k, v]) => localStorage.setItem(k, v), [`sb-${REF}-auth-token`, JSON.stringify(sessionFor(USER_A))] as const)
@@ -244,7 +311,21 @@ test('a sign-out the user didn’t ask for (expired session) keeps the unsent ch
   await page.reload()
   await expect.poll(() => pushes.length, { timeout: 15_000 }).toBeGreaterThan(0)
   expect(pushes.at(-1)!.favorites.map((f) => f.title)).toContain('Unsent Place')
-  expect(await page.evaluate((k) => localStorage.getItem(k), `kova.held.v2.user.${USER_A}`)).toBeNull()
+  expect(pushes.at(-1)!.favorites.map((f) => f.title)).toContain('Alpha Secret Place')
+  expect(await page.evaluate((k) => localStorage.getItem(k), `kova.held.v3.user.${USER_A}`)).toBeNull()
+})
+
+test('a session revoked by “sign out everywhere” keeps nothing of the account, not even unsent edits', async ({ page }) => {
+  await page.clock.install()
+  await signedInAs(page, USER_A, { [`kova.snapshot.v2.user.${USER_A}`]: snap('Alpha Secret Place'), [`kova.synced.v2.user.${USER_A}`]: 1 }, 150)
+  await page.route('**/rest/v1/sync_snapshots**', (r) => r.fulfill({ status: 500, json: { message: 'down' } }))
+  await page.route('**/auth/v1/token**', (r) => r.fulfill({ status: 400, json: { error_code: 'refresh_token_not_found', msg: 'Invalid Refresh Token: Refresh Token Not Found' } }))
+  await page.goto('/')
+  await expect(page.getByRole('button', { name: /^Account:/ })).toBeVisible()
+  await setUnsent(page, { favorites: [fav('id-new', 'Unsent Place')], recents: [], updatedAt: '2026-12-04T00:00:00.000Z' })
+  for (let i = 0; i < 8; i++) await page.clock.runFor(30_000)
+  await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible({ timeout: 15_000 })
+  expect(await page.evaluate(() => Object.keys(localStorage).filter((k) => k.includes('.user.')))).toEqual([])
 })
 
 test('a signed-in user’s photo requests carry the day’s photo ticket', async ({ page }) => {
@@ -282,7 +363,7 @@ test('if the first merged push fails, sign-out sends the whole merged copy, neve
   let failPushes = true
   const pushes: { favorites: { title: string }[] }[] = []
   await page.route('**/rest/v1/sync_snapshots**', (r) => {
-    if (r.request().method() === 'GET') return r.fulfill({ json: { favorites: [fav('id-phone', 'Phone Favourite')], recents: [], updated_at: '2026-12-01T00:00:00.000Z' } })
+    if (r.request().method() === 'GET') return r.fulfill({ json: { favorites: [fav('id-phone', 'Phone Favourite')], recents: [], updated_at: '2026-12-01T00:00:00.000Z', version: 1 } })
     if (failPushes) return r.fulfill({ status: 500, json: { message: 'down' } })
     pushes.push(r.request().postDataJSON())
     return confirmSnapshot(r)
@@ -306,7 +387,7 @@ test('a change made just before the first sync never goes out afterwards as a pa
   await page.route('**/rest/v1/sync_snapshots**', async (r) => {
     if (r.request().method() === 'GET') {
       await held
-      return r.fulfill({ json: { favorites: [fav('id-phone', 'Phone Favourite')], recents: [], updated_at: '2026-12-01T00:00:00.000Z' } })
+      return r.fulfill({ json: { favorites: [fav('id-phone', 'Phone Favourite')], recents: [], updated_at: '2026-12-01T00:00:00.000Z', version: 1 } })
     }
     pushes.push(r.request().postDataJSON())
     return confirmSnapshot(r)
@@ -369,7 +450,7 @@ test('signing out while sync is paused asks before dropping changes that couldn�
   await signedInAs(page, USER_A, { [`kova.snapshot.v2.user.${USER_A}`]: snap('Alpha Secret Place') })
   await page.goto('/')
   await expect(page.getByRole('button', { name: /^Account:/ })).toBeVisible()
-  await page.evaluate(([k, v]) => localStorage.setItem(k, v), [`kova.pending.v2.user.${USER_A}`, JSON.stringify({ favorites: [fav('id-new', 'Paused Change')], recents: [], updatedAt: '2026-12-04T00:00:00.000Z' })] as const)
+  await setUnsent(page, { favorites: [fav('id-new', 'Paused Change')], recents: [], updatedAt: '2026-12-04T00:00:00.000Z' })
   let asked = 0
   page.once('dialog', (d) => { asked++; void d.dismiss() })
   await page.getByRole('button', { name: /^Account:/ }).click()
@@ -377,5 +458,5 @@ test('signing out while sync is paused asks before dropping changes that couldn�
   await page.getByRole('button', { name: 'Sign out' }).click()
   await expect.poll(() => asked).toBe(1)
   await expect(page.getByRole('button', { name: /^Account:/ })).toBeVisible()
-  expect(await page.evaluate((k) => localStorage.getItem(k), `kova.pending.v2.user.${USER_A}`)).not.toBeNull()
+  expect((await record(page))?.dirty).toBe(true)
 })

@@ -131,7 +131,7 @@ p { margin: 0; }
 .avatar-btn { position: relative; width: 40px; height: 40px; border-radius: 50%; overflow: hidden; background: var(--brand); color: #fff; font-weight: 600; font-size: 16px; box-shadow: var(--shadow); display: grid; place-items: center; }
 .avatar-btn img { width: 100%; height: 100%; object-fit: cover; }
 .sync-dot { position: absolute; right: 2px; bottom: 2px; width: 10px; height: 10px; border-radius: 50%; border: 2px solid var(--surface); background: var(--warn); }
-.sync-dot.error { background: var(--closed); }
+.sync-dot.error, .sync-dot.clock { background: var(--closed); }
 .account-menu { position: absolute; right: 0; top: 48px; width: 280px; background: var(--surface); border-radius: 16px; box-shadow: var(--shadow-lg); padding: 16px; display: flex; flex-direction: column; gap: 6px; }
 .account-menu button { margin-top: 8px; height: 36px; border: 1px solid var(--border); border-radius: 18px; font-weight: 500; }
 .account-menu button:hover { background: var(--surface-2); }

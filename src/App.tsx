@@ -2,7 +2,7 @@ import { updateFavorite, type FavoritePatch } from './lib/favorites'
 import type { User } from '@supabase/supabase-js'
 import type { Map as MapboxMap } from 'mapbox-gl'
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { AccountButton } from './components/AccountButton'
+import { AccountButton, type SyncState } from './components/AccountButton'
 import { CATEGORIES, CategoryChips } from './components/CategoryChips'
 import { DirectionsPanel, type When } from './components/DirectionsPanel'
 import { Icon } from './components/Icon'
@@ -36,10 +36,10 @@ import { listPlaces, photoTicketExpiry, setPhotoTicketUser, toPlace, type Nearby
 import { retrieve, reverseGeocode } from './lib/mapbox'
 import { deleteReport, fetchReports, flagReport, type Bounds, type TrafficReport } from './lib/reports'
 import { fetchRoutes } from './lib/routing'
-import { signOut, supabase, tidiedAuthURL } from './lib/supabase'
+import { sessionIdOf, sessionRevoked, signOut, supabase, tidiedAuthURL } from './lib/supabase'
 import {
-  claimLegacy, clearImportable, clearPending, commitTo, discardQuarantine, fetchRemote, forgetUser, hydrate, importable, loadLocal, loadPending, markSynced, mergeImport, wasSynced,
-  clearHeld, heldPending, holdPending, markUserSignOut, userSignedOut, loadPendingBase, localKey, pushRemote, quarantined, rebasePending, saveLocal, savePending, SyncConflict, verifyQuarantine, visibleSnapshot,
+  claimLegacy, clearImportable, commitTo, discardQuarantine, fetchRemote, forgetUser, importable, loadLocal, loadRecord, mergeImport, editLocal, syncAccount, ClockAhead,
+  clearHeld, heldPending, holdPending, markUserSignOut, userSignedOut, sessionTag, localKey, locked, pushRemote, quarantined, restoreHeld, saveGuest, SyncConflict, verifyQuarantine, visibleSnapshot,
   type OwnedSnapshot, type Owner, type Snapshot,
 } from './lib/sync'
 import { newUUID, type Place, type RecentSearch, type Route, type TravelMode } from './lib/types'
@@ -96,7 +96,7 @@ export default function App() {
   const [owned, setOwned] = useState<OwnedSnapshot>(() => ({ owner: null, snap: loadLocal(null) }))
   const [importOffer, setImportOffer] = useState<Snapshot | null>(null)
   const [legacyOffer, setLegacyOffer] = useState<Snapshot | null>(null)
-  const [syncState, setSyncState] = useState<'idle' | 'syncing' | 'error'>('idle')
+  const [syncState, setSyncState] = useState<SyncState>('idle')
   const [view, setView] = useState<View>(initialView)
   const privateViews = useRef(new Map<string, { search: string; view: View }>())
   const poppedView = useRef<View | null>(null)
@@ -156,13 +156,12 @@ export default function App() {
   const ownerRef = useRef<Owner>(null)
   const lastUserId = useRef<string | null>(null)
   const legacyClaimed = useRef(false)
-  // Pushes go out one at a time, in order, so an older snapshot can't land after a newer one.
-  const pushChain = useRef<Promise<void>>(Promise.resolve())
+  /** sessionTag of the current session, to recognise the user's own sign-out of it. */
+  const sessionTagRef = useRef<string | null>(null)
   const reportsGen = useRef(0)
   /** The account whose server copy has been fetched and merged this session. Until then nothing is
-   *  pushed for it (changes wait as pending), so a copy that hasn't seen the server can't replace it. */
+   *  pushed for it (changes wait as unsent), so a copy that hasn't seen the server can't replace it. */
   const hydrated = useRef<string | null>(null)
-  const remoteBase = useRef<Snapshot | null>(null)
   const [syncRevision, retrySync] = useState(0)
   useEffect(() => () => {
     if (pushTimer.current !== null) window.clearTimeout(pushTimer.current)
@@ -246,15 +245,16 @@ export default function App() {
         if (pushTimer.current) window.clearTimeout(pushTimer.current)
         pushTimer.current = null
         if (event === 'SIGNED_OUT') {
-          // A sign-out the user didn't ask for (session expired, signed out everywhere) keeps any
-          // unsent change aside, to offer when this account signs in again. One they asked for
-          // (here or in another tab) has already sent it or asked before dropping it.
-          if (!userSignedOut()) holdPending(previous)
-          forgetUser(previous, { keepHeld: true })
+          // A session that expired on its own keeps the account's unsent edits aside (only those,
+          // for 48 hours), to offer when this account signs in again. A sign-out the user asked for
+          // (here or in another tab; it has already sent them or asked before dropping them), or a
+          // session revoked by "sign out everywhere", leaves nothing of the account behind.
+          const asked = userSignedOut(sessionTagRef.current) || sessionRevoked()
+          if (!asked) holdPending(previous)
+          forgetUser(previous, { keepHeld: !asked })
           forgetCamera(previous)
         }
         hydrated.current = null
-        remoteBase.current = null
         privateViews.current.clear()
         void setPhotoTicketUser(null)
         history.replaceState(null, '', window.location.pathname)
@@ -274,6 +274,8 @@ export default function App() {
       }
       lastUserId.current = next?.id ?? null
       ownerRef.current = lastUserId.current
+      const sid = sessionIdOf(session?.access_token)
+      sessionTagRef.current = next && sid ? sessionTag(next.id, sid) : next ? sessionTag(next.id, '') : null
       setUser(next)
       // The sign-in redirect leaves the PKCE code (or "#") in the address bar; tidy it.
       const tidy = tidiedAuthURL(window.location.href)
@@ -283,16 +285,6 @@ export default function App() {
   }, [])
   // A different account (or signing out) shows that owner's own copy, never the previous one.
   useEffect(() => {
-    // A change kept from a sign-out this account didn't ask for: offered back once, before the
-    // first sync, which then rebases it onto the server copy like any pending change.
-    const held = owner ? heldPending(owner) : null
-    if (owner && held) {
-      if (window.confirm('Some changes to your saved places weren’t sent before you were signed out. Add them to your account now?') && !loadPending(owner)) {
-        saveLocal(owner, held.pending)
-        savePending(owner, held.pending, { base: held.base, replace: true })
-      }
-      clearHeld(owner)
-    }
     setOwned({ owner, snap: loadLocal(owner) })
     const offer = owner ? importable() : null
     setImportOffer(offer)
@@ -311,18 +303,48 @@ export default function App() {
     window.addEventListener('storage', onStorage)
     return () => window.removeEventListener('storage', onStorage)
   }, [owner])
-  /** Send one snapshot at a time and compare it with the last server copy we reconciled. */
-  const queuePush = useCallback((id: string, snap: Snapshot): Promise<void> => {
-    const run = pushChain.current.catch(() => {}).then(async () => {
-      if (syncIdentity.current !== id || ownerRef.current !== id) throw new Error('Sync paused or account changed')
-      // One push per account at a time across this browser's tabs too.
-      const push = () => pushRemote(id, snap, remoteBase.current?.updatedAt ?? null)
-      await (navigator.locks ? navigator.locks.request(`kova-sync:${id}`, push) : push())
-      if (ownerRef.current === id) remoteBase.current = snap
-    })
-    pushChain.current = run.catch(() => {})
-    return run
+  /** One sync round for `id` (syncAccount): fetches first when asked, then sends unsent edits
+   *  until the record is clean. Shows what landed. Throws when it couldn't finish. */
+  const runSync = useCallback(async (id: string, fetchFirst = false) => {
+    setSyncState('syncing')
+    // Show what is stored afterwards even when a push failed: a fetched server copy, merged with
+    // this browser's unsent edits, is already in the record.
+    const show = () => {
+      if (ownerRef.current === id) setOwned((prev) => (prev.owner === id ? { owner: id, snap: loadRecord(id).local } : prev))
+    }
+    const rec = await syncAccount(id, {
+      fetch: fetchRemote,
+      push: pushRemote,
+      current: () => syncIdentity.current === id && ownerRef.current === id,
+      // Merged with the server copy: from now on edits may be pushed (and sign-out sends them).
+      fetched: () => { if (ownerRef.current === id) hydrated.current = id },
+    }, { fetchFirst }).finally(show)
+    if (ownerRef.current !== id) return rec
+    if (rec.base && verifyQuarantine(rec.base)) setLegacyOffer(null)
+    setSyncState(rec.dirty ? 'error' : 'idle')
+    return rec
   }, [])
+  const syncFailed = useCallback((id: string, error: unknown) => {
+    if (ownerRef.current !== id) return
+    setSyncState(error instanceof ClockAhead ? 'clock' : 'error')
+    if (error instanceof ClockAhead) notify('Your saved places can’t sync: this device’s clock is ahead. Check its date and time.')
+  }, [notify])
+  /** Unsent edits kept from a session that expired: offered once, in one tab only, after the first
+   *  sync, and added to the current copy (with anything else unsent) before the held copy goes. */
+  const offerHeld = useCallback(async (id: string) => {
+    if (!heldPending(id)) return
+    await locked(`kova-held:${id}`, async () => {
+      const edits = heldPending(id) // another tab may have just handled it
+      if (!edits || ownerRef.current !== id) return
+      if (window.confirm('Some changes to your saved places weren’t sent before your session ended. Add them to your account now?')) {
+        const rec = await restoreHeld(id, edits)
+        if (ownerRef.current === id) setOwned((prev) => (prev.owner === id ? { owner: id, snap: rec.local } : prev))
+        if (syncIdentity.current === id) await runSync(id).catch((error: unknown) => syncFailed(id, error))
+      } else if (window.confirm('Discard those changes? Cancel keeps them to offer next time (for up to 48 hours).')) {
+        clearHeld(id)
+      }
+    }, { ifAvailable: true })
+  }, [runSync, syncFailed])
   useEffect(() => {
     if (!owner || !syncOn) return
     const id = owner
@@ -330,42 +352,16 @@ export default function App() {
     let retry: number | null = null
     let attempt = 0
     const run = () => {
-      setSyncState('syncing')
-      fetchRemote(id)
-        .then(async (remote) => {
+      runSync(id, true)
+        .then(() => {
           if (cancelled || ownerRef.current !== id) return
-          const local = loadLocal(id)
-          // A change that never reached the server (closed tab, offline, made before this fetch
-          // finished) is the newest local copy.
-          const pending = loadPending(id)
-          const base = pending && Date.parse(pending.updatedAt) >= Date.parse(local.updatedAt) ? pending : local
-          const now = new Date().toISOString()
-          const { snap, push } = pending && remote
-            ? { snap: rebasePending(loadPendingBase(id), base, remote, now), push: true }
-            : hydrate(base, remote, wasSynced(id), now)
-          remoteBase.current = remote
-          setOwned((prev) => (prev.owner === id ? { owner: id, snap } : prev))
-          saveLocal(id, snap)
           hydrated.current = id
-          if (verifyQuarantine(remote)) setLegacyOffer(null)
-          if (push) {
-            // The merged copy replaces the pending one first: if this push fails, what waits to be
-            // sent (at sign-out, or the next change) is the whole merged copy, never the partial
-            // pre-sync one, whose newer timestamp would otherwise replace the server copy.
-            savePending(id, snap, { base: remote, replace: true })
-            await queuePush(id, snap)
-          }
-          // Signed out (or switched) while the push ran: that account's copy is already gone from
-          // this device, and must not come back as "synced".
-          if (cancelled || ownerRef.current !== id) return
-          markSynced(id)
-          if (push) clearPending(id, snap)
-          setSyncState('idle')
+          void offerHeld(id)
         })
-        .catch(() => {
+        .catch((error: unknown) => {
           if (cancelled) return
-          setSyncState('error')
-          // Keep trying (2 s, 5 s, 15 s, 30 s, then every minute); changes wait as pending meanwhile.
+          syncFailed(id, error)
+          // Keep trying (2 s, 5 s, 15 s, 30 s, then every minute); edits wait as unsent meanwhile.
           retry = window.setTimeout(run, [2_000, 5_000, 15_000, 30_000][attempt++] ?? 60_000)
         })
     }
@@ -374,44 +370,40 @@ export default function App() {
       cancelled = true
       if (retry) window.clearTimeout(retry)
     }
-  }, [owner, syncOn, syncRevision, queuePush])
+  }, [owner, syncOn, syncRevision, runSync, offerHeld, syncFailed])
   const commit = useCallback((update: (s: Snapshot) => Partial<Snapshot>) => {
     // The owner of this render: a change made for an account that is no longer signed in is dropped.
     const who = owner
-    setOwned((prev) => {
-      if (ownerRef.current !== who) return prev
-      const nextState = commitTo(prev, who, update, new Date().toISOString())
-      if (nextState === prev) return prev
-      const next = nextState.snap
-      saveLocal(who, next)
-      // A change waiting already keeps its base; a first one is based on this tab's server copy.
-      if (who) savePending(who, next, { base: remoteBase.current })
-      if (who && syncOn) {
-        if (pushTimer.current) window.clearTimeout(pushTimer.current)
-        pushTimer.current = window.setTimeout(() => {
-          pushTimer.current = null
-          if (syncIdentity.current !== who) return
-          // Not merged with the server copy yet: the change waits as pending, and the first
-          // reconcile adds it to the server copy instead of replacing it.
-          if (hydrated.current !== who) return
-          // First sync may have replaced or cleared the pending copy since this timer started.
-          const latest = loadPending(who)
-          if (!latest) return
-          setSyncState('syncing')
-          queuePush(who, latest).then(() => {
-            if (ownerRef.current !== who) return
-            clearPending(who, latest)
-            setSyncState('idle')
-          }).catch((error: unknown) => {
-            if (ownerRef.current !== who) return
-            setSyncState('error')
-            if (error instanceof SyncConflict) retrySync((n) => n + 1)
-          })
-        }, 800)
-      }
-      return nextState
+    if (!who) {
+      setOwned((prev) => {
+        if (ownerRef.current !== null) return prev
+        const nextState = commitTo(prev, null, update, new Date().toISOString())
+        if (nextState !== prev) saveGuest(nextState.snap)
+        return nextState
+      })
+      return
+    }
+    // An account's copy changes from the stored copy, inside its lock (editLocal), so another
+    // tab's edit is never undone by this tab's older state.
+    void editLocal(who, update).then((rec) => {
+      if (ownerRef.current !== who) return
+      setOwned((prev) => (prev.owner === who ? { owner: who, snap: rec.local } : prev))
+      if (!syncOn) return
+      if (pushTimer.current) window.clearTimeout(pushTimer.current)
+      pushTimer.current = window.setTimeout(() => {
+        pushTimer.current = null
+        if (syncIdentity.current !== who) return
+        // Not merged with the server copy yet: the edit waits, and the first sync applies it to the
+        // server copy instead of replacing it.
+        if (hydrated.current !== who) return
+        runSync(who).catch((error: unknown) => {
+          if (ownerRef.current !== who) return
+          syncFailed(who, error)
+          if (error instanceof SyncConflict) retrySync((n) => n + 1)
+        })
+      }, 800)
     })
-  }, [owner, syncOn, queuePush])
+  }, [owner, syncOn, runSync, syncFailed])
   // Places saved while signed out join an account only when the user asks.
   const importGuestPlaces = useCallback(() => {
     const incoming = importable()
@@ -437,35 +429,24 @@ export default function App() {
       pushTimer.current = null
     }
     stopPushTimer()
-    const deadline = Date.now() + 5_000
-    let pending = loadPending(id)
-    while (pending && ownerRef.current === id) {
+    // Send what is unsent (from any tab) first, for up to 5 seconds.
+    let unsent = loadRecord(id).dirty
+    if (unsent && syncOn && hydrated.current === id) {
       let timer: number | undefined
-      const remaining = deadline - Date.now()
-      const sent = syncOn && hydrated.current === id && remaining > 0
-        && (await Promise.race([
-          queuePush(id, pending).then(() => true, (error: unknown) => {
-            if (ownerRef.current === id && error instanceof SyncConflict) retrySync((n) => n + 1)
-            return false
-          }),
-          new Promise<boolean>((done) => { timer = window.setTimeout(() => done(false), remaining) }),
-        ]))
+      unsent = await Promise.race([
+        runSync(id).then((rec) => rec.dirty, () => true),
+        new Promise<boolean>((done) => { timer = window.setTimeout(() => done(true), 5_000) }),
+      ])
       window.clearTimeout(timer)
-      if (ownerRef.current !== id) return
-      if (!sent) {
-        if (!window.confirm('Some changes to your saved places haven’t synced yet. Sign out anyway? They will be removed from this browser.')) return
-        break
-      }
-      clearPending(id, pending)
-      // Check again in case this tab or another tab saved more places while the push was running.
-      pending = loadPending(id)
     }
+    if (ownerRef.current !== id) return
+    if (unsent && !window.confirm('Some changes to your saved places haven’t synced yet. Sign out anyway? They will be removed from this browser.')) return
     if (ownerRef.current === id) {
       stopPushTimer()
-      markUserSignOut()
+      markUserSignOut(sessionTagRef.current ?? sessionTag(id, ''))
       await signOut()
     }
-  }, [user, syncOn, queuePush])
+  }, [user, syncOn, runSync])
   // A signed-in user's photos spend from their own budget (a photo ticket for a 4-hour window),
   // renewed just after each window ends while the page stays open. A fetch that fails (offline, the proxy busy)
   // is retried after 5 s, 15 s, 1 min, then every 5 min, and at once when the browser comes back

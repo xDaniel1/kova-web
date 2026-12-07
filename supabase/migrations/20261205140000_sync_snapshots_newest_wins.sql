@@ -7,17 +7,27 @@
 -- - A write whose updated_at is more than 5 minutes ahead of the database clock is refused with
 --   SQLSTATE 23514 (check_violation): a device with a fast clock could otherwise stamp a snapshot
 --   that no correct device could replace until that time had passed.
--- - Equal times are allowed (a retry of the same write).
+-- - Equal times are allowed only for the same favorites and recents (a retry of a write that
+--   landed): the row is left as it is. Equal times with different data are refused with 40001, so
+--   two devices that stamp the same millisecond can't silently replace each other.
+-- - `version` is issued by the database: 1 on insert, +1 on every update that changes the row
+--   (whatever the client sends is ignored). The web app writes conditionally on it
+--   (`where version = <the version it reconciled>`), so a write based on an older copy updates no
+--   row, even when two devices' clocks disagree.
+-- - The 23514 error's DETAIL is `server_time=<ISO time>`, so a client can stamp its retry from the
+--   database clock instead of its own.
 --
--- Effect on the apps:
--- - Web (1.0.12+): pushes are conditional (`updated_at` must still be the version it reconciled)
---   and send max(now, its last edit, server copy + 1 ms), so it never hits 40001 in normal use; a
---   40001 is handled like any other conflict (fetch, merge, push again).
--- - iOS and Android: their plain upserts keep working. A stale upsert, which used to replace newer
---   data (and briefly, before this version of the migration, was silently skipped), now fails with
---   40001; they should treat it as "fetch the server copy, merge, push again". A device whose clock
---   is more than 5 minutes fast gets 23514 until its clock is corrected.
+-- Contract for every client (web 1.0.12+; iOS and Android must ship it BEFORE this migration is
+-- applied, docs/google-cost.md → Rollout):
+-- - 40001: fetch the server copy, apply this device's unsent edits to it (never replace it), and
+--   push again.
+-- - Stamp a push with max(now, server copy's updated_at + 1 ms). That stays within the 5-minute
+--   bound because the server copy's time is itself within it.
+-- - 23514: retry once stamped max(server_time, server copy's updated_at + 1 ms); if it fails
+--   again, keep the change pending and tell the user to check the device clock.
+-- - Optional: read `version` and write conditionally on it (the web does).
 
+alter table public.sync_snapshots add column if not exists version bigint not null default 1;
 
 create or replace function public.sync_snapshots_newest_wins()
 returns trigger
@@ -29,11 +39,24 @@ begin
         raise exception 'sync_snapshots.updated_at is required' using errcode = '23502';
     end if;
     if new.updated_at > now() + interval '5 minutes' then
-        raise exception 'sync_snapshots.updated_at is in the future (check the device clock)' using errcode = '23514';
+        raise exception 'sync_snapshots.updated_at is in the future (check the device clock)'
+            using errcode = '23514', detail = 'server_time=' || to_char(now() at time zone 'utc', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"');
     end if;
-    if tg_op = 'UPDATE' and old.updated_at is not null and new.updated_at < old.updated_at then
+    if tg_op = 'INSERT' then
+        new.version := 1;
+        return new;
+    end if;
+    if old.updated_at is not null and new.updated_at < old.updated_at then
         raise exception 'stale snapshot: the stored copy is newer' using errcode = '40001';
     end if;
+    if old.updated_at is not null and new.updated_at = old.updated_at then
+        if new.favorites is distinct from old.favorites or new.recents is distinct from old.recents then
+            raise exception 'stale snapshot: a different copy has the same time' using errcode = '40001';
+        end if;
+        new.version := old.version; -- the same write again: nothing changes
+        return new;
+    end if;
+    new.version := old.version + 1;
     return new;
 end;
 $$;

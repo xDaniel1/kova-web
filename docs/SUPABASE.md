@@ -51,3 +51,16 @@ Unit tests cover speed path/types, invalid/empty/missing data, bounded bbox quer
 Web recognizes `features.speed_limits`, `traffic_coloring`, `transit`, `voice_guidance` (default on when absent). `platform_overrides.web.features` can disable but cannot re-enable a globally disabled feature. Web-only maintenance combines with global maintenance using OR, preferring the web message; a live web announcement takes precedence, otherwise the global announcement applies. Row order does not affect precedence. These shapes match current iOS `RemoteConfig.swift`.
 
 Disabled speed limits hide signs and the viewport control, abort overlay work and omit Mapbox maxspeed annotations. Disabled traffic coloring removes the traffic vector source, requests no congestion annotations and draws plain routes. Disabled transit hides its tab, cancels active route results and suppresses both primary and background mode-time transit requests. A shared transit URL explains the pause rather than requesting transit. Voice guidance is not implemented on web; false cancels any active browser speech. CarPlay/Android Auto switches do not apply.
+
+## Saved places on this browser (web)
+
+- Each account's places are one record in localStorage (`kova.sync.v3.user.<id>`): the copy shown, the
+  server copy it was last reconciled with (with its database `version`), and whether it holds edits not
+  yet sent. Every tab edits it inside a `navigator.locks` lock, from the stored record.
+- Signing out removes it. If the session **expires** on its own with edits unsent, only those edits (the
+  places added, changed or removed, not the rest of the account's places) are kept, under
+  `kova.held.v3.user.<id>`, for **48 hours**, and offered once (in one tab) when the same account signs in
+  again. Nothing is kept after a sign-out the user asked for or a session revoked by "sign out everywhere".
+  The privacy policy (kova-privacy) should say so.
+- Photo URLs carry a photo ticket that changes every 4 hours (6 times a day), so the browser's HTTP cache
+  holds a photo for at most that window.

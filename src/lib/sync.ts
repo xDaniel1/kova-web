@@ -2,17 +2,31 @@ import { supabase } from './supabase'
 import type { FavoritePlace, RecentSearch } from './types'
 
 // Same contract as SupabaseBackend.swift: one row per user in sync_snapshots, holding the
-// whole favorites + recents arrays as JSON. Last writer wins, keyed on updated_at.
+// whole favorites + recents arrays as JSON, with a database-issued `version` (+1 per change).
 //
 // On this device, each account's copy lives under its own key, and so does the signed-out
 // (guest) copy. One account's places never show up for another account or for a guest, and guest
 // places join an account only when the user chooses to import them.
+//
+// An account's copy is one record (`SyncRecord`): what this browser shows (`local`), the server
+// copy it was last reconciled with (`base`, with its version), whether `local` holds edits not yet
+// on the server (`dirty`), and a revision counted up by every edit (`rev`). Every tab changes it
+// only inside the account's `kova-local:<id>` lock, reading the stored record there (never a tab's
+// own state), so two tabs' edits always build on each other. A push sends `local` conditional on
+// `base.version`; when it lands, `base` becomes exactly what was sent, and the record stays dirty if
+// an edit came in meanwhile (its rev moved on), so only the sent edits are acknowledged.
 
 export interface Snapshot {
   favorites: FavoritePlace[]
   recents: RecentSearch[]
   updatedAt: string
 }
+
+/** A server copy: a snapshot plus the database's version of it (null: not known, from a build
+ *  before versions; it is fetched again before writing). */
+export interface ServerCopy extends Snapshot { version: number | null }
+
+export interface SyncRecord { v: 3; rev: number; local: Snapshot; base: ServerCopy | null; dirty: boolean }
 
 /** Whose copy: a Supabase user id, or null for signed out. */
 export type Owner = string | null
@@ -21,24 +35,25 @@ export type Owner = string | null
 export const LEGACY_KEY = 'kova.snapshot.v1'
 export const QUARANTINE_KEY = 'kova.snapshot.v1.unowned'
 const GUEST_KEY = 'kova.snapshot.v2.guest'
-const userKey = (id: string) => `kova.snapshot.v2.user.${id}`
-const pendingKey = (id: string) => `kova.pending.v2.user.${id}`
-const syncedKey = (id: string) => `kova.synced.v2.user.${id}`
-/** The shared server-base key of build 5b3b741: one per account for every tab, which let a
- *  stale tab rebase onto another tab's base. Only removed now. */
-const legacyServerKey = (id: string) => `kova.sync-base.v2.user.${id}`
-/** The server copy the pending change was made against: `{ pendingAt, base }`, where pendingAt is
- *  the pending copy's updatedAt (a record that doesn't match the pending copy is ignored). */
-const pendingBaseKey = (id: string) => `kova.pending-base.v2.user.${id}`
-/** A pending change kept after a sign-out the user didn't ask for (expired session, signed out
- *  everywhere): `{ heldAt, pending, base }`, offered again when the same account signs in. */
-const heldKey = (id: string) => `kova.held.v2.user.${id}`
-const HELD_FOR_MS = 30 * 86_400_000
+const recordKey = (id: string) => `kova.sync.v3.user.${id}`
+/** Earlier builds' per-account keys, read once into the record (migrateV2) and then removed. */
+const v2 = {
+  local: (id: string) => `kova.snapshot.v2.user.${id}`,
+  pending: (id: string) => `kova.pending.v2.user.${id}`,
+  pendingBase: (id: string) => `kova.pending-base.v2.user.${id}`,
+  synced: (id: string) => `kova.synced.v2.user.${id}`,
+  serverBase: (id: string) => `kova.sync-base.v2.user.${id}`,
+  held: (id: string) => `kova.held.v2.user.${id}`,
+}
+/** Unsent edits kept after a sign-out the user didn't ask for (session expired): only the edits,
+ *  not the account's places, for 48 hours. */
+const heldKey = (id: string) => `kova.held.v3.user.${id}`
+export const HELD_FOR_MS = 48 * 3_600_000
 
 export const emptySnapshot = (): Snapshot => ({ favorites: [], recents: [], updatedAt: new Date(0).toISOString() })
 
 export function localKey(owner: Owner): string {
-  return owner ? userKey(owner) : GUEST_KEY
+  return owner ? recordKey(owner) : GUEST_KEY
 }
 
 /** A stored snapshot, or null when it is missing or not shaped like one. */
@@ -147,126 +162,203 @@ export function commitTo(state: OwnedSnapshot, who: Owner, update: (s: Snapshot)
   return { owner: who, snap: { ...state.snap, ...update(state.snap), updatedAt } }
 }
 
+/** What this browser shows for `owner`. */
 export function loadLocal(owner: Owner): Snapshot {
-  return read(localKey(owner)) ?? emptySnapshot()
+  return owner ? loadRecord(owner).local : read(GUEST_KEY) ?? emptySnapshot()
 }
 
-export function saveLocal(owner: Owner, snapshot: Snapshot): void {
-  write(localKey(owner), snapshot)
+/** The signed-out copy only; an account's copy changes through editLocal. */
+export function saveGuest(snapshot: Snapshot): void {
+  write(GUEST_KEY, snapshot)
 }
 
-/** A change for this account that hasn't reached the server yet (offline, closed tab, error). */
-export function loadPending(owner: string): Snapshot | null {
-  return read(pendingKey(owner))
+function asServerCopy(v: unknown): ServerCopy | null {
+  const snap = asSnapshot(v)
+  if (!snap) return null
+  const version = (v as { version?: unknown }).version
+  return { ...snap, version: typeof version === 'number' && Number.isSafeInteger(version) ? version : null }
+}
+
+function parseRecord(raw: Record<string, unknown> | null): SyncRecord | null {
+  if (!raw || raw.v !== 3 || typeof raw.rev !== 'number' || typeof raw.dirty !== 'boolean') return null
+  const local = asSnapshot(raw.local)
+  if (!local) return null
+  return { v: 3, rev: raw.rev, local, base: asServerCopy(raw.base), dirty: raw.dirty }
+}
+
+/** The copy an earlier build kept under several keys, as one record. A change it hadn't sent is
+ *  still unsent; a copy never reconciled with the server is unsent too, with no base, so it can
+ *  only add to the server copy (see rebasePending). */
+function migrateV2(id: string): SyncRecord {
+  const local = read(v2.local(id))
+  const pending = read(v2.pending(id))
+  const baseRec = readJSON(v2.pendingBase(id))
+  let synced = false
+  try {
+    synced = localStorage.getItem(v2.synced(id)) === '1'
+  } catch {
+    // Storage blocked.
+  }
+  const newest = pending && (!local || Date.parse(pending.updatedAt) >= Date.parse(local.updatedAt)) ? pending : local
+  const base = pending && baseRec && baseRec.pendingAt === pending.updatedAt ? asServerCopy(baseRec.base) : null
+  const rec: SyncRecord = {
+    v: 3,
+    rev: 0,
+    local: newest ?? emptySnapshot(),
+    base,
+    dirty: !!pending || (!synced && hasContent(newest)),
+  }
+  for (const key of Object.values(v2)) writeJSON(key(id), null)
+  return rec
+}
+
+/** This account's record on this device (an empty one when there is none). */
+export function loadRecord(id: string): SyncRecord {
+  const rec = parseRecord(readJSON(recordKey(id)))
+  if (rec) return rec
+  let legacy = false
+  try {
+    legacy = localStorage.getItem(v2.local(id)) !== null || localStorage.getItem(v2.pending(id)) !== null
+  } catch {
+    // Storage blocked.
+  }
+  if (!legacy) return { v: 3, rev: 0, local: emptySnapshot(), base: null, dirty: false }
+  const migrated = migrateV2(id)
+  writeJSON(recordKey(id), migrated)
+  return migrated
+}
+
+/** Runs `fn` holding the named lock, across this browser's tabs (navigator.locks); without
+ *  navigator.locks, one at a time within this tab. With `ifAvailable`, `fn` is skipped (undefined)
+ *  when another tab holds the lock. */
+const tabChains = new Map<string, Promise<unknown>>()
+export function locked<T>(name: string, fn: () => Promise<T> | T): Promise<T>
+export function locked<T>(name: string, fn: () => Promise<T> | T, opts: { ifAvailable: true }): Promise<T | undefined>
+export function locked<T>(name: string, fn: () => Promise<T> | T, opts: { ifAvailable?: boolean } = {}): Promise<T | undefined> {
+  if (typeof navigator !== 'undefined' && navigator.locks) {
+    return navigator.locks.request(name, { ifAvailable: !!opts.ifAvailable }, async (lock) => (lock ? await fn() : undefined)) as Promise<T | undefined>
+  }
+  const run = (tabChains.get(name) ?? Promise.resolve()).catch(() => {}).then(fn)
+  tabChains.set(name, run.catch(() => {}))
+  return run
+}
+
+/** Read-modify-write of an account's record inside its lock, from the stored record. `fn` returns
+ *  the new record, or null to leave it. The stored record afterwards is returned. */
+export function updateRecord(id: string, fn: (rec: SyncRecord) => SyncRecord | null): Promise<SyncRecord> {
+  return locked(`kova-local:${id}`, () => {
+    const rec = loadRecord(id)
+    const next = fn(rec)
+    if (!next) return rec
+    writeJSON(recordKey(id), next)
+    return next
+  })
+}
+
+/** The database clock minus this device's, learned from a refused write (a fast clock); 0 until
+ *  then. Edits are stamped with Date.now() + skew. */
+let clockSkewMs = 0
+export const syncNow = (): number => Date.now() + clockSkewMs
+export function noteServerTime(serverTime: number, now = Date.now()): void {
+  if (Number.isFinite(serverTime)) clockSkewMs = Math.min(0, serverTime - now)
+}
+export function resetClockSkew(): void {
+  clockSkewMs = 0
+}
+
+const after = (iso: string | undefined) => (iso ? Date.parse(iso) + 1 : 0)
+
+/** An edit to an account's copy, from the stored copy (not a tab's own, maybe stale, state). */
+export function editLocal(id: string, update: (s: Snapshot) => Partial<Snapshot>, now = syncNow()): Promise<SyncRecord> {
+  return updateRecord(id, (rec) => {
+    const updatedAt = new Date(Math.max(now, after(rec.local.updatedAt), after(rec.base?.updatedAt))).toISOString()
+    return { ...rec, rev: rec.rev + 1, dirty: true, local: { ...rec.local, ...update(rec.local), updatedAt } }
+  })
+}
+
+const sameContent = (a: Snapshot, b: Snapshot) =>
+  JSON.stringify([a.favorites, a.recents]) === JSON.stringify([b.favorites, b.recents])
+
+/** The record once the server copy `remote` has been fetched: with no unsent edits it simply takes
+ *  the server copy; unsent edits are applied to it (rebasePending) and stay unsent. */
+export function reconcileRecord(rec: SyncRecord, remote: ServerCopy | null, now = syncNow()): SyncRecord {
+  if (!remote) return { ...rec, base: null, dirty: rec.dirty || hasContent(rec.local) }
+  if (!rec.dirty) return { ...rec, rev: rec.rev + 1, local: remote, base: remote }
+  const local = rebasePending(rec.base, rec.local, remote, new Date(now).toISOString())
+  const dirty = !sameContent(local, remote)
+  return { ...rec, rev: rec.rev + 1, local: dirty ? local : remote, base: remote, dirty }
+}
+
+/** The database refused a time more than 5 minutes ahead of its clock (23514). */
+export class ClockAhead extends Error {
+  constructor(readonly serverTime: number) {
+    super('Device clock is ahead of the server')
+  }
+}
+
+export class SyncPaused extends Error {}
+
+export interface SyncDeps {
+  fetch: (id: string) => Promise<ServerCopy | null>
+  push: (id: string, snapshot: Snapshot, expected: number | null) => Promise<{ version: number; updatedAt: string }>
+  /** False once sync was turned off or the account changed: stop before the next request. */
+  current: () => boolean
+  /** Called once a fetched server copy has been merged into the record. */
+  fetched?: (rec: SyncRecord) => void
 }
 
 /**
- * Saves the pending change. Its base (the server copy it was made against, for rebasePending):
- * - `{ base, replace: true }`: exactly `base` (the change was just rebased onto that server copy);
- * - otherwise a pending change already waiting keeps its base, since the edits it holds (from
- *   any tab) accumulated since then; with none waiting, `base` (this tab's last server copy).
+ * Brings the server copy and this browser's record together, inside the account's `kova-sync`
+ * lock (one at a time across tabs). `fetchFirst` reads the server copy before anything is sent
+ * (a session's first sync). Then, while the record has unsent edits, sends them conditional on
+ * the base version: on success the base becomes what was sent (newer edits stay unsent and go in
+ * the next round); on a conflict the server copy is fetched and the edits applied to it. A clock
+ * more than 5 minutes fast is corrected from the database time and retried once (ClockAhead
+ * after that). Returns the clean record as stored at the end.
  */
-export function savePending(owner: string, snapshot: Snapshot, opts: { base?: Snapshot | null; replace?: boolean } = {}): void {
-  const base = opts.replace ? opts.base ?? null : loadPending(owner) ? loadPendingBase(owner) : opts.base ?? null
-  write(pendingKey(owner), snapshot)
-  writeJSON(pendingBaseKey(owner), { pendingAt: snapshot.updatedAt, base })
-}
-
-/** The server copy the pending change was made against, or null (unknown: a rebase then keeps
- *  everything on the server and adds the pending places, never deleting). */
-export function loadPendingBase(owner: string): Snapshot | null {
-  const rec = readJSON(pendingBaseKey(owner))
-  const pending = loadPending(owner)
-  if (!rec || !pending || rec.pendingAt !== pending.updatedAt) return null
-  return asSnapshot(rec.base)
-}
-
-/** Clears the pending change once `pushed` is on the server, unless a newer one replaced it. */
-export function clearPending(owner: string, pushed: Snapshot): void {
-  const pending = loadPending(owner)
-  if (pending && JSON.stringify(pending) === JSON.stringify(pushed)) {
-    write(pendingKey(owner), null)
-    writeJSON(pendingBaseKey(owner), null)
-  }
-}
-
-/** Sign-out the user didn't start: keeps the account's unsent change (with its base) aside, so
- *  it can be offered again when the same account signs in. Nothing when nothing is pending. */
-export function holdPending(owner: string, now = Date.now()): void {
-  const pending = loadPending(owner)
-  if (pending) writeJSON(heldKey(owner), { heldAt: now, pending, base: loadPendingBase(owner) })
-}
-
-/** The change held for this account, if any and not older than 30 days (an older one is dropped). */
-export function heldPending(owner: string, now = Date.now()): { pending: Snapshot; base: Snapshot | null } | null {
-  const rec = readJSON(heldKey(owner))
-  const pending = asSnapshot(rec?.pending)
-  if (!rec || !pending || typeof rec.heldAt !== 'number' || now - rec.heldAt > HELD_FOR_MS) {
-    if (rec) writeJSON(heldKey(owner), null)
-    return null
-  }
-  return { pending, base: asSnapshot(rec.base) }
-}
-
-/** Drops the held change (restored as pending, or discarded by the user). */
-export function clearHeld(owner: string): void {
-  writeJSON(heldKey(owner), null)
-}
-
-/** Removes this account's copy from the device (sign-out). A held change (holdPending) stays only
- *  when `keepHeld` (a sign-out the user didn't ask for). */
-export function forgetUser(owner: string, { keepHeld = false } = {}): void {
-  if (!keepHeld) writeJSON(heldKey(owner), null)
-  write(userKey(owner), null)
-  write(pendingKey(owner), null)
-  writeJSON(pendingBaseKey(owner), null)
-  writeJSON(legacyServerKey(owner), null)
-  try {
-    localStorage.removeItem(syncedKey(owner))
-  } catch {
-    // Storage blocked: nothing was kept.
-  }
-}
-
-/** Whether this account's copy on this device has been reconciled with its server copy before.
- *  Until it has, it may be missing places the account has elsewhere, so it must never replace the
- *  server copy (see hydrate). */
-export function wasSynced(owner: string): boolean {
-  try {
-    return localStorage.getItem(syncedKey(owner)) === '1'
-  } catch {
-    return false
-  }
-}
-
-export function markSynced(owner: string): void {
-  try {
-    localStorage.setItem(syncedKey(owner), '1')
-  } catch {
-    // Storage blocked: the next session merges again, which is safe.
-  }
-}
-
-/**
- * The first reconcile of a session, once the server copy has been fetched: what to show and keep,
- * and whether to push it.
- * - No server copy yet: the local one (pushed, which creates it).
- * - A local copy reconciled before (`synced`): newest wins, as on iPhone, so a deletion made here
- *   or there sticks.
- * - A local copy never reconciled (a new browser, or changes made before the first fetch
- *   finished): nothing in the server copy may be lost. Local places are added to it; if that adds
- *   anything it is pushed with `now`, otherwise the server copy is used as is.
- */
-export function hydrate(local: Snapshot, remote: Snapshot | null, synced: boolean, now: string): { snap: Snapshot; push: boolean } {
-  if (!remote) return { snap: local, push: true }
-  if (synced) {
-    const snap = reconcile(local, remote)
-    return { snap, push: snap === local && local.updatedAt !== remote.updatedAt }
-  }
-  const merged = mergeImport(remote, local)
-  const added = merged.favorites.length !== remote.favorites.length
-    || merged.recents.some((r) => !remote.recents.some((x) => x.id === r.id))
-  return added ? { snap: { ...merged, updatedAt: now }, push: true } : { snap: remote, push: false }
+export function syncAccount(id: string, deps: SyncDeps, { fetchFirst = false } = {}): Promise<SyncRecord> {
+  return locked(`kova-sync:${id}`, async () => {
+    let needFetch = fetchFirst
+    let clockRetried = false
+    let rec = loadRecord(id)
+    for (let round = 0; round < 8; round++) {
+      if (!deps.current()) throw new SyncPaused('Sync paused or account changed')
+      if (needFetch || (rec.base && rec.base.version === null)) {
+        const remote = await deps.fetch(id)
+        if (!deps.current()) throw new SyncPaused('Sync paused or account changed')
+        rec = await updateRecord(id, (r) => reconcileRecord(r, remote))
+        needFetch = false
+        deps.fetched?.(rec)
+      } else {
+        rec = loadRecord(id)
+      }
+      if (!rec.dirty) return rec
+      const sent = rec.local
+      const sentRev = rec.rev
+      try {
+        const landed = await deps.push(id, sent, rec.base?.version ?? null)
+        rec = await updateRecord(id, (r) => {
+          const base: ServerCopy = { ...sent, updatedAt: landed.updatedAt, version: landed.version }
+          return r.rev === sentRev
+            ? { ...r, base, dirty: false, local: { ...r.local, updatedAt: landed.updatedAt } }
+            : { ...r, base } // edited meanwhile: those edits stay unsent, now against what landed
+        })
+        if (!rec.dirty) return rec
+      } catch (error) {
+        if (error instanceof SyncConflict) {
+          needFetch = true
+        } else if (error instanceof ClockAhead && !clockRetried) {
+          clockRetried = true
+          noteServerTime(error.serverTime)
+          const stamp = new Date(Math.max(error.serverTime, after(rec.base?.updatedAt))).toISOString()
+          rec = await updateRecord(id, (r) => ({ ...r, local: { ...r.local, updatedAt: stamp } }))
+        } else {
+          throw error
+        }
+      }
+    }
+    throw new SyncConflict('Still conflicting after several rounds')
+  })
 }
 
 export function hasContent(s: Snapshot | null): s is Snapshot {
@@ -300,10 +392,10 @@ export function mergeImport(target: Snapshot, incoming: Snapshot): Snapshot {
   return { favorites, recents: recents.slice(0, 30), updatedAt: new Date(newest).toISOString() }
 }
 
-export async function fetchRemote(userID: string): Promise<Snapshot | null> {
+export async function fetchRemote(userID: string): Promise<ServerCopy | null> {
   const { data, error } = await supabase
     .from('sync_snapshots')
-    .select('favorites, recents, updated_at')
+    .select('favorites, recents, updated_at, version')
     .eq('user_id', userID)
     .maybeSingle()
   if (error) throw error
@@ -312,69 +404,164 @@ export async function fetchRemote(userID: string): Promise<Snapshot | null> {
     favorites: (data.favorites ?? []) as FavoritePlace[],
     recents: (data.recents ?? []) as RecentSearch[],
     updatedAt: data.updated_at as string,
+    version: typeof data.version === 'number' ? data.version : null,
   }
 }
 
-function applyEdits<T extends { id: string }>(base: T[], local: T[], remote: T[]): T[] {
+interface ListEdits<T> { set: T[]; removed: string[] }
+/** Unsent edits relative to the server copy they were made against: entries added or changed, ids
+ *  removed. With no known base (`addOnly`), the local copy can only add what the server lacks. */
+export interface Edits { addOnly: boolean; favorites: ListEdits<FavoritePlace>; recents: ListEdits<RecentSearch> }
+
+const sameEntry = (a: object | undefined, b: object) => !!a && Object.entries(b).length === Object.entries(a).length
+  && Object.entries(b).every(([key, value]) => Object.hasOwn(a, key) && Reflect.get(a, key) === value)
+
+function listEdits<T extends { id: string }>(base: T[] | null, local: T[]): ListEdits<T> {
+  if (!base) return { set: local, removed: [] }
   const before = new Map(base.map((entry) => [entry.id, entry]))
-  const edited = new Map(local.map((entry) => [entry.id, entry]))
-  const same = (a: T | undefined, b: T) => a && Object.entries(b).length === Object.entries(a).length
-    && Object.entries(b).every(([key, value]) => Object.hasOwn(a, key) && Reflect.get(a, key) === value)
-  const next = new Map(remote.map((entry) => [entry.id, entry]))
-  for (const entry of base) if (!edited.has(entry.id)) next.delete(entry.id)
-  for (const entry of local) if (!same(before.get(entry.id), entry)) next.set(entry.id, entry)
+  const kept = new Set(local.map((entry) => entry.id))
+  return {
+    set: local.filter((entry) => !sameEntry(before.get(entry.id), entry)),
+    removed: base.filter((entry) => !kept.has(entry.id)).map((entry) => entry.id),
+  }
+}
+
+export function diffEdits(base: Snapshot | null, local: Snapshot): Edits {
+  return {
+    addOnly: !base,
+    favorites: listEdits(base?.favorites ?? null, local.favorites),
+    recents: listEdits(base?.recents ?? null, local.recents),
+  }
+}
+
+function applyList<T extends { id: string; latitude: number; longitude: number }>(target: T[], edits: ListEdits<T>, addOnly: boolean): T[] {
+  const next = new Map(target.map((entry) => [entry.id, entry]))
+  for (const id of edits.removed) next.delete(id)
+  for (const entry of edits.set) {
+    if (addOnly && [...next.values()].some((x) => x.id === entry.id || near(x, entry))) continue
+    next.set(entry.id, entry)
+  }
   return [...next.values()]
 }
 
-/** Apply only the pending changes to a newer server copy, preserving other devices' edits. */
+/** `edits` applied to `target`, stamped `updatedAt`. Recents stay newest first, at most 30. */
+export function applyDiff(target: Snapshot, edits: Edits, updatedAt: string): Snapshot {
+  return {
+    favorites: applyList(target.favorites, edits.favorites, edits.addOnly),
+    recents: applyList(target.recents, edits.recents, edits.addOnly)
+      .sort((a, b) => Date.parse(b.date) - Date.parse(a.date)).slice(0, 30),
+    updatedAt,
+  }
+}
+
+/** Apply only the unsent edits (local relative to base) to a newer server copy, preserving other
+ *  devices' edits. With no base, nothing on the server is changed or removed: places it lacks are
+ *  added. Stamped after the server copy, so the write is newer than it. */
 export function rebasePending(base: Snapshot | null, local: Snapshot, remote: Snapshot, now: string): Snapshot {
   const updatedAt = new Date(Math.max(Date.parse(now), Date.parse(local.updatedAt), Date.parse(remote.updatedAt) + 1)).toISOString()
-  // Nobody else wrote since our last reconcile: the pending copy goes as it is (order included).
-  if (base && Date.parse(base.updatedAt) === Date.parse(remote.updatedAt)) return { favorites: local.favorites, recents: local.recents, updatedAt }
-  const favorites = applyEdits(base?.favorites ?? [], local.favorites, remote.favorites)
-  const recents = applyEdits(base?.recents ?? [], local.recents, remote.recents)
-    .sort((a, b) => Date.parse(b.date) - Date.parse(a.date)).slice(0, 30)
-  return { favorites, recents, updatedAt }
+  // Nobody else wrote since our last reconcile: the local copy goes as it is (order included).
+  if (base && 'version' in base && 'version' in remote && base.version !== null && base.version === remote.version) return { favorites: local.favorites, recents: local.recents, updatedAt }
+  return applyDiff(remote, diffEdits(base, local), updatedAt)
 }
 
 export class SyncConflict extends Error {}
 
-export async function pushRemote(userID: string, snapshot: Snapshot, expected: string | null): Promise<void> {
+/** Writes `snapshot` only over server version `expected` (null: only creates the row). Anything
+ *  else (another device wrote first, the row exists, a skipped write) is a SyncConflict, never a
+ *  success; a fast clock is ClockAhead with the database time. */
+export async function pushRemote(userID: string, snapshot: Snapshot, expected: number | null): Promise<{ version: number; updatedAt: string }> {
   const table = supabase.from('sync_snapshots')
   const values = { favorites: snapshot.favorites, recents: snapshot.recents, updated_at: snapshot.updatedAt }
-  // Match the version we reconciled. A changed or inserted row is a conflict, never an ACK.
   const write = expected === null
     ? table.upsert({ user_id: userID, ...values }, { ignoreDuplicates: true })
-    : table.update(values).eq('user_id', userID).eq('updated_at', expected)
-  const { data, error } = await write.select('updated_at')
+    : table.update(values).eq('user_id', userID).eq('version', expected)
+  const { data, error } = await write.select('updated_at, version')
+  const code = (error as { code?: string } | null)?.code
   // The database refused it as stale (sync_snapshots_newest_wins): another device wrote first.
-  if (error && (error as { code?: string }).code === '40001') throw new SyncConflict('Server snapshot is newer')
+  if (code === '40001') throw new SyncConflict('Server snapshot is newer')
+  if (code === '23514') {
+    const at = /server_time=(\S+)/.exec((error as { details?: string }).details ?? '')?.[1]
+    throw new ClockAhead(at ? Date.parse(at) : Date.now() - 60_000)
+  }
   if (error) throw error
-  if (data?.length !== 1 || Date.parse(data[0].updated_at) !== Date.parse(snapshot.updatedAt)) throw new SyncConflict('Server snapshot changed')
+  const row = data?.length === 1 ? data[0] as { updated_at: string; version: number } : null
+  if (!row || Date.parse(row.updated_at) !== Date.parse(snapshot.updatedAt) || typeof row.version !== 'number') throw new SyncConflict('Server snapshot changed')
+  return { version: row.version, updatedAt: row.updated_at }
 }
 
-/** Merge a local and a remote snapshot: newest wins, mirroring SyncCoordinator.swift. */
-export function reconcile(local: Snapshot, remote: Snapshot | null): Snapshot {
-  if (!remote) return local
-  return Date.parse(remote.updatedAt) >= Date.parse(local.updatedAt) ? remote : local
+/** Removes this account's copy from the device (sign-out), with any v2 leftovers. Unsent edits
+ *  held for it (holdPending) stay only when `keepHeld` (a session that expired on its own). */
+export function forgetUser(owner: string, { keepHeld = false } = {}): void {
+  if (!keepHeld) writeJSON(heldKey(owner), null)
+  writeJSON(recordKey(owner), null)
+  for (const key of Object.values(v2)) writeJSON(key(owner), null)
 }
 
-/** Set just before a sign-out the user asked for, so every tab of this browser can tell it from
- *  one they didn't ask for (only the time is kept, no account id). */
-const SIGN_OUT_KEY = 'kova.user-signed-out.v2'
-export function markUserSignOut(now = Date.now()): void {
+/** A session that ended without the user asking (it expired): keeps only the account's unsent
+ *  edits (never its other places), to offer when the same account signs in again within 48 hours.
+ *  Nothing is kept when nothing was unsent. */
+export function holdPending(owner: string, now = Date.now()): void {
+  const rec = loadRecord(owner)
+  if (rec.dirty) writeJSON(heldKey(owner), { v: 3, heldAt: now, edits: diffEdits(rec.base, rec.local) })
+}
+
+function asEdits(v: unknown): Edits | null {
+  const e = v as Partial<Edits> | null
+  const ok = (l: unknown) => !!l && Array.isArray((l as ListEdits<unknown>).set) && Array.isArray((l as ListEdits<unknown>).removed)
+    && (l as ListEdits<unknown>).removed.every((x) => typeof x === 'string')
+  return e && typeof e.addOnly === 'boolean' && ok(e.favorites) && ok(e.recents) ? e as Edits : null
+}
+
+/** The edits held for this account, if any and less than 48 hours old (older ones are dropped). */
+export function heldPending(owner: string, now = Date.now()): Edits | null {
+  const rec = readJSON(heldKey(owner))
+  const edits = asEdits(rec?.edits)
+  if (!rec || rec.v !== 3 || !edits || typeof rec.heldAt !== 'number' || now - rec.heldAt > HELD_FOR_MS || now < rec.heldAt) {
+    if (rec) writeJSON(heldKey(owner), null)
+    return null
+  }
+  return edits
+}
+
+/** Adds the held edits to the account's current copy as unsent edits (with whatever this browser
+ *  already had unsent), then drops the held copy: only after the merged copy is stored. */
+export async function restoreHeld(owner: string, edits: Edits, now = syncNow()): Promise<SyncRecord> {
+  const rec = await updateRecord(owner, (r) => {
+    const updatedAt = new Date(Math.max(now, after(r.local.updatedAt), after(r.base?.updatedAt))).toISOString()
+    const local = applyDiff(r.local, edits, updatedAt)
+    return sameContent(local, r.local) ? null : { ...r, rev: r.rev + 1, dirty: true, local }
+  })
+  clearHeld(owner)
+  return rec
+}
+
+/** Drops the held edits (restored, or discarded by the user). */
+export function clearHeld(owner: string): void {
+  writeJSON(heldKey(owner), null)
+}
+
+/** A short, non-reversible tag for an account's session (FNV-1a), so the sign-out marker names
+ *  which session the user ended without storing the account id. */
+export function sessionTag(userId: string, sessionId: string): string {
+  let h = 0x811c9dc5
+  for (const ch of `${userId}:${sessionId}`) h = Math.imul(h ^ ch.charCodeAt(0), 0x01000193) >>> 0
+  return h.toString(16).padStart(8, '0')
+}
+
+/** Set just before a sign-out the user asked for, naming the session it ends (sessionTag), so
+ *  every tab of this browser can tell it from a session that expired. */
+const SIGN_OUT_KEY = 'kova.user-signed-out.v3'
+export function markUserSignOut(tag: string, now = Date.now()): void {
   try {
-    localStorage.setItem(SIGN_OUT_KEY, String(now))
+    localStorage.removeItem('kova.user-signed-out.v2')
+    localStorage.setItem(SIGN_OUT_KEY, JSON.stringify({ tag, at: now }))
   } catch {
     // Storage blocked: this tab still knows (its own sign-out goes through signOutClean).
   }
 }
-/** Whether a sign-out happening now was asked for by the user (in any tab, in the last minute). */
-export function userSignedOut(now = Date.now()): boolean {
-  try {
-    const at = Number(localStorage.getItem(SIGN_OUT_KEY))
-    return Number.isFinite(at) && at > 0 && now - at >= 0 && now - at < 60_000
-  } catch {
-    return false
-  }
+/** Whether the session `tag` was ended by the user (in any tab, in the last minute). */
+export function userSignedOut(tag: string | null, now = Date.now()): boolean {
+  if (!tag) return false
+  const rec = readJSON(SIGN_OUT_KEY)
+  return !!rec && rec.tag === tag && typeof rec.at === 'number' && now - rec.at >= 0 && now - rec.at < 60_000
 }

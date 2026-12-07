@@ -4,7 +4,9 @@ import { signInWithApple, signInWithGoogle, signOut } from '../lib/supabase'
 import { Icon } from './Icon'
 import { VERSION_LABEL } from '../lib/version'
 
-export function AccountButton({ user, syncState, syncOn = true, onSignOut = signOut }: { user: User | null; syncState: 'idle' | 'syncing' | 'error'; syncOn?: boolean; onSignOut?: () => Promise<void> }) {
+export type SyncState = 'idle' | 'syncing' | 'error' | 'clock'
+
+export function AccountButton({ user, syncState, syncOn = true, onSignOut = signOut }: { user: User | null; syncState: SyncState; syncOn?: boolean; onSignOut?: () => Promise<void> }) {
   const [open, setOpen] = useState(false)
   const [pending, setPending] = useState<'google' | 'apple' | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -35,7 +37,7 @@ export function AccountButton({ user, syncState, syncOn = true, onSignOut = sign
     <div className="account">
       <button className="avatar-btn" onClick={() => setOpen((o) => !o)} aria-label={`Account: ${name}`} aria-expanded={open}>
         {avatar ? <img src={avatar} alt="" referrerPolicy="no-referrer" /> : <span>{name[0]?.toUpperCase()}</span>}
-        {syncState !== 'idle' && <span className={'sync-dot ' + syncState} title={syncState === 'error' ? 'Sync failed; changes are kept on this device' : 'Syncing'} />}
+        {syncState !== 'idle' && <span className={'sync-dot ' + syncState} title={syncState === 'clock' ? 'Can’t sync: this device’s clock is ahead. Check its date and time; changes are kept on this device' : syncState === 'error' ? 'Sync failed; changes are kept on this device' : 'Syncing'} />}
       </button>
       {open && (
         <div className="account-menu">
