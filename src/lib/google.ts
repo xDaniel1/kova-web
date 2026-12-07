@@ -155,6 +155,16 @@ export async function setPhotoTicketUser(user: string | null): Promise<boolean> 
   }
   if (ticket?.user === user && performance.now() < ticket.endsAt) return true
   if (ticket?.user !== user) ticket = null
+  // A renewal already asking for this user (the timer, coming online and a tab shown again can
+  // all fire together) is shared, so one ticket is asked for, not several.
+  if (ticketAsk?.user === user) return ticketAsk.done
+  const done = askTicket(user).finally(() => { if (ticketAsk?.done === done) ticketAsk = null })
+  ticketAsk = { user, done }
+  return done
+}
+let ticketAsk: { user: string; done: Promise<boolean> } | null = null
+
+async function askTicket(user: string): Promise<boolean> {
   try {
     const { data: { session } } = await supabase.auth.getSession()
     if (ticketWanted !== user) return true

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   LEGACY_KEY, QUARANTINE_KEY, claimLegacy, clearImportable, commitTo, discardQuarantine, forgetUser, importable, loadLocal, loadRecord, editLocal, saveGuest,
-  localKey, mergeImport, pushRemote, quarantined, rebasePending, SyncConflict, ClockAhead, SyncPaused, syncAccount, holdPending, heldPending, clearHeld, restoreHeld,
+  localKey, mergeImport, pushRemote, quarantined, rebasePending, SyncConflict, ClockAhead, SyncPaused, syncAccount, holdPending, heldPending, clearHeld, restoreHeld, sweepHeld, editGuest, importLanded,
   markUserSignOut, userSignedOut, sessionTag, resetClockSkew, setSessionCheck, endAccount, locked, heldOffer, HeldChanged, discardHeld, StorageFailed, syncNow, HELD_FOR_MS, verifyQuarantine, visibleSnapshot, type ServerCopy, type Snapshot, type SyncDeps,
 } from './sync'
 import { supabase, tidiedAuthURL } from './supabase'
@@ -17,6 +17,8 @@ beforeEach(() => {
     getItem: (k: string) => storage.get(k) ?? null,
     setItem: (k: string, v: string) => void storage.set(k, v),
     removeItem: (k: string) => void storage.delete(k),
+    key: (i: number) => [...storage.keys()][i] ?? null,
+    get length() { return storage.size },
   })
 })
 
@@ -160,6 +162,22 @@ describe('importing places saved while signed out', () => {
     await clearImportable(importable()!)
     expect(importable()).toBeNull()
     expect(quarantined()).not.toBeNull() // the import never touches the quarantine
+  })
+  it('a signed-out edit changes the stored copy, not this tab’s older one', async () => {
+    await saveGuest(withFav('mine', '2026-11-01T00:00:00Z', 40))
+    // Another signed-out tab saved a place since this tab loaded.
+    await saveGuest({ ...withFav('mine', '2026-11-01T00:00:00Z', 40), favorites: [fav('mine', 40), fav('theirs', 39)], updatedAt: '2026-11-02T00:00:00.000Z' })
+    const snap = await editGuest(addFav('new', 38), Date.parse('2026-11-01T12:00:00Z'))
+    expect(ids(snap)).toEqual(['mine', 'theirs', 'new'])
+    expect(ids(loadLocal(null))).toEqual(['mine', 'theirs', 'new'])
+    expect(snap.updatedAt).toBe('2026-11-02T00:00:00.001Z') // never older than what it replaced
+  })
+  it('an import counts as landed only when the server copy holds every imported place', () => {
+    const incoming = withFav('g', '2026-11-01T00:00:00Z', 45)
+    expect(importLanded(copy(['a'], '2026-12-01T00:00:00.000Z', 1), incoming)).toBe(false)
+    expect(importLanded({ ...copy(['a'], '2026-12-01T00:00:00.000Z', 1), favorites: [fav('a', 41), fav('g', 45)] }, incoming)).toBe(true)
+    // Same spot under another id (merged, not duplicated) counts too.
+    expect(importLanded({ ...copy([], '2026-12-01T00:00:00.000Z', 1), favorites: [fav('other', 45)] }, incoming)).toBe(true)
   })
   it('a place another signed-out tab saves while the account write is queued survives the import', async () => {
     const shown = withFav('guest', '2026-11-01T00:00:00Z', 40)
@@ -313,6 +331,20 @@ describe('syncing an account (syncAccount)', () => {
     await expect(syncAccount('u', server.deps)).rejects.toBeInstanceOf(ClockAhead)
     expect(loadRecord('u').dirty).toBe(true) // kept, unsent
   })
+  it('a refused time whose base copy is itself in the future reads the server copy again, then sends', async () => {
+    const dbNow = Date.now()
+    const future = new Date(dbNow + 9 * 3_600_000).toISOString()
+    const server = fakeServer(copy(['a'], future, 1)) // stamped by a fast clock
+    await syncAccount('u', server.deps, { fetchFirst: true })
+    await editLocal('u', addFav('b', 41))
+    // The database moved that row back to its own time (and moved its version on).
+    server.row = { ...server.row!, updatedAt: new Date(dbNow).toISOString(), version: 2 }
+    server.refuseWith(new ClockAhead(dbNow))
+    const rec = await syncAccount('u', server.deps)
+    expect(server.log.slice(1)).toEqual(['push@1:a+b', 'fetch', 'push@2:a+b'])
+    expect(rec.dirty).toBe(false)
+    expect(Date.parse(server.row!.updatedAt)).toBeLessThan(Date.parse(future)) // not stamped after the future copy
+  })
   it('equal-content edits are not sent; endless conflicts end in a SyncConflict; a paused sync stops', async () => {
     const server = fakeServer(copy(['a'], '2026-12-01T00:00:00.000Z', 1))
     await syncAccount('u', server.deps, { fetchFirst: true })
@@ -353,6 +385,11 @@ describe('a browser without Web Locks: account data stays in this tab’s memory
     expect(loadLocal('mem2').favorites).toEqual([])
     await endAccount('mem2', { hold: false })
     expect(storage.has('kova.snapshot.v2.user.mem2')).toBe(false)
+  })
+  it('held keys left on disk (from a browser update or an earlier build) are removed at startup', async () => {
+    storage.set('kova.held.v3.user.left', JSON.stringify({ v: 4, batches: [{ heldAt: Date.now(), edits: {} }] }))
+    await sweepHeld()
+    expect(storage.has('kova.held.v3.user.left')).toBe(false)
   })
   it('the one-tab offer lock simply runs (there is only this tab’s copy)', async () => {
     expect(await locked('kova-held:m', () => 'ran', { ifAvailable: true })).toBe('ran')
@@ -598,6 +635,30 @@ describe('a session that ended without the user asking', () => {
     expect(await endAccount('c', { hold: true })).toEqual({ lost: false })
     expect(storage.has('kova.sync.v3.user.c')).toBe(false)
     expect(heldPending('c')!.favorites.set.map((f) => f.id)).toEqual(['unsent'])
+  })
+  it('the startup sweep drops expired batches and removes keys left empty, for accounts that never sign in again', async () => {
+    const edits = (id: string) => ({ addOnly: true, favorites: { set: [fav(id, 40)], removed: [] }, recents: { set: [], removed: [] } })
+    storage.set('kova.held.v3.user.gone', JSON.stringify({ v: 4, batches: [{ heldAt: 1_000, edits: edits('old') }] }))
+    storage.set('kova.held.v2.user.gone2', JSON.stringify({ heldAt: 1_000, pending: withFav('p'), base: null }))
+    storage.set('kova.held.v3.user.mixed', JSON.stringify({ v: 4, batches: [{ heldAt: 1_000, edits: edits('old') }, { heldAt: HELD_FOR_MS, edits: edits('new') }] }))
+    const keep = JSON.stringify({ v: 4, batches: [{ heldAt: HELD_FOR_MS, edits: edits('fresh') }] })
+    storage.set('kova.held.v3.user.fresh', keep)
+    await sweepHeld(HELD_FOR_MS + 2_000)
+    expect(storage.has('kova.held.v3.user.gone')).toBe(false)
+    expect(storage.has('kova.held.v2.user.gone2')).toBe(false)
+    expect(JSON.parse(storage.get('kova.held.v3.user.mixed')!).batches.map((x: { heldAt: number }) => x.heldAt)).toEqual([HELD_FOR_MS])
+    expect(storage.get('kova.held.v3.user.fresh')).toBe(keep) // untouched
+  })
+  it('the sweep waits for the account’s lock', async () => {
+    storage.set('kova.held.v3.user.busy', JSON.stringify({ v: 4, batches: [{ heldAt: 1_000, edits: { addOnly: true, favorites: { set: [], removed: [] }, recents: { set: [], removed: [] } } }] }))
+    let release!: () => void
+    const busy = locked('kova-local:busy', () => new Promise<void>((r) => { release = r }))
+    const sweep = sweepHeld(HELD_FOR_MS + 2_000)
+    await Promise.resolve()
+    expect(storage.has('kova.held.v3.user.busy')).toBe(true)
+    release()
+    await Promise.all([busy, sweep])
+    expect(storage.has('kova.held.v3.user.busy')).toBe(false)
   })
   it('restore and discard read the time once the lock is theirs: an offer that expired while queued is refused', async () => {
     vi.useFakeTimers({ toFake: ['Date'] })

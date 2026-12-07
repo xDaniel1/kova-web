@@ -69,7 +69,7 @@ export interface Config {
   /** Production: refuse billed calls (503) until ipHeader is pinned, so forged forwarding headers
    *  can't spread one caller over many buckets. Off only for local serve (GOOGLE_IP_UNPINNED_OK=1). */
   requirePinnedIp?: boolean
-  /** Secret key for the caller buckets (the service-role key in production). */
+  /** Secret key for the caller buckets and photo tickets (GOOGLE_BUCKET_SECRET; '' refuses). */
   ipKey: string
 }
 
@@ -409,7 +409,7 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
         if (!config.googleKey) return json({ error: 'GOOGLE_API_KEY not configured' }, 500, h)
       }
       if (!store || !config.ipKey) {
-        console.error('google limits unavailable: SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY missing')
+        console.error('google limits unavailable: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY or GOOGLE_BUCKET_SECRET missing')
         return unavailable()
       }
       // Optional client headers: wrong values are refused rather than ignored, so a client bug shows.

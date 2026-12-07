@@ -33,7 +33,7 @@
 import { createClient } from 'npm:@supabase/supabase-js@2.49.0'
 import { createVerifier } from './auth.ts'
 import { createHandler, type Store } from './handler.ts'
-import { allowedOrigins, geminiFrom, limitsFrom } from './policy.ts'
+import { allowedOrigins, bucketSecret, geminiFrom, limitsFrom } from './policy.ts'
 
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL') ?? ''
 const SERVICE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? ''
@@ -121,8 +121,9 @@ Deno.serve(createHandler({
     ipHeader: env('GOOGLE_IP_HEADER')?.trim().toLowerCase() || undefined,
     // Exactly "1" turns the pin requirement off (local serve only); anything else keeps it on.
     requirePinnedIp: env('GOOGLE_IP_UNPINNED_OK') !== '1',
-    // Keys the caller buckets. Always set where the store is (no store: Google routes refuse).
-    ipKey: SERVICE_KEY,
+    // Keys the caller buckets and photo tickets: a dedicated secret, never the service-role key.
+    // Missing or shorter than 32 characters: Google routes refuse (fail closed).
+    ipKey: bucketSecret(env('GOOGLE_BUCKET_SECRET')),
   },
   store: postgresStore(),
   fetch,

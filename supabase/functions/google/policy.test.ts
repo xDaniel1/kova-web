@@ -1,8 +1,8 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   CACHE_TTL_SECONDS, DEFAULT_ORIGINS, DETAIL_FIELDS, LIST_FIELDS, SEARCH_ID_FIELDS, allowedOrigins, clientIp,
   geminiFrom, geminiMaxMills, geminiUsedMills, hasEnterpriseFields, ipBucket, isInstallId, isPlaceId, isPlatform, isTimestamp, limitsFrom, safeEqual, searchCacheKey,
-  secondsToUtcMidnight,
+  secondsToUtcMidnight, bucketSecret,
 } from './policy'
 
 describe('field masks', () => {
@@ -176,5 +176,16 @@ describe('photo tickets', () => {
     expect(ticketWindow(new Date('2026-12-05T23:30:00Z'))).toEqual({ window: '2026120520', endsAt: new Date('2026-12-06T00:00:00Z') })
     expect(await checkPhotoTicket('k', null)).toBeNull()
     expect(await checkPhotoTicket('k', 'junk')).toBeNull()
+  })
+})
+
+describe('the bucket secret', () => {
+  it('is a dedicated secret of at least 32 characters, and refuses (empty) otherwise', () => {
+    const quiet = vi.spyOn(console, 'error').mockImplementation(() => {})
+    expect(bucketSecret(undefined)).toBe('')
+    expect(bucketSecret('short')).toBe('')
+    expect(bucketSecret('  ' + 'x'.repeat(31) + '  ')).toBe('')
+    expect(bucketSecret('a'.repeat(64))).toBe('a'.repeat(64))
+    quiet.mockRestore()
   })
 })

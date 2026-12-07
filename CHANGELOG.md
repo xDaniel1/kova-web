@@ -71,6 +71,14 @@
     - **The held-edits offer is built from one read under the account lock**, released before the user is asked.
     - **A restore that fails on a full storage says so** and leaves the edits held, offered again next time.
   - **Before the Opus review (Sol 8.5 on `2ba9d71`):** importing (or discarding) signed-out places removes only what was shown, under a lock shared with every signed-out write, so a place another signed-out tab saved while the account write was pending stays and is offered again. Regression test with the account write queued while another tab updates the signed-out copy.
+  - **Review round 10 (Opus 8.5 on `8ebbe36`):**
+    - **Imported signed-out places are not lost without Web Locks:** the account's copy is then only in memory, so the signed-out copy stays until a sync returns a clean server copy holding every imported place (E2E).
+    - **Expired held edits are swept at startup:** every account's expired batches are dropped and empty held keys removed, under each account's lock (with Web Locks); without them, held keys left on disk are removed.
+    - **Signed-out edits are read-modify-write of the stored copy** under the `kova-guest` lock, and signed-out tabs follow each other's changes, so one tab no longer writes back its whole older copy. Without Web Locks that lock covers one tab only (documented).
+    - **Future-stamped rows:** the after-mobile migration's cleanup also moves `version` on, and a refused time whose base copy is itself in the future refetches and rebases on the corrected clock.
+    - **Dedicated bucket secret:** caller buckets and photo tickets are keyed with `GOOGLE_BUCKET_SECRET` (at least 32 characters), not the service-role key; Google routes refuse without it.
+    - **One photo-ticket request at a time:** renewals that fire together (timer, coming online, a tab shown again) share one request instead of asking twice.
+    - **Upgrade note:** places this browser kept in the old shared key (`kova.snapshot.v1`) from before this release are quarantined: no longer shown while signed out or signed in, only offered for removal, and dropped once a signed-in account's server copy holds all of them.
   - **Before deploying:** see `docs/google-cost.md` → Rollout (migrations first, then the function, then the web and app builds; rotate the old keys).
 
 - **Lower Google cost.**

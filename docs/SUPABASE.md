@@ -64,7 +64,15 @@ Disabled speed limits hide signs and the viewport control, abort overlay work an
   unsent edits written again on their own; if even that fails the user is told the edits were lost.
   Places imported from this browser's signed-out copy are removed from it only once the account's copy
   holding them is stored, and only those places: the clear and every signed-out write share one lock
-  (`kova-guest`), so a place another signed-out tab saved meanwhile stays and is offered again.
+  (`kova-guest`), so a place another signed-out tab saved meanwhile stays and is offered again. A
+  signed-out edit is applied to the stored copy inside that lock (never written back from a tab's
+  older in-memory copy), and signed-out tabs pick up each other's changes. Without Web Locks the
+  `kova-guest` lock covers one tab only, so across signed-out tabs this is best effort there; and
+  since the account's copy is then only in memory, imported places leave the signed-out copy only
+  once a sync returns a clean server copy holding all of them.
+- Expired held edits are swept at every page start: expired batches are dropped and empty keys
+  removed, for every account on the browser (each under its account lock), so they never outlive
+  their 48 hours because that account doesn't sign in again.
 - **Browsers without Web Locks** (older than Safari 15.4, Chrome 69, Firefox 96) never store a signed-in
   account's places in localStorage: they live only in that tab's memory. There are no held edits and no
   cross-tab offer; edits not yet sent when the tab closes are lost, and the app says so once when the

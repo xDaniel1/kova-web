@@ -235,8 +235,10 @@ check "a time within 5 minutes ahead (a slightly fast clock) is accepted" "$(UP 
 check "a conditional update on a stale version touches no row" "$(P -c "with u as (update public.sync_snapshots set favorites = '[\"web\"]', updated_at = now() where user_id = '$U1ID' and updated_at = now() - interval '1 day' returning 1) select count(*) from u;")" "0"
 # Rows a fast clock stamped in the future before the check existed are brought back by the migration.
 P -c "alter table public.sync_snapshots disable trigger sync_snapshots_newest_wins; update public.sync_snapshots set updated_at = now() + interval '3 days'; alter table public.sync_snapshots enable trigger sync_snapshots_newest_wins;"
+FUTURE_VERSION="$(P -c "select version from public.sync_snapshots where user_id = '$U1ID';")"
 P -f "$ENFORCE" >/dev/null 2>&1
 check "the migration clamps future rows to now" "$(P -c "select (updated_at <= now() + interval '5 minutes')::text from public.sync_snapshots where user_id = '$U1ID';")" "true"
+check "  ...and moves their version on (a device holding the old pair sees the change)" "$(P -c "select (version = $FUTURE_VERSION + 1)::text from public.sync_snapshots where user_id = '$U1ID';")" "true"
 check "  ...so a correct device can write again" "$(UP fixed '1 minute'),$(FAV)" "ok,fixed"
 # Bus Time's daily allowance is its own bucket kind.
 check "bus allowance buckets are accepted by google_reserve" "$(P -c "select split_part(google_reserve(array['bus:$(H a)'], array[1], 1, 100), ':', 1) || ',' || split_part(google_reserve(array['bus:$(H a)'], array[1], 1, 100), ':', 1);")" "ok,over1"

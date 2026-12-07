@@ -38,8 +38,8 @@ import { deleteReport, fetchReports, flagReport, type Bounds, type TrafficReport
 import { fetchRoutes } from './lib/routing'
 import { endedSession, persistedSession, sessionIdOf, signOut, supabase, tidiedAuthURL } from './lib/supabase'
 import {
-  claimLegacy, clearImportable, commitTo, discardQuarantine, endAccount, fetchRemote, importable, setSessionCheck, loadLocal, loadRecord, mergeImport, editLocal, syncAccount, ClockAhead,
-  discardHeld, heldOffer, heldPending, StorageFailed, persistAccounts, markUserSignOut, userSignedOut, sessionTag, localKey, locked, pushRemote, quarantined, restoreHeld, saveGuest, SyncConflict, verifyQuarantine, visibleSnapshot,
+  claimLegacy, clearImportable, discardQuarantine, endAccount, fetchRemote, importable, setSessionCheck, loadLocal, loadRecord, mergeImport, editLocal, syncAccount, ClockAhead,
+  discardHeld, heldOffer, heldPending, StorageFailed, persistAccounts, markUserSignOut, userSignedOut, sessionTag, localKey, locked, pushRemote, quarantined, restoreHeld, editGuest, sweepHeld, importLanded, SyncConflict, verifyQuarantine, visibleSnapshot,
   type OwnedSnapshot, type Owner, type Snapshot,
 } from './lib/sync'
 import { newUUID, type Place, type RecentSearch, type Route, type TravelMode } from './lib/types'
@@ -301,10 +301,12 @@ export default function App() {
     setImportOffer(offer)
     if (offer) notify('Places saved on this device while signed out can be added to your account from Saved.')
   }, [owner, notify])
-  // Another tab of this account changed its places: show (and edit from) that copy, so a change
-  // made here never starts from a stale one and undoes the other tab's.
+  // Held edits past their 48 hours leave this browser at startup, whether or not that account
+  // signs in again.
+  useEffect(() => { void sweepHeld() }, [])
+  // Another tab of this account (or, signed out, another signed-out tab) changed its places: show
+  // (and edit from) that copy, so a change made here never starts from a stale one.
   useEffect(() => {
-    if (!owner) return
     const key = localKey(owner)
     const onStorage = (e: StorageEvent) => {
       if (e.storageArea !== localStorage || (e.key !== key && e.key !== null)) return
@@ -397,13 +399,12 @@ export default function App() {
     // The owner of this render: a change made for an account that is no longer signed in is dropped.
     const who = owner
     if (!who) {
-      setOwned((prev) => {
-        if (ownerRef.current !== null) return prev
-        const nextState = commitTo(prev, null, update, new Date().toISOString())
-        if (nextState !== prev) void saveGuest(nextState.snap)
-        return nextState
+      // Applied to the stored signed-out copy under the guest lock (editGuest), never this tab's
+      // in-memory one, so another signed-out tab's places are kept.
+      return editGuest(update).then((snap) => {
+        if (ownerRef.current === null) setOwned((prev) => (prev.owner === null ? { owner: null, snap } : prev))
+        return true
       })
-      return Promise.resolve(true)
     }
     // An account's copy changes from the stored copy, inside its lock (editLocal), so another
     // tab's edit is never undone by this tab's older state.
@@ -443,11 +444,21 @@ export default function App() {
       return { favorites: merged.favorites, recents: merged.recents }
     })
     if (!stored) return
+    if (!persistAccounts()) {
+      // Without Web Locks the account's copy lives only in this tab's memory: the signed-out copy
+      // stays until a sync returns a clean server copy that holds every imported place.
+      const id = ownerRef.current
+      const rec = id && syncOn && hydrated.current === id ? await runSync(id).catch(() => null) : null
+      if (!rec || rec.dirty || !rec.base || !importLanded(rec.base, incoming)) {
+        notify('Added. This browser keeps its signed-out copy of these places until they reach your account.')
+        return
+      }
+    }
     // Only what was imported leaves the guest copy (a place another signed-out tab saved meanwhile
     // stays, and is offered again).
     await clearImportable(incoming)
     setImportOffer(importable())
-  }, [commit])
+  }, [commit, syncOn, runSync, notify])
   const discardGuestPlaces = useCallback(async () => {
     const shown = importOffer ?? importable()
     if (shown) await clearImportable(shown)

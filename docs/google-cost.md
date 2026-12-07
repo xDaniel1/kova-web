@@ -81,7 +81,7 @@ These are edge function secrets:
 - Watch the counter with `select count / 1000.0 as usd from google_counters where bucket like 'day:%' order by bucket desc limit 7;`.
 
 - **Counting:** the counters live in Postgres, in `google_counters`, through `google_take_minute()` and `google_reserve()`.
-  - IPs are stored only as HMAC-SHA256 values keyed with the service-role key. Without that secret, a bucket (or the `X-Kova-Ip-Bucket` tag) can't be matched to an address by hashing every IPv4 address.
+  - IPs are stored only as HMAC-SHA256 values keyed with `GOOGLE_BUCKET_SECRET` (a dedicated secret, not the service-role key; Google routes refuse without it). Without that secret, a bucket (or the `X-Kova-Ip-Bucket` tag) can't be matched to an address by hashing every IPv4 address.
   - Minute buckets expire after 2 minutes; daily buckets after 2 days.
 - **Fails closed:** if the counters can't be checked (no migration, database down, service-role settings missing), Google routes return **503**.
 - **Caller IP:** the first `x-forwarded-for` entry is never used, because a caller can write it. They can only prepend; the last entry is the one the nearest proxy added.
@@ -174,7 +174,9 @@ Apply the migration **before** deploying the function. The new function fails cl
    - Check: `select public.google_take_minute('ip:' || repeat('0', 64), 120);` returns `true`; then `delete from google_counters where bucket like 'min:ip:0000%';`.
    - Check: `select public.google_take_ip('rollout-check', 120);` returns `true`.
    - Then `delete from google_counters where bucket like 'ip:rollout-check:%';`.
-2. Optional: set the limits, for example `supabase secrets set GOOGLE_DAILY_BUDGET_USD=20 GOOGLE_IP_DAILY_BUDGET_USD=3`. The defaults apply without this.
+2. **Required:** set the bucket secret: `supabase secrets set GOOGLE_BUCKET_SECRET=$(openssl rand -hex 32)` (at least 32 characters; keep it only in Supabase secrets). Without it every Google route answers 503. It keys the caller buckets and photo tickets, so changing it later starts new per-network/user/install rows for the rest of that day (the global cap is unaffected) and makes open pages fetch a new photo ticket.
+   - On cutover day, old instances hash with the service-role key and new ones with this secret, so a network's old and new rows are separate until the day ends; the shared global cap still holds.
+   Optional: set the limits, for example `supabase secrets set GOOGLE_DAILY_BUDGET_USD=20 GOOGLE_IP_DAILY_BUDGET_USD=3`. The defaults apply without this.
    - Set `MTA_BUS_TIME_API_KEY` (the key the iPhone app carries today) before an app build that asks the proxy for bus times ships; without it `/mta/bus-arrivals` answers 503 and buses keep scheduled times.
 3. `supabase functions deploy google --no-verify-jwt`
    - Old instances drain on their own (their spend is already in the shared ledger). To stop the old version spending at all during the switch, set `GOOGLE_DISABLED=1` before step 1 and unset it once the deploy has finished; Google features are off in between.

@@ -71,7 +71,8 @@ drop trigger if exists sync_snapshots_newest_wins on public.sync_snapshots;
 -- Rows already stamped in the future (by a fast clock before this check existed) are brought back
 -- to now, or no correct device could write until then. Done with the trigger off (it would refuse
 -- moving a row's time back); the whole migration runs as one transaction in the SQL editor.
-update public.sync_snapshots set updated_at = now() where updated_at > now() + interval '5 minutes';
+-- The version moves too, so a device holding the old (version, time) pair sees the change.
+update public.sync_snapshots set updated_at = now(), version = version + 1 where updated_at > now() + interval '5 minutes';
 create trigger sync_snapshots_newest_wins
     before insert or update on public.sync_snapshots
     for each row execute function public.sync_snapshots_newest_wins();

@@ -435,3 +435,11 @@ export function isTimestamp(t: unknown): t is string {
 export function isPlaceId(id: unknown): id is string {
   return typeof id === 'string' && /^[A-Za-z0-9_-]{10,300}$/.test(id)
 }
+
+/** The bucket/ticket HMAC secret, or '' (refused) when unset or too short to be a secret. */
+export function bucketSecret(v: string | undefined): string {
+  const s = (v ?? '').trim()
+  if (s.length >= 32) return s
+  console.error('GOOGLE_BUCKET_SECRET missing or shorter than 32 characters: Google routes refuse')
+  return ''
+}

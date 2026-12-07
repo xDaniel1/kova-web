@@ -33,6 +33,16 @@ describe('photo URLs and photo tickets', () => {
     expect(new URL(g.photoURL(photo('one'), 400)).searchParams.get('t')).toBeNull()
   })
 
+  it('renewals that fire together (timer, online, tab shown) share one request', async () => {
+    const g = await import('./google')
+    const fetchMock = vi.fn(async () => ticketReply())
+    vi.stubGlobal('fetch', fetchMock)
+    const all = await Promise.all([g.setPhotoTicketUser('user-a'), g.setPhotoTicketUser('user-a'), g.setPhotoTicketUser('user-a')])
+    expect(all).toEqual([true, true, true])
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(g.currentPhotoTicket()).toBe(TICKET)
+  })
+
   it('a ticket renews when the proxy says its window ends, whatever the device’s date says', async () => {
     const g = await import('./google')
     vi.useFakeTimers({ now: Date.UTC(2030, 0, 1), toFake: ['Date', 'performance'] }) // a clock years off

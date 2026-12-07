@@ -217,12 +217,25 @@ export function loadLocal(owner: Owner): Snapshot {
 }
 
 /** The signed-out copy only; an account's copy changes through editLocal. Written under the
- *  `kova-guest` lock that clearImportable also takes, so an import in another tab never removes a
- *  place saved here meanwhile. Writes from one tab keep their order (the lock's queue). */
+ *  `kova-guest` lock that clearImportable and editGuest also take, so an import in another tab never
+ *  removes a place saved here meanwhile. Writes from one tab keep their order (the lock's queue).
+ *  Without Web Locks that lock covers this tab only: across tabs it is best effort there. */
 export function saveGuest(snapshot: Snapshot): Promise<void> {
   return locked(GUEST_LOCK, () => write(GUEST_KEY, snapshot))
 }
 const GUEST_LOCK = 'kova-guest'
+
+/** A signed-out edit: `update` applied to the stored signed-out copy (read, changed and written
+ *  inside the `kova-guest` lock), so a place another signed-out tab saved is never overwritten by
+ *  this tab's older in-memory copy. Returns the copy as stored. */
+export function editGuest(update: (s: Snapshot) => Partial<Snapshot>, now = Date.now()): Promise<Snapshot> {
+  return locked(GUEST_LOCK, () => {
+    const cur = read(GUEST_KEY) ?? emptySnapshot()
+    const next = { ...cur, ...update(cur), updatedAt: new Date(Math.max(now, Date.parse(cur.updatedAt) + 1)).toISOString() }
+    write(GUEST_KEY, next)
+    return next
+  })
+}
 
 function asServerCopy(v: unknown): ServerCopy | null {
   const snap = asSnapshot(v)
@@ -405,8 +418,18 @@ export function syncAccount(id: string, deps: SyncDeps, { fetchFirst = false } =
         } else if (error instanceof ClockAhead && !clockRetried) {
           clockRetried = true
           noteServerTime(error.serverTime)
-          const stamp = new Date(Math.max(error.serverTime, after(rec.base?.updatedAt))).toISOString()
-          rec = await updateRecord(id, (r) => ({ ...r, local: { ...r.local, updatedAt: stamp } }), deps.session)
+          if (rec.base && Date.parse(rec.base.updatedAt) > error.serverTime + 5 * 60_000) {
+            // The server copy this was based on is itself stamped in the future (a fast clock wrote
+            // it before the check existed; the database has since moved it back): stamping after it
+            // would be refused again, so read it again and rebase on the corrected clock (the
+            // unsent copy's own future time is dropped first, or the rebase would keep it).
+            needFetch = true
+            const stamp = new Date(error.serverTime).toISOString()
+            rec = await updateRecord(id, (r) => ({ ...r, local: { ...r.local, updatedAt: stamp } }), deps.session)
+          } else {
+            const stamp = new Date(Math.max(error.serverTime, after(rec.base?.updatedAt))).toISOString()
+            rec = await updateRecord(id, (r) => ({ ...r, local: { ...r.local, updatedAt: stamp } }), deps.session)
+          }
         } else {
           throw error
         }
@@ -428,7 +451,7 @@ export function importable(): Snapshot | null {
 }
 
 /** Drops what was imported (or discarded) from the guest copy: `shown` is the copy importable()
- *  returned. Under the guest writers' lock, the stored copy is removed only if it is still exactly
+ *  returned. Under the guest writers' lock (cross-tab only with Web Locks; this tab only without), the stored copy is removed only if it is still exactly
  *  that; if another signed-out tab saved meanwhile, only the places that were shown (same id, same
  *  content) go and the rest stays, to be offered again. */
 export function clearImportable(shown: Snapshot): Promise<void> {
@@ -446,6 +469,15 @@ export function clearImportable(shown: Snapshot): Promise<void> {
     }
     write(GUEST_KEY, hasContent(rest) ? rest : null)
   })
+}
+
+/** True when `server` already holds every place of `incoming` (importing it again adds nothing). */
+export function importLanded(server: Snapshot, incoming: Snapshot): boolean {
+  const has = <T extends { id: string; latitude: number; longitude: number }>(list: T[], x: T) => list.some((y) => y.id === x.id || near(y, x))
+  // A recent older than 30 newer ones is dropped by the import itself (mergeImport keeps 30).
+  const oldest = server.recents.length >= 30 ? Math.min(...server.recents.map((r) => Date.parse(r.date))) : -Infinity
+  return incoming.favorites.every((f) => has(server.favorites, f))
+    && incoming.recents.every((r) => has(server.recents, r) || Date.parse(r.date) < oldest)
 }
 
 const near = (a: { latitude: number; longitude: number }, b: { latitude: number; longitude: number }) =>
@@ -728,6 +760,39 @@ export function discardHeld(owner: string, offer: HeldOffer, now?: number): Prom
     clearHeld(owner)
     return true
   })
+}
+
+/** At startup: every account's held edits on this browser lose their expired batches, and keys
+ *  left with none are removed (so nothing outlives its 48 hours just because that account never
+ *  signs in again). Each account under its `kova-local` lock. Without Web Locks no account data is
+ *  kept on disk, so any held keys there are leftovers and are removed. A failed write leaves the
+ *  keys as they were (the next start tries again). */
+export async function sweepHeld(now = Date.now()): Promise<void> {
+  const keys: string[] = []
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i)
+      if (k && /^kova\.held\.v[23]\.user\./.test(k)) keys.push(k)
+    }
+  } catch {
+    return // storage blocked
+  }
+  if (!persistAccounts()) {
+    for (const k of keys) try { localStorage.removeItem(k) } catch { /* blocked */ }
+    return
+  }
+  const owners = new Set(keys.map((k) => k.replace(/^kova\.held\.v[23]\.user\./, '')))
+  await Promise.all([...owners].map((owner) => locked(`kova-local:${owner}`, () => pruneHeld(owner, now)).catch(() => {})))
+}
+function pruneHeld(owner: string, now: number): void {
+  const read = readHeld(owner)
+  const fresh = heldBatches(now, read)
+  if (!fresh.length) return clearHeld(owner)
+  const rec = parseObj(read.held)
+  const stored = rec && rec.v === 4 && Array.isArray(rec.batches) ? rec.batches.length : rec ? 1 : 0
+  if (!read.v2 && rec?.v === 4 && stored === fresh.length) return // nothing expired
+  acctWrite(heldKey(owner), { v: 4, batches: fresh })
+  acctRemove(v2HeldKey(owner))
 }
 
 /** Drops the held edits (this build's and an earlier build's). */

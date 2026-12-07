@@ -75,7 +75,7 @@ test('signing out with Saved open never shows the account’s places again and l
   await expect(page.getByText('Guest Corner')).toBeVisible() // the signed-out copy
   await expect(page.getByText('Alpha Secret Place')).toHaveCount(0)
   expect(await page.evaluate(() => (window as unknown as { leaked: boolean }).leaked)).toBe(false)
-  expect(await page.evaluate(() => Object.keys(localStorage).filter((k) => k.includes('.user.')))).toEqual([])
+  expect(await page.evaluate(() => Object.keys(localStorage).filter((k) => /^kova\.(sync|snapshot|pending|held)\./.test(k) && k.includes('.user.')))).toEqual([]) // the account's places never reach disk
 })
 
 test('the old shared key is never shown when nobody is signed in', async ({ page }) => {
@@ -295,7 +295,7 @@ test('a push that is answered after sign-out never brings the account’s copy b
   server.release()
   await expect.poll(() => ids(server)).toBe('p2')
   await page.waitForTimeout(500)
-  expect(await page.evaluate(() => Object.keys(localStorage).filter((k) => k.includes('.user.')))).toEqual([])
+  expect(await page.evaluate(() => Object.keys(localStorage).filter((k) => /^kova\.(sync|snapshot|pending|held)\./.test(k) && k.includes('.user.')))).toEqual([]) // the account's places never reach disk
   await expect(page.getByText('Place Two')).toHaveCount(0)
 })
 
@@ -361,7 +361,7 @@ test('a session revoked by “sign out everywhere” keeps nothing of the accoun
   await setUnsent(page, { favorites: [fav('id-new', 'Unsent Place')], recents: [], updatedAt: '2026-12-04T00:00:00.000Z' })
   for (let i = 0; i < 8; i++) await page.clock.runFor(30_000)
   await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible({ timeout: 15_000 })
-  expect(await page.evaluate(() => Object.keys(localStorage).filter((k) => k.includes('.user.')))).toEqual([])
+  expect(await page.evaluate(() => Object.keys(localStorage).filter((k) => /^kova\.(sync|snapshot|pending|held)\./.test(k) && k.includes('.user.')))).toEqual([]) // the account's places never reach disk
 })
 
 test('a signed-in user’s photo requests carry the day’s photo ticket', async ({ page }) => {
@@ -518,4 +518,29 @@ test('signing out while sync is paused asks before dropping changes that couldn�
   await expect.poll(() => asked).toBe(1)
   await expect(page.getByRole('button', { name: /^Account:/ })).toBeVisible()
   expect((await record(page))?.dirty).toBe(true)
+})
+
+test('without Web Locks, imported signed-out places leave this browser only once the server holds them', async ({ page }) => {
+  // A browser without Web Locks: the account's copy lives only in this tab's memory.
+  await page.addInitScript(() => Object.defineProperty(Navigator.prototype, 'locks', { get: () => undefined, configurable: true }))
+  const guest = { favorites: [{ ...fav('id-guest', 'Guest Corner'), latitude: 40.70, longitude: -74.01 }], recents: [], updatedAt: '2026-11-01T00:00:00.000Z' }
+  await signedInAs(page, USER_A, { 'kova.snapshot.v2.guest': guest })
+  const server = fakeSnapshotServer({ favorites: [fav('id-phone', 'Phone Favourite')], recents: [], updated_at: '2026-12-01T00:00:00.000Z' })
+  let down = true
+  await page.route('**/rest/v1/sync_snapshots**', (r) => (r.request().method() !== 'GET' && down ? r.fulfill({ status: 500, json: { message: 'down' } }) : server.handle(r)))
+  await page.goto('/')
+  await page.getByRole('button', { name: /^Saved/ }).click()
+  await expect(page.getByText('Phone Favourite')).toBeVisible()
+  const guestKept = () => page.evaluate(() => localStorage.getItem('kova.snapshot.v2.guest') !== null)
+  // The push fails: the places show in this tab, but the signed-out copy stays.
+  await page.getByRole('button', { name: 'Add to my account' }).click()
+  await expect(page.getByText('Guest Corner')).toBeVisible()
+  await expect(page.getByText(/keeps its signed-out copy/)).toBeVisible()
+  expect(await guestKept()).toBe(true)
+  expect(await page.evaluate(() => Object.keys(localStorage).filter((k) => /^kova\.(sync|snapshot|pending|held)\./.test(k) && k.includes('.user.')))).toEqual([]) // the account's places never reach disk
+  // Once a sync lands them on the server, the signed-out copy goes.
+  down = false
+  await page.getByRole('button', { name: 'Add to my account' }).click()
+  await expect.poll(guestKept).toBe(false)
+  expect(ids(server)).toBe('id-phone,id-guest')
 })
