@@ -4,7 +4,8 @@
 --
 -- Bucket keys come from the edge function: 'global', 'anon', or '<kind>:<64 hex>' where the hex is
 -- an HMAC of an IP bucket, user id or install id. Raw ids are never stored. Kinds: ip (anonymous
--- callers from a network), ipu (signed-in users from a network), ipv (Auth lookups from a network, minute counts only), user, install, anonx.
+-- callers from a network), ipu (signed-in users from a network), ipv (Auth lookups from a network, minute counts only), user, install, anonx,
+-- bus (MTA Bus Time requests from a network); 'busup' is Bus Time's upstream calls from all networks.
 
 -- Counts one request for a key this minute. False when that takes it over p_limit.
 create or replace function public.google_take_minute(p_key text, p_limit integer)
@@ -34,6 +35,36 @@ begin
 end;
 $$;
 
+-- The counter row a bucket's spend for a UTC day lives in. 'global' and 'ip:<hash>' use the rows the
+-- previous function version reserves against ('day:<day>' and 'ipday:<hash>:<day>', from
+-- 20261128120000), so while old and new instances overlap during a deploy both versions spend from
+-- one ledger and neither can reopen budget the other spent (no point-in-time copy needed). Every
+-- other bucket is new: 'spend:<key>:<day>'.
+create or replace function public.google_row(p_key text, p_day text)
+returns text
+language sql
+immutable
+set search_path = ''
+as $$
+    select case
+        when p_key = 'global' then 'day:' || p_day
+        when p_key like 'ip:%' then 'ipday:' || substr(p_key, 4) || ':' || p_day
+        else 'spend:' || p_key || ':' || p_day
+    end;
+$$;
+
+-- Lock order for counter rows, the same in every function here and compatible with the previous
+-- version (google_reserve_daily locks its 'ipday:' row, then its 'day:' row): 'ipday:' rows first,
+-- then 'day:' rows, then the rest by name. Two transactions never wait on each other in a cycle.
+create or replace function public.google_row_rank(p_row text)
+returns integer
+language sql
+immutable
+set search_path = ''
+as $$
+    select case when p_row like 'ipday:%' then 0 when p_row like 'day:%' then 1 else 2 end;
+$$;
+
 -- Read-only: the 1-based position of the first bucket p_mills more would pass today, or 0 when
 -- all fit. Reserves nothing and takes no locks.
 create or replace function public.google_fits(p_keys text[], p_budgets integer[], p_mills integer)
@@ -46,15 +77,16 @@ as $$
     select coalesce(min(t.i), 0)::integer
     from unnest(p_keys, p_budgets) with ordinality as t(k, b, i)
     where coalesce((select c.count from public.google_counters c
-                    where c.bucket = 'spend:' || t.k || ':' || to_char(now() at time zone 'utc', 'YYYYMMDD')), 0)::bigint + p_mills > t.b;
+                    where c.bucket = public.google_row(t.k, to_char(now() at time zone 'utc', 'YYYYMMDD'))), 0)::bigint + p_mills > t.b;
 $$;
 
 -- Reserves p_mills (thousandths of a dollar, Google list price) of today's (UTC) spend in every
 -- bucket, or in none. Returns '<verdict>:<YYYYMMDD>': 'ok'; 'half' for the first reservation of
 -- the day that takes the global bucket past half of p_alert_budget; or 'over<n>' with nothing
 -- reserved, n being the 1-based position in p_keys of a bucket that was full.
--- Rows are locked in key order (here and in google_release), so concurrent callers can't deadlock,
--- and each conditional update is atomic, so they can't overshoot.
+-- Rows are locked in google_row_rank order (here, in google_release and google_charge, and in the
+-- previous version's functions), so concurrent callers can't deadlock, and each conditional update
+-- is atomic, so they can't overshoot.
 create or replace function public.google_reserve(p_keys text[], p_budgets integer[], p_mills integer, p_alert_budget integer)
 returns text
 language plpgsql
@@ -73,7 +105,7 @@ begin
        or coalesce(array_length(p_keys, 1), 0) not between 1 and 8
        or array_length(p_keys, 1) is distinct from array_length(p_budgets, 1)
        or (select count(distinct k) from unnest(p_keys) k) <> array_length(p_keys, 1)
-       or exists (select 1 from unnest(p_keys) k where k !~ '^(global|anon|(ip|ipu|user|install|anonx|bus):[0-9a-f]{64})$')
+       or exists (select 1 from unnest(p_keys) k where k !~ '^(global|anon|busup|(ip|ipu|user|install|anonx|bus):[0-9a-f]{64})$')
        or exists (select 1 from unnest(p_budgets) b where b is null or b < 0) then
         raise exception 'bad buckets';
     end if;
@@ -87,23 +119,28 @@ begin
     end if;
 
     insert into public.google_counters (bucket, count, expires_at)
-    select 'spend:' || k || ':' || v_day, 0, v_expires from unnest(p_keys) k order by 1
+    select x.row, 0, v_expires from (select public.google_row(k, v_day) as row from unnest(p_keys) k) x
+    order by public.google_row_rank(x.row), x.row
     on conflict (bucket) do nothing;
 
-    for r in select t.k, t.b, t.i from unnest(p_keys, p_budgets) with ordinality as t(k, b, i) order by t.k loop
+    for r in
+        select t.k, t.b, t.i, public.google_row(t.k, v_day) as row
+        from unnest(p_keys, p_budgets) with ordinality as t(k, b, i)
+        order by public.google_row_rank(public.google_row(t.k, v_day)), public.google_row(t.k, v_day)
+    loop
         update public.google_counters set count = count + p_mills
-        where bucket = 'spend:' || r.k || ':' || v_day and count::bigint + p_mills <= r.b;
+        where bucket = r.row and count::bigint + p_mills <= r.b;
         if not found then
             update public.google_counters set count = greatest(0, count - p_mills)
-            where bucket in (select 'spend:' || d || ':' || v_day from unnest(v_done) d);
+            where bucket = any (v_done);
             return 'over' || r.i || ':' || v_day;
         end if;
-        v_done := v_done || r.k;
+        v_done := v_done || r.row;
     end loop;
 
     if 'global' = any (p_keys) then
         update public.google_counters set alerted = true
-        where bucket = 'spend:global:' || v_day and not alerted and count * 2 >= p_alert_budget;
+        where bucket = public.google_row('global', v_day) and not alerted and count * 2 >= p_alert_budget;
         if found then
             return 'half:' || v_day;
         end if;
@@ -127,11 +164,11 @@ begin
        or coalesce(array_length(p_keys, 1), 0) not between 1 and 8 then
         raise exception 'bad release';
     end if;
-    for k in select x from unnest(p_keys) x order by x loop
-        if k !~ '^(global|anon|(ip|ipu|user|install|anonx|bus):[0-9a-f]{64})$' then
+    for k in select x from unnest(p_keys) x order by public.google_row_rank(public.google_row(x, p_day)), public.google_row(x, p_day) loop
+        if k !~ '^(global|anon|busup|(ip|ipu|user|install|anonx|bus):[0-9a-f]{64})$' then
             raise exception 'bad key';
         end if;
-        update public.google_counters set count = greatest(0, count - p_mills) where bucket = 'spend:' || k || ':' || p_day;
+        update public.google_counters set count = greatest(0, count - p_mills) where bucket = public.google_row(k, p_day);
     end loop;
 end;
 $$;
@@ -141,7 +178,7 @@ $$;
 -- budget refuses every later call that day, and a later release of another call's unused
 -- reservation can't hide it. (The proxy sends Google hard token limits that the reservation
 -- covers, so this only happens if Google bills beyond them.) Rows are created if missing and
--- locked in key order, like google_reserve.
+-- locked in google_row_rank order, like google_reserve.
 create or replace function public.google_charge(p_keys text[], p_mills integer, p_day text)
 returns void
 language plpgsql
@@ -156,72 +193,28 @@ begin
        or (select count(distinct x) from unnest(p_keys) x) <> array_length(p_keys, 1) then
         raise exception 'bad charge';
     end if;
-    for k in select x from unnest(p_keys) x order by x loop
-        if k !~ '^(global|anon|(ip|ipu|user|install|anonx|bus):[0-9a-f]{64})$' then
+    for k in select x from unnest(p_keys) x order by public.google_row_rank(public.google_row(x, p_day)), public.google_row(x, p_day) loop
+        if k !~ '^(global|anon|busup|(ip|ipu|user|install|anonx|bus):[0-9a-f]{64})$' then
             raise exception 'bad key';
         end if;
         insert into public.google_counters as c (bucket, count, expires_at)
-        values ('spend:' || k || ':' || p_day, p_mills, v_expires)
+        values (public.google_row(k, p_day), p_mills, v_expires)
         on conflict (bucket) do update set count = least(c.count::bigint + p_mills, 2147483647)::integer;
     end loop;
 end;
 $$;
 
--- Carry today's spend over from the counters the previous function version used ('day:' and
--- 'ipday:<ip hash>:' rows; the IP hashes are the same HMACs), so switching versions mid-day doesn't
--- reopen spent budget. The old version keeps counting until every instance has been replaced, so
--- this is a function, run here and again after the deploy (docs/google-cost.md → Rollout). Each run
--- adds only what the old version spent since the last run ('carried:<old bucket>' rows remember
--- how much was carried), so re-running never counts the same spend twice. Returns the number of
--- old counters that had something new.
-create or replace function public.google_carry_legacy_spend()
-returns integer
-language plpgsql
-security definer
-set search_path = ''
-as $$
-declare
-    r record;
-    v_prev integer;
-    v_delta integer;
-    v_changed integer := 0;
-begin
-    for r in
-        select bucket, count, expires_at, alerted from public.google_counters
-        where bucket ~ '^day:[0-9]{8}$' or bucket ~ '^ipday:[0-9a-f]{64}:[0-9]{8}$'
-        order by bucket
-        for update
-    loop
-        select count into v_prev from public.google_counters where bucket = 'carried:' || r.bucket for update;
-        v_delta := r.count - coalesce(v_prev, 0);
-        continue when v_delta <= 0;
-        insert into public.google_counters as c (bucket, count, expires_at, alerted)
-        values (
-            case when r.bucket like 'day:%' then 'spend:global:' || substr(r.bucket, 5) else 'spend:ip:' || substr(r.bucket, 7) end,
-            v_delta, r.expires_at, r.bucket like 'day:%' and r.alerted
-        )
-        on conflict (bucket) do update set count = least(c.count::bigint + v_delta, 2147483647)::integer,
-            alerted = c.alerted or excluded.alerted;
-        insert into public.google_counters as c (bucket, count, expires_at)
-        values ('carried:' || r.bucket, r.count, r.expires_at)
-        on conflict (bucket) do update set count = excluded.count;
-        v_changed := v_changed + 1;
-    end loop;
-    return v_changed;
-end;
-$$;
-
-select public.google_carry_legacy_spend();
+-- An earlier draft of this migration copied the old counters once (google_carry_legacy_spend). The
+-- shared ledger above replaces it: the old version's spend is in the same rows, live.
+drop function if exists public.google_carry_legacy_spend();
 
 revoke all on function public.google_take_minute(text, integer) from public, anon, authenticated;
 revoke all on function public.google_reserve(text[], integer[], integer, integer) from public, anon, authenticated;
 revoke all on function public.google_release(text[], integer, text) from public, anon, authenticated;
 revoke all on function public.google_fits(text[], integer[], integer) from public, anon, authenticated;
 revoke all on function public.google_charge(text[], integer, text) from public, anon, authenticated;
-revoke all on function public.google_carry_legacy_spend() from public, anon, authenticated;
 grant execute on function public.google_take_minute(text, integer) to service_role;
 grant execute on function public.google_reserve(text[], integer[], integer, integer) to service_role;
 grant execute on function public.google_release(text[], integer, text) to service_role;
 grant execute on function public.google_fits(text[], integer[], integer) to service_role;
 grant execute on function public.google_charge(text[], integer, text) to service_role;
-grant execute on function public.google_carry_legacy_spend() to service_role;

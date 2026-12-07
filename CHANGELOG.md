@@ -33,6 +33,9 @@
     - **Website links on the place panel** are shown only for valid http(s) addresses (a malformed one no longer breaks the panel, and `javascript:` or `data:` links are never shown).
     - **Docs:** the legacy spend carry is coarse (only the global and per-network totals carry over), and `ALLOWED_ORIGINS` stops other websites' pages, not scripts or apps.
     - **CI:** the deploy workflow runs the SQL checks before building, so a deploy waits for them.
+  - **Review round 5 (Sol 7.0, Opus 8.5 on `1909f12`):**
+    - **Old and new proxy versions spend from one ledger.** The bucket functions keep the global and per-network spend in the rows the previous function reserves against (`day:` / `ipday:`), locked in the same order, so during a deploy both versions count toward one total and neither reopens spent budget. The one-time copy (`google_carry_legacy_spend`) is gone, and there is no post-deploy step. SQL tests run old and new callers at once (no deadlock, never over budget).
+    - **Deploys run only from `main`.** The production channel and the deploy job both require `refs/heads/main`; Pages and OIDC write permissions belong to the deploy job only.
   - **Before deploying:** see `docs/google-cost.md` → Rollout (migrations first, then the function, then the web and app builds; rotate the old keys).
 
 - **Lower Google cost.**

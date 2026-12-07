@@ -21,22 +21,41 @@ IP1="ip:$(H a)"; IP2="ip:$(H b)"; U1="user:$(H u1)"; I1="install:$(H i1)"; X1="a
 keys() { local IFS=,; echo "array['$(echo "$*" | sed "s/,/','/g")']"; }
 # google_reserve verdict without the day
 R() { echo "split_part(google_reserve($1), ':', 1)"; }
-spend() { P -c "select coalesce((select count from google_counters where bucket = 'spend:$1:' || to_char(now() at time zone 'utc', 'YYYYMMDD')), 0);"; }
+# Today's spend in a bucket, read from the row google_row maps it to ('global' and 'ip:' share the
+# previous version's 'day:'/'ipday:' rows).
+spend() { P -c "select coalesce((select count from google_counters where bucket = google_row('$1', to_char(now() at time zone 'utc', 'YYYYMMDD'))), 0);"; }
+CLEAR() { P -c "delete from google_counters where bucket like 'spend:%' or bucket like 'day:%' or bucket like 'ipday:%';"; }
 
 P -c "create role anon; create role authenticated; create role service_role bypassrls; grant usage on schema public to service_role, anon, authenticated;"
 P -f "$BASE" >/dev/null
-# Spend counted by the previous version today must carry over.
+# One ledger: the previous version (google_reserve_daily, still serving until every old instance has
+# drained) and this one reserve against the same 'day:'/'ipday:' rows, so neither reopens budget the
+# other already spent, and no point-in-time copy is needed.
 TODAY0="$(P -c "select to_char(now() at time zone 'utc', 'YYYYMMDD');")"
 P -c "insert into google_counters (bucket, count, expires_at, alerted) values ('day:$TODAY0', 600, now() + interval '1 day', true), ('ipday:$(H a):$TODAY0', 250, now() + interval '1 day', false);"
 P -f "$BUCKETS" >/dev/null
-check "today's spend carries over from the old counters" "$(P -c "select string_agg(bucket || '=' || count || '/' || alerted, ',' order by bucket) from google_counters where bucket like 'spend:%';")" "spend:global:$TODAY0=600/true,spend:ip:$(H a):$TODAY0=250/false"
-# The old version keeps spending until it is replaced: re-running the carry adds only the new spend.
-P -c "update google_counters set count = 700 where bucket = 'day:$TODAY0'; update google_counters set count = count + 5 where bucket = 'spend:global:$TODAY0';"
-check "a re-run carries only what the old version spent since" "$(P -c "select google_carry_legacy_spend();"),$(P -c "select count from google_counters where bucket = 'spend:global:$TODAY0';")" "1,705"
-check "  ...and a second re-run carries nothing" "$(P -c "select google_carry_legacy_spend();"),$(P -c "select count from google_counters where bucket = 'spend:global:$TODAY0';")" "0,705"
+check "the previous version's spend today is this version's spend (no copy)" "$(spend global),$(spend "$IP1"),$(P -c "select count(*) from google_counters where bucket like 'spend:%';")" "600,250,0"
+check "  ...and the 50% alert it already sent is not sent again" "$(P -c "select $(R "$(keys global "$IP1"), array[1000,1000], 10, 1000");")" "ok"
+check "a new reservation lands in the old rows" "$(P -c "select count from google_counters where bucket = 'day:$TODAY0';"),$(P -c "select count from google_counters where bucket = 'ipday:$(H a):$TODAY0';")" "610,260"
+check "the old version sees new spend: it refuses what no longer fits" "$(P -c "select split_part(google_reserve_daily('$(H a)', 400, 1000, 1000), ':', 1);")" "daily"
+check "  ...and the new version sees old spend" "$(P -c "select split_part(google_reserve_daily('$(H a)', 300, 1000, 1000), ':', 1)")$(P -c "select ','||$(R "$(keys global "$IP1"), array[1000,1000], 100, 1000");")" "ok,over1"
+check "old and new together stop at the one budget" "$(spend global)" "910"
+check "a release by either version gives back to the same rows" "$(P -c "select google_release_daily('$(H a)', 300, '$TODAY0');" >/dev/null; P -c "select google_release(array['global','$IP1'], 10, '$TODAY0');" >/dev/null; spend global),$(spend "$IP1")" "600,250"
+# Lock contention: old and new callers on the same network, interleaved, 9 mills each, global 450.
+# Both lock the 'ipday:' row before the 'day:' row, so none deadlocks (Postgres would abort one with
+# 40P01) and together they never pass the budget.
+CLEAR
+for i in $(seq 1 60); do
+  if [ $((i % 2)) = 0 ]; then P -c "select google_reserve_daily('$(H m)', 9, 100000, 450);" 2>&1 &
+  else P -c "select google_reserve(array['user:$(H "m$i")','global','ip:$(H m)'], array[100000,450,100000], 9, 450);" 2>&1 & fi
+done > "$DIR/mixed"; wait
+check "mixed old/new callers never deadlock" "$(grep -c 'deadlock\|ERROR' "$DIR/mixed" || true)" "0"
+check "  ...and never overshoot the shared budget" "$(spend global),$(spend "ip:$(H m)")" "450,450"
+check "  ...and exactly 50 got through" "$(grep -c '^ok\|^half' "$DIR/mixed")" "50"
+check "the one-time copy of an earlier draft is gone" "$(P -c "select count(*) from pg_proc where proname = 'google_carry_legacy_spend';")" "0"
 P -f "$BUCKETS" >/dev/null 2>&1 || fail "bucket migration is not re-runnable"
-check "  ...even when the migration itself runs again" "$(P -c "select count from google_counters where bucket = 'spend:global:$TODAY0';")" "705"
-P -c "delete from google_counters;"
+check "  ...and re-running the migration changes no spend" "$(spend global)" "450"
+CLEAR
 P -f "$BUCKETS" >/dev/null 2>&1 || fail "bucket migration is not re-runnable"
 echo "ok - bucket migration applies twice"
 TODAY="$(P -c "select to_char(now() at time zone 'utc', 'YYYYMMDD');")"
@@ -50,10 +69,10 @@ check "Auth lookups have their own minute quota" "$(P -c "select string_agg(goog
 
 check "a reservation reports its UTC day" "$(P -c "select google_reserve($(keys global "$IP1"), array[100,50], 10, 100);")" "ok:$TODAY"
 check "  ...and is counted in every bucket" "$(spend global),$(spend "$IP1")" "10,10"
-P -c "delete from google_counters where bucket like 'spend:%';"
+CLEAR
 
 check "a full Gemini reservation can exceed one dollar without clipping" "$(P -c "select $(R "$(keys global "$U1"), array[2000,2000], 1600, 2000");"),$(spend global)" "half,1600"
-P -c "delete from google_counters where bucket like 'spend:%';"
+CLEAR
 
 # Order: global, anon, ip, user/install, anonx (the handler order). Budgets: 100, 60, 100, 40.
 B="$(keys global anon "$IP1" "$X1"), array[100,60,100,40]"
@@ -65,7 +84,7 @@ check "a refused call with a fresh install id creates no counter row" \
 check "another network's anonx bucket is separate" "$(P -c "select $(R "$(keys global anon "$IP2" "anonx:$(H b)"), array[100,60,50,40], 20, 1000");")" "ok"
 check "the anonymous share stops anonymous callers (anon = 2)" "$(P -c "select $(R "$(keys global anon "ip:$(H c)"), array[100,60,50], 10, 1000");")" "over2"
 check "  ...while a signed-in caller (no anon bucket) still fits" "$(P -c "select $(R "$(keys global "ip:$(H c)" "$U1"), array[100,50,40], 10, 1000");")" "ok"
-P -c "delete from google_counters where bucket like 'spend:%';"
+CLEAR
 
 check "the 50% alert is sent once a day" "$(P -c "select concat_ws(',', $(R "$(keys global "$IP1"), array[100,100], 30, 100"), $(R "$(keys global "$IP1"), array[100,100], 30, 100"), $(R "$(keys global "$IP1"), array[100,100], 30, 100"));")" "ok,half,ok"
 P -c "select google_release($(keys global "$IP1"), 30, '$TODAY');" >/dev/null
@@ -75,7 +94,7 @@ check "a release never goes below zero" "$(spend global),$(spend "$IP1")" "0,0"
 P -c "select google_release($(keys global), 1, 'x; drop table google_counters');" >/dev/null 2>&1 && fail "release accepted a malformed day"
 echo "ok - release refuses a malformed day"
 
-P -c "delete from google_counters where bucket like 'spend:%';"
+CLEAR
 UI1="ipu:$(H a)"
 check "signed-in users' network bucket (ipu) is accepted and separate from the anonymous one" \
   "$(P -c "select $(R "$(keys global "$UI1" "$U1"), array[100,100,100], 10, 1000");"),$(spend "$UI1"),$(spend "$IP1")" "ok,10,0"
@@ -90,7 +109,7 @@ P -c "select google_charge($(keys global), 1, 'bad');" >/dev/null 2>&1 && fail "
 P -c "select google_charge($(keys global global), 1, '$TODAY');" >/dev/null 2>&1 && fail "charge accepted a repeated key"
 echo "ok - google_charge refuses raw keys, zero, malformed days and repeated keys"
 check "only the service role may charge" "$(P -c "select has_function_privilege('anon', 'google_charge(text[], integer, text)', 'execute')::text || ',' || has_function_privilege('service_role', 'google_charge(text[], integer, text)', 'execute')::text;")" "false,true"
-P -c "delete from google_counters where bucket like 'spend:%';"
+CLEAR
 
 check "fits: 0 when everything fits" "$(P -c "select google_fits($(keys global "$IP1"), array[100,50], 50);")" "0"
 P -c "select google_reserve($(keys global "$IP1"), array[100,50], 40, 100);" >/dev/null
@@ -102,7 +121,7 @@ for bad in "array['global','global'], array[1,1], 1, 1" "array['global'], array[
 done
 echo "ok - google_reserve refuses duplicate, mismatched, raw or out-of-range input"
 
-P -c "delete from google_counters where bucket like 'spend:%';"
+CLEAR
 # 40 concurrent callers over 8 IPs, 7 mills each, global 175: exactly 25 fit, never more.
 for i in $(seq 1 40); do P -c "select google_reserve(array['global','ip:$(H "c$((i % 8))")'], array[175,1000], 7, 175);" & done > "$DIR/concurrent"; wait
 check "concurrent callers never overshoot the global budget" "$(spend global)" "175"
