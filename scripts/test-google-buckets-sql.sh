@@ -192,9 +192,28 @@ check "  ...and 20,000 a day" "$(P -c "select count(*) from public.client_errors
 check "callers can't run the quota function or read its counters" "$(P -c "select has_function_privilege('anon', 'public.client_errors_quota()', 'execute')::text;")" "false"
 # ── sync_snapshots: newest write wins ─────────────────────────────────────────────────────────
 P -c "create table public.sync_snapshots (user_id uuid primary key, favorites jsonb not null default '[]', recents jsonb not null default '[]', updated_at timestamptz not null);"
-P -f "$ROOT/supabase/migrations/20261205140000_sync_snapshots_newest_wins.sql" >/dev/null
-P -f "$ROOT/supabase/migrations/20261205140000_sync_snapshots_newest_wins.sql" >/dev/null 2>&1 || fail "sync_snapshots migration is not re-runnable"
+VERSIONS="$ROOT/supabase/migrations/20261205140000_sync_snapshots_version.sql"
+ENFORCE="$ROOT/supabase/after-mobile/20261205150000_sync_snapshots_newest_wins.sql"
 U1ID=11111111-1111-1111-1111-111111111111
+# Step 1 (with the web): versions only, nothing refused, so today's mobile apps keep working.
+P -f "$VERSIONS" >/dev/null
+P -f "$VERSIONS" >/dev/null 2>&1 || fail "sync_snapshots version migration is not re-runnable"
+V() { P -c "select coalesce((select version || ':' || (favorites->>0) from public.sync_snapshots where user_id = '$U1ID'), 'none');"; }
+P -c "insert into public.sync_snapshots (user_id, favorites, updated_at) values ('$U1ID', '[\"a\"]', now());"
+check "versions only: an insert is version 1" "$(V)" "1:a"
+P -c "update public.sync_snapshots set favorites = '[\"older\"]', updated_at = now() - interval '1 day', version = 50 where user_id = '$U1ID';"
+check "  ...an older (mobile) upsert is still accepted, and counts a version (client value ignored)" "$(V)" "2:older"
+P -c "update public.sync_snapshots set updated_at = now() + interval '1 hour', favorites = '[\"future\"]' where user_id = '$U1ID';"
+check "  ...a fast clock is still accepted" "$(V)" "3:future"
+P -c "update public.sync_snapshots set favorites = favorites where user_id = '$U1ID';"
+check "  ...an update that changes nothing keeps the version" "$(V)" "3:future"
+check "  ...and a web write conditional on an older version updates no row" "$(P -c "with u as (update public.sync_snapshots set favorites = '[\"web\"]' where user_id = '$U1ID' and version = 2 returning 1) select count(*) from u;")" "0"
+P -c "delete from public.sync_snapshots;"
+# Step 2 (after the mobile apps ship): stale and future writes are refused.
+P -f "$ENFORCE" >/dev/null
+P -f "$ENFORCE" >/dev/null 2>&1 || fail "sync_snapshots enforcement migration is not re-runnable"
+check "enforcement replaces the versions-only trigger (one trigger)" "$(P -c "select string_agg(tgname, ',') from pg_trigger where tgrelid = 'public.sync_snapshots'::regclass and not tgisinternal;")" "sync_snapshots_newest_wins"
+
 # Upsert at now() + $2 (an interval); prints the SQLSTATE of a refusal, or "ok".
 STATE() { local out; out="$("$@" 2>&1)" && { echo ok; return; }; printf '%s' "$out" | grep -oE 'ERROR: +[0-9A-Z]{5}' | grep -oE '[0-9A-Z]{5}$' | head -1; }
 UP() { STATE P -v VERBOSITY=verbose -c "insert into public.sync_snapshots (user_id, favorites, updated_at) values ('$U1ID', '[\"$1\"]', now() + interval '$2') on conflict (user_id) do update set favorites = excluded.favorites, updated_at = excluded.updated_at;"; }
@@ -216,7 +235,7 @@ check "a time within 5 minutes ahead (a slightly fast clock) is accepted" "$(UP 
 check "a conditional update on a stale version touches no row" "$(P -c "with u as (update public.sync_snapshots set favorites = '[\"web\"]', updated_at = now() where user_id = '$U1ID' and updated_at = now() - interval '1 day' returning 1) select count(*) from u;")" "0"
 # Rows a fast clock stamped in the future before the check existed are brought back by the migration.
 P -c "alter table public.sync_snapshots disable trigger sync_snapshots_newest_wins; update public.sync_snapshots set updated_at = now() + interval '3 days'; alter table public.sync_snapshots enable trigger sync_snapshots_newest_wins;"
-P -f "$ROOT/supabase/migrations/20261205140000_sync_snapshots_newest_wins.sql" >/dev/null 2>&1
+P -f "$ENFORCE" >/dev/null 2>&1
 check "the migration clamps future rows to now" "$(P -c "select (updated_at <= now() + interval '5 minutes')::text from public.sync_snapshots where user_id = '$U1ID';")" "true"
 check "  ...so a correct device can write again" "$(UP fixed '1 minute'),$(FAV)" "ok,fixed"
 # Bus Time's daily allowance is its own bucket kind.

@@ -1,5 +1,10 @@
--- sync_snapshots: the newest write wins in the database too, not only in the apps. NOT applied
--- automatically (docs/google-cost.md → Rollout).
+-- sync_snapshots: the newest write wins in the database too, not only in the apps.
+--
+-- NOT in supabase/migrations on purpose: `supabase db push` must not apply it before the iOS and
+-- Android builds that follow the contract below are live, or their saves start failing. Move it
+-- into supabase/migrations (or run it in the SQL editor) at that point (docs/google-cost.md →
+-- Rollout). It needs 20261205140000_sync_snapshots_version.sql first, and replaces that trigger:
+-- this one issues versions the same way.
 --
 -- - A write whose updated_at is older than the stored row's is refused with SQLSTATE 40001
 --   (serialization_failure, "stale snapshot"): the row keeps the newer data and the client is told,
@@ -28,6 +33,7 @@
 -- - Optional: read `version` and write conditionally on it (the web does).
 
 alter table public.sync_snapshots add column if not exists version bigint not null default 1;
+drop trigger if exists sync_snapshots_version on public.sync_snapshots;
 
 create or replace function public.sync_snapshots_newest_wins()
 returns trigger

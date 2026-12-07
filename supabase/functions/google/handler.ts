@@ -204,7 +204,10 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
   }
   /** Bus Time answers by stop/line, shared for BUS_CACHE_MS; callers that arrive together share one fetch. */
   const busAnswers = new Map<string, { at: number; body: Record<string, unknown> }>()
-  const busPending = new Map<string, Promise<Record<string, unknown> | null>>()
+  /** Upstream Bus Time calls in progress, by request: the reservation on the upstream allowance and
+   *  the call itself, shared by identical requests that arrive meanwhile (one reservation each). */
+  type BusOutcome = Record<string, unknown> | null | 'over' | 'unavailable'
+  const busPending = new Map<string, Promise<BusOutcome>>()
   const fetchBus = async (r: BusRequest): Promise<Record<string, unknown> | null> => {
     const res = await fetchImpl(busTimeUrl(r, config.busTimeKey!), { headers: { Accept: 'application/json' }, redirect: 'manual', signal: AbortSignal.timeout(8000) }).catch(() => null)
     if (!res || !res.ok) return null
@@ -248,12 +251,15 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
     // aren't known here, so they count as spend: the answer errs towards "later".)
     /** This request's own Gemini reservation while it is counted in flight (not someone else's). */
     let ownInFlight = 0
-    const overBudget = async (bucket: Bucket | undefined, mills: number): Promise<Refused> => {
+    const overBudget = async (buckets: Bucket[], over: number, mills: number): Promise<Refused> => {
+      const bucket = buckets[over]
       let wait = secondsToUtcMidnight()
-      const open = bucket ? (geminiInFlight.get(bucket.key) ?? 0) - ownInFlight : 0
-      if (bucket && open > 0 && (bucket.kind === 'global' || bucket.kind === 'anon' || bucket.kind === 'user')) {
+      // Every bucket this call needs, with this instance's in-flight Gemini reservations on it
+      // given back: a minute only if then ALL of them have room (not just the one that refused).
+      const open = (b: Bucket) => Math.max(0, (geminiInFlight.get(b.key) ?? 0) - ownInFlight)
+      if (bucket && open(bucket) > 0 && (bucket.kind === 'global' || bucket.kind === 'anon' || bucket.kind === 'user')) {
         try {
-          if ((await store!.fits([{ ...bucket, budget: bucket.budget + open }], mills)) < 0) wait = 60
+          if ((await store!.fits(buckets.map((b) => ({ ...b, budget: b.budget + open(b) })), mills)) < 0) wait = 60
         } catch {
           // Can't tell: the reset.
         }
@@ -306,7 +312,7 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
       // Sent once a day (Postgres keeps the flag): hook a log alert to it.
       if (r.verdict === 'half') console.warn(`GOOGLE_SPEND_ALERT: today's Google spend passed 50% of $${config.limits.dailyBudgetMills / 1000}`)
       if (r.verdict === 'ok' || r.verdict === 'half') return { day: r.day, keys: buckets.map((b) => b.key), mills }
-      throw await overBudget(buckets[r.over ?? 0], mills)
+      throw await overBudget(buckets, r.over ?? 0, mills)
     }
 
     /** Read-only check that `mills` more would still fit this caller's budgets (as a `sku` call);
@@ -321,7 +327,7 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
         console.error('google budget check failed', (e as Error).message)
         throw new Refused(unavailable())
       }
-      if (over >= 0) throw await overBudget(buckets[over], mills)
+      if (over >= 0) throw await overBudget(buckets, over, mills)
     }
 
     /** A Google reply's JSON object. An error reply passes its body through; a successful reply
@@ -521,27 +527,29 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
           console.error('google: bus allowance check failed', (e as Error).message)
           return unavailable()
         }
-        if (busDay.verdict === 'over') throw await overBudget({ key: `bus:${ipHash}`, budget: config.limits.busIpDaily, kind: 'bus' }, 1)
+        if (busDay.verdict === 'over') throw await overBudget([{ key: `bus:${ipHash}`, budget: config.limits.busIpDaily, kind: 'bus' }], 0, 1)
         const key = `${parsed.operator}|${parsed.line}|${parsed.stopId}|${parsed.maxVisits}`
         const known = busAnswers.get(key)
         if (known && Date.now() - known.at < BUS_CACHE_MS) return json(known.body, 200, h, 30)
         let pending = busPending.get(key)
         if (!pending) {
-          // A call upstream (not a cached or shared answer): counted on the global allowance.
-          let upstream: Reservation
-          try {
-            upstream = await store!.reserve([{ key: 'busup', budget: config.limits.busUpstreamDaily, kind: 'bus' }], 1, config.limits.dailyBudgetMills)
-          } catch (e) {
-            console.error('google: bus upstream allowance check failed', (e as Error).message)
-            return unavailable()
-          }
-          if (upstream.verdict === 'over') {
-            return json({ error: 'bus times unavailable' }, 503, h, 0, { 'Retry-After': String(secondsToUtcMidnight()) })
-          }
-          pending = busPending.get(key) ?? fetchBus(parsed).finally(() => busPending.delete(key))
+          // A call upstream (not a cached or shared answer): counted on the global allowance. The
+          // promise is published before anything is awaited, so identical requests share it.
+          pending = (async (): Promise<BusOutcome> => {
+            try {
+              const upstream = await store!.reserve([{ key: 'busup', budget: config.limits.busUpstreamDaily, kind: 'bus' }], 1, config.limits.dailyBudgetMills)
+              if (upstream.verdict === 'over') return 'over'
+            } catch (e) {
+              console.error('google: bus upstream allowance check failed', (e as Error).message)
+              return 'unavailable'
+            }
+            return fetchBus(parsed)
+          })().finally(() => busPending.delete(key))
           busPending.set(key, pending)
         }
         const answer = await pending
+        if (answer === 'unavailable') return unavailable()
+        if (answer === 'over') return json({ error: 'bus times unavailable' }, 503, h, 0, { 'Retry-After': String(secondsToUtcMidnight()) })
         if (!answer) return json({ error: 'bus times unavailable' }, 502, h, 0, { 'Retry-After': '30' })
         if (busAnswers.size >= 5000) busAnswers.clear()
         busAnswers.set(key, { at: Date.now(), body: answer })
@@ -729,13 +737,18 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
             addInFlight(flightKeys, -maxMills)
           }
           if (held) {
-            // The reservation is a hard upper bound under the provider's documented limits.
-            // If Google ever reports more, retain the reservation and record the difference.
+            // The reservation is an upper bound; settle it from the reported usage. If Google
+            // reports more, record the difference. Settling never costs the caller the answer
+            // Google already billed: a failure is logged (the reservation then stays as spend).
             const used = geminiUsedMills(price, data.usageMetadata)
-            if (used !== null && used < held.mills) await store!.release(held.keys, held.mills - used, held.day)
-            if (used !== null && used > held.mills) {
-              console.error('GOOGLE_SPEND_ALERT: Gemini reported usage above its token limits')
-              await store!.charge(held.keys, used - held.mills, held.day)
+            try {
+              if (used !== null && used < held.mills) await store!.release(held.keys, held.mills - used, held.day)
+              if (used !== null && used > held.mills) {
+                console.error('GOOGLE_SPEND_ALERT: Gemini reported usage above its token limits')
+                await store!.charge(held.keys, used - held.mills, held.day)
+              }
+            } catch (e) {
+              console.error(`GOOGLE_SPEND_ALERT: could not settle a Gemini reservation (${used ?? 'unknown'} used of ${held.mills} mills held)`, (e as Error).message)
             }
           }
           if (r.ok) return json(data, 200, h)

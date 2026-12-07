@@ -783,6 +783,32 @@ describe('mobile routes', () => {
     expect(Number(later.headers.get('Retry-After'))).toBeGreaterThan(60)
   })
 
+  it('a Gemini answer is returned even when settling its reservation fails', async () => {
+    const store = new MemoryStore()
+    store.release = async () => { throw new Error('db down') }
+    store.charge = async () => { throw new Error('db down') }
+    const usage = { promptTokenCount: 10, candidatesTokenCount: 5 }
+    const f = (async () => new Response(JSON.stringify({ candidates: [], usageMetadata: usage }), { status: 200 })) as typeof fetch
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const res = await createHandler({ config: geminiConfig(), store, fetch: f, verifyUser })(request('/gemini', gemini, mobile(signedIn())))
+    expect(res.status).toBe(200)
+    expect(errors.mock.calls.some((c) => String(c[0]).startsWith('GOOGLE_SPEND_ALERT'))).toBe(true)
+    errors.mockRestore()
+  })
+
+  it('a minute needs every bucket the call uses to have room once reservations are back, not just the one that refused', async () => {
+    const store = new MemoryStore()
+    // The global budget refuses (full of the first call's reservation), but the user's own budget is
+    // full of real spend: given back, the reservation frees global only, so the reset it is.
+    const handle = createHandler({ config: geminiConfig({ dailyBudgetMills: 40, userDailyBudgetMills: 40 }), store, fetch: (async () => new Promise<Response>(() => {})) as typeof fetch, verifyUser })
+    void handle(request('/gemini', gemini, mobile(signedIn())))
+    await vi.waitFor(() => expect(store.daily).toBe(33))
+    await store.charge([...store.spend.keys()].filter((k) => k.startsWith('user:')), 8)
+    const res = await handle(request('/gemini', gemini, mobile(signedIn())))
+    expect((await res.json()).limit).toBe('global')
+    expect(Number(res.headers.get('Retry-After'))).toBeGreaterThan(60)
+  })
+
   it('a long conversation reserves more than a short one, and never more than the model’s context', async () => {
     const long = { ...gemini, contents: [{ role: 'user', parts: [{ text: 'x'.repeat(100_000) }] }] }
     const store = new MemoryStore()
@@ -1259,6 +1285,15 @@ describe('MTA Bus Time (POST /mta/bus-arrivals)', () => {
     const refused = await handle(ask({ line: 'M15+', stopId: '308212' }))
     expect(Number(refused.headers.get('Retry-After'))).toBeGreaterThan(60)
     expect(store.daily).toBe(0)
+  })
+  it('identical requests that miss the cache at once share one upstream call and one reservation', async () => {
+    const store = new MemoryStore()
+    const g = busGoogle()
+    const handle = createHandler({ config: { ...config({ perIpPerMinute: 100 }), busTimeKey: 'k' }, store, fetch: g.f, verifyUser })
+    const replies = await Promise.all(Array.from({ length: 5 }, () => handle(ask({ line: 'M15+', stopId: '308209' }))))
+    expect(replies.map((r) => r.status)).toEqual([200, 200, 200, 200, 200])
+    expect(g.urls).toHaveLength(1)
+    expect(store.spend.get('busup')).toBe(1)
   })
   it('does not depend on the Google key or the Google kill switch', async () => {
     const g = busGoogle()

@@ -8,23 +8,49 @@ export const supabase = createClient(config.supabase.url, config.supabase.anonKe
   global: { fetch: (input, init) => watchRefresh(fetch(input, init), input) },
 })
 
-/** When a token refresh last said the session no longer exists (revoked, or signed out
- *  everywhere), as opposed to one that expired or a network failure. auth-js signs out before it
- *  records its own failure, so the answer is read here, from the response, before it does. */
-let revokedAt = 0
+/** The session this browser keeps (auth-js's storage entry): its user id and session id, or null
+ *  when signed out. Read straight from storage, so every tab sees a sign-out at once. */
+export function persistedSession(): { userId: string; sessionId: string } | null {
+  try {
+    const key = (supabase.auth as unknown as { storageKey?: string }).storageKey
+    const raw = key ? localStorage.getItem(key) : null
+    const v = raw ? JSON.parse(raw) as { access_token?: string; user?: { id?: unknown } } : null
+    if (!v || typeof v.user?.id !== 'string') return null
+    return { userId: v.user.id, sessionId: sessionIdOf(v.access_token) ?? '' }
+  } catch {
+    return null
+  }
+}
+
+/** The account whose stored session a token refresh just refused for good (4xx), and whether the
+ *  refusal said the session no longer exists (revoked, or signed out everywhere) rather than that
+ *  it expired. Read from the response before auth-js removes the session (it signs out before it
+ *  records its own failure), so a refusal at page start, before any account was shown, still
+ *  names the account whose copy must leave this device. */
+let ended: { userId: string; revoked: boolean; at: number } | null = null
 const REVOKED = new Set(['session_not_found', 'refresh_token_not_found'])
-async function watchRefresh(response: Promise<Response>, input: RequestInfo | URL): Promise<Response> {
+export async function watchRefresh(response: Promise<Response>, input: RequestInfo | URL): Promise<Response> {
   const res = await response
   const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
   if (!res.ok && res.status < 500 && url.includes('/auth/v1/token') && url.includes('grant_type=refresh_token')) {
+    const owner = persistedSession()
+    let revoked = false
     try {
-      const body = await res.clone().json() as { code?: unknown; error_code?: unknown }
-      if (REVOKED.has(String(body.error_code ?? body.code))) revokedAt = Date.now()
+      const body = await res.clone().json() as Record<string, unknown>
+      const text = [body.error_description, body.msg, body.message].filter((x) => typeof x === 'string').join(' ')
+      // A coded reply, or an older Auth server's description only ("Invalid Refresh Token: Refresh Token Not Found").
+      revoked = REVOKED.has(String(body.error_code ?? body.code ?? '')) || /refresh token not found|session not found/i.test(text)
     } catch {
-      // Not JSON: not a revocation we can tell.
+      // Not JSON: an ended session we can't call revoked.
     }
+    if (owner) ended = { userId: owner.userId, revoked, at: Date.now() }
   }
   return res
+}
+
+/** The account whose session a refresh refused in the last minute, if any (see watchRefresh). */
+export function endedSession(now = Date.now()): { userId: string; revoked: boolean } | null {
+  return ended && now - ended.at >= 0 && now - ended.at < 60_000 ? { userId: ended.userId, revoked: ended.revoked } : null
 }
 
 /** The address without what the sign-in redirect leaves in it: the PKCE `code` (or an OAuth
@@ -81,8 +107,3 @@ export function sessionIdOf(accessToken: string | undefined): string | null {
   }
 }
 
-/** Whether a token refresh in the last minute said the session no longer exists (signed out
- *  everywhere, or revoked), as opposed to a session that merely expired or a network failure. */
-export function sessionRevoked(now = Date.now()): boolean {
-  return revokedAt > 0 && now - revokedAt < 60_000
-}

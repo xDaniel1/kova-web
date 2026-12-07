@@ -46,6 +46,16 @@
     - **MTA Bus Time has a global upstream allowance** (`GOOGLE_BUS_UPSTREAM_DAILY`, 20,000 calls a day; only cache misses count); over it the route answers 503 until midnight UTC.
     - **`client_errors` ingestion is capped in the database:** 120 reports a minute and 20,000 a day for everyone, 20 a minute per signed-in user; extra reports are dropped silently.
     - **Deploys run only from `main`.** The production channel and the deploy job both require `refs/heads/main`; Pages and OIDC write permissions belong to the deploy job only.
+  - **Review round 6 (Sol 7.5, Opus 7.5 on `5959b81`):**
+    - **Nothing recreates an account's places after sign-out.** Every write to the record names the session it was made in and is checked, inside the account's lock, against the session stored for this browser; a push answered after sign-out, or an edit queued for an ended session, writes nothing. Ending an account (hold, then remove) takes the same lock.
+    - **The sync migration is split.** `20261205140000_sync_snapshots_version.sql` only adds the database-issued `version` (nothing refused) and goes in before the web build; refusing stale and future writes moved to `supabase/after-mobile/20261205150000_sync_snapshots_newest_wins.sql`, outside `supabase/migrations` so `db push` can't apply it before iOS and Android ship the contract.
+    - **A session refused when the page opens** (expired or revoked while the browser was closed) is tied to the stored session's account, so that account's copy leaves the device too (its unsent edits held only if it merely expired). An Auth reply that says only "Refresh Token Not Found" counts as revoked.
+    - **Held edits from the previous build are kept:** moved to the new format with their original time (and dropped once 48 hours old), the old key removed only after the new one is stored; a second expired session adds to edits already held.
+    - **Without `navigator.locks`,** the held-edits offer is claimed through localStorage (2-minute lapse), so it still shows in one tab only.
+    - **Retry-After 60 needs every bucket** the call uses to have room once in-flight reservations are given back, not just the one that refused.
+    - **Identical Bus Time misses share one reservation:** the shared promise (reservation and call) is published before anything is awaited.
+    - **A Gemini answer is returned even if settling its reservation fails** (logged as `GOOGLE_SPEND_ALERT`).
+    - **The photo ticket is re-checked when the page is shown again,** so a tab that slept through its renewal catches up.
   - **Before deploying:** see `docs/google-cost.md` → Rollout (migrations first, then the function, then the web and app builds; rotate the old keys).
 
 - **Lower Google cost.**

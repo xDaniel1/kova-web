@@ -36,10 +36,10 @@ import { listPlaces, photoTicketMsLeft, setPhotoTicketUser, toPlace, type Nearby
 import { retrieve, reverseGeocode } from './lib/mapbox'
 import { deleteReport, fetchReports, flagReport, type Bounds, type TrafficReport } from './lib/reports'
 import { fetchRoutes } from './lib/routing'
-import { sessionIdOf, sessionRevoked, signOut, supabase, tidiedAuthURL } from './lib/supabase'
+import { endedSession, persistedSession, sessionIdOf, signOut, supabase, tidiedAuthURL } from './lib/supabase'
 import {
-  claimLegacy, clearImportable, commitTo, discardQuarantine, fetchRemote, forgetUser, importable, loadLocal, loadRecord, mergeImport, editLocal, syncAccount, ClockAhead,
-  clearHeld, heldPending, holdPending, markUserSignOut, userSignedOut, sessionTag, localKey, locked, pushRemote, quarantined, restoreHeld, saveGuest, SyncConflict, verifyQuarantine, visibleSnapshot,
+  claimLegacy, clearImportable, commitTo, discardQuarantine, endAccount, fetchRemote, importable, setSessionCheck, loadLocal, loadRecord, mergeImport, editLocal, syncAccount, ClockAhead,
+  clearHeld, heldPending, markUserSignOut, userSignedOut, sessionTag, localKey, locked, pushRemote, quarantined, restoreHeld, saveGuest, SyncConflict, verifyQuarantine, visibleSnapshot,
   type OwnedSnapshot, type Owner, type Snapshot,
 } from './lib/sync'
 import { newUUID, type Place, type RecentSearch, type Route, type TravelMode } from './lib/types'
@@ -158,6 +158,12 @@ export default function App() {
   const legacyClaimed = useRef(false)
   /** sessionTag of the current session, to recognise the user's own sign-out of it. */
   const sessionTagRef = useRef<string | null>(null)
+  // Record writes check, inside the account lock, that the session they were made in is still the
+  // one stored for this browser (a sign-out in any tab removes it first).
+  useEffect(() => setSessionCheck((tag) => {
+    const now = persistedSession()
+    return !!now && sessionTag(now.userId, now.sessionId) === tag
+  }), [])
   const reportsGen = useRef(0)
   /** The account whose server copy has been fetched and merged this session. Until then nothing is
    *  pushed for it (changes wait as unsent), so a copy that hasn't seen the server can't replace it. */
@@ -240,18 +246,20 @@ export default function App() {
       if (event === 'INITIAL_SESSION') claim()
       // Signing out leaves nothing of that account's places on this device (signOutClean has
       // already tried to send any unsynced change, and asked before dropping it).
-      const previous = lastUserId.current
+      // The account signed in before: the one this page showed or, when a refresh refused the
+      // stored session as the page started (before any account was shown), that session's.
+      const ended = endedSession()
+      const previous = lastUserId.current ?? (ended && ended.userId !== next?.id ? ended.userId : null)
       if (previous && previous !== next?.id) {
         if (pushTimer.current) window.clearTimeout(pushTimer.current)
         pushTimer.current = null
-        if (event === 'SIGNED_OUT') {
+        if (event === 'SIGNED_OUT' || lastUserId.current === null) {
           // A session that expired on its own keeps the account's unsent edits aside (only those,
           // for 48 hours), to offer when this account signs in again. A sign-out the user asked for
           // (here or in another tab; it has already sent them or asked before dropping them), or a
           // session revoked by "sign out everywhere", leaves nothing of the account behind.
-          const asked = userSignedOut(sessionTagRef.current) || sessionRevoked()
-          if (!asked) holdPending(previous)
-          forgetUser(previous, { keepHeld: !asked })
+          const asked = userSignedOut(sessionTagRef.current) || (ended?.userId === previous && ended.revoked)
+          void endAccount(previous, { hold: !asked })
           forgetCamera(previous)
         }
         hydrated.current = null
@@ -275,7 +283,7 @@ export default function App() {
       lastUserId.current = next?.id ?? null
       ownerRef.current = lastUserId.current
       const sid = sessionIdOf(session?.access_token)
-      sessionTagRef.current = next && sid ? sessionTag(next.id, sid) : next ? sessionTag(next.id, '') : null
+      sessionTagRef.current = next ? sessionTag(next.id, sid ?? '') : null
       setUser(next)
       // The sign-in redirect leaves the PKCE code (or "#") in the address bar; tidy it.
       const tidy = tidiedAuthURL(window.location.href)
@@ -307,6 +315,7 @@ export default function App() {
    *  until the record is clean. Shows what landed. Throws when it couldn't finish. */
   const runSync = useCallback(async (id: string, fetchFirst = false) => {
     setSyncState('syncing')
+    const session = sessionTagRef.current ?? ''
     // Show what is stored afterwards even when a push failed: a fetched server copy, merged with
     // this browser's unsent edits, is already in the record.
     const show = () => {
@@ -316,6 +325,7 @@ export default function App() {
       fetch: fetchRemote,
       push: pushRemote,
       current: () => syncIdentity.current === id && ownerRef.current === id,
+      session,
       // Merged with the server copy: from now on edits may be pushed (and sign-out sends them).
       fetched: () => { if (ownerRef.current === id) hydrated.current = id },
     }, { fetchFirst }).finally(show)
@@ -337,7 +347,7 @@ export default function App() {
       const edits = heldPending(id) // another tab may have just handled it
       if (!edits || ownerRef.current !== id) return
       if (window.confirm('Some changes to your saved places weren’t sent before your session ended. Add them to your account now?')) {
-        const rec = await restoreHeld(id, edits)
+        const rec = await restoreHeld(id, edits, undefined, sessionTagRef.current ?? '')
         if (ownerRef.current === id) setOwned((prev) => (prev.owner === id ? { owner: id, snap: rec.local } : prev))
         if (syncIdentity.current === id) await runSync(id).catch((error: unknown) => syncFailed(id, error))
       } else if (window.confirm('Discard those changes? Cancel keeps them to offer next time (for up to 48 hours).')) {
@@ -385,7 +395,7 @@ export default function App() {
     }
     // An account's copy changes from the stored copy, inside its lock (editLocal), so another
     // tab's edit is never undone by this tab's older state.
-    void editLocal(who, update).then((rec) => {
+    void editLocal(who, update, undefined, sessionTagRef.current ?? '').then((rec) => {
       if (ownerRef.current !== who) return
       setOwned((prev) => (prev.owner === who ? { owner: who, snap: rec.local } : prev))
       if (!syncOn) return
@@ -402,7 +412,7 @@ export default function App() {
           if (error instanceof SyncConflict) retrySync((n) => n + 1)
         })
       }, 800)
-    })
+    }, () => {}) // the session ended first: the edit is dropped with the account's copy
   }, [owner, syncOn, runSync, syncFailed])
   // Places saved while signed out join an account only when the user asks.
   const importGuestPlaces = useCallback(() => {
@@ -476,12 +486,17 @@ export default function App() {
       }
     }
     const online = () => void renew()
+    // A tab left in the background (or a laptop asleep) may have slept through its renewal timer:
+    // check again when it is shown. renew() only asks the proxy when the ticket has run out.
+    const visible = () => { if (document.visibilityState === 'visible') void renew() }
     window.addEventListener('online', online)
+    document.addEventListener('visibilitychange', visible)
     void renew()
     return () => {
       stopped = true
       window.clearTimeout(t)
       window.removeEventListener('online', online)
+      document.removeEventListener('visibilitychange', visible)
     }
   }, [user?.id])
   const discardLegacyPlaces = useCallback(() => {

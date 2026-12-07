@@ -43,8 +43,10 @@ const v2 = {
   pendingBase: (id: string) => `kova.pending-base.v2.user.${id}`,
   synced: (id: string) => `kova.synced.v2.user.${id}`,
   serverBase: (id: string) => `kova.sync-base.v2.user.${id}`,
-  held: (id: string) => `kova.held.v2.user.${id}`,
 }
+/** An earlier build's held change ({ heldAt, pending, base }): moved to the v3 held key on its own
+ *  (heldPending), never dropped with the rest of the v2 keys. */
+const v2HeldKey = (id: string) => `kova.held.v2.user.${id}`
 /** Unsent edits kept after a sign-out the user didn't ask for (session expired): only the edits,
  *  not the account's places, for 48 hours. */
 const heldKey = (id: string) => `kova.held.v3.user.${id}`
@@ -238,15 +240,44 @@ export function locked<T>(name: string, fn: () => Promise<T> | T, opts: { ifAvai
   if (typeof navigator !== 'undefined' && navigator.locks) {
     return navigator.locks.request(name, { ifAvailable: !!opts.ifAvailable }, async (lock) => (lock ? await fn() : undefined)) as Promise<T | undefined>
   }
+  // No navigator.locks: an ifAvailable lock is a claim in localStorage (shared by the tabs), taken
+  // only when nobody else's is fresh, and given up afterwards; an abandoned one lapses after TTL.
+  if (opts.ifAvailable) {
+    if (!claim(name)) return Promise.resolve(undefined)
+    return Promise.resolve().then(fn).finally(() => unclaim(name))
+  }
   const run = (tabChains.get(name) ?? Promise.resolve()).catch(() => {}).then(fn)
   tabChains.set(name, run.catch(() => {}))
   return run
 }
 
+/** Whether the browser's signed-in session is still the one tagged `session` (sessionTag). Set by
+ *  the app (from the persisted session, so every tab sees a sign-out at once); true until then. */
+let sessionIsCurrent: (session: string) => boolean = () => true
+export function setSessionCheck(check: (session: string) => boolean): void {
+  sessionIsCurrent = check
+}
+
+const CLAIM_TTL_MS = 2 * 60_000
+const tabId = Math.random().toString(36).slice(2)
+const claimKey = (name: string) => `kova.claim.${name}`
+export function claim(name: string, now = Date.now()): boolean {
+  const held = readJSON(claimKey(name))
+  if (held && held.by !== tabId && typeof held.at === 'number' && now - held.at >= 0 && now - held.at < CLAIM_TTL_MS) return false
+  writeJSON(claimKey(name), { by: tabId, at: now })
+  return readJSON(claimKey(name))?.by === tabId // another tab's write in between wins
+}
+function unclaim(name: string): void {
+  if (readJSON(claimKey(name))?.by === tabId) writeJSON(claimKey(name), null)
+}
+
 /** Read-modify-write of an account's record inside its lock, from the stored record. `fn` returns
- *  the new record, or null to leave it. The stored record afterwards is returned. */
-export function updateRecord(id: string, fn: (rec: SyncRecord) => SyncRecord | null): Promise<SyncRecord> {
+ *  the new record, or null to leave it. The stored record afterwards is returned. With `session`,
+ *  nothing is written (SyncPaused) unless that session is still the signed-in one, checked inside
+ *  the lock: a push or edit that finishes after its session ended never brings the account back. */
+export function updateRecord(id: string, fn: (rec: SyncRecord) => SyncRecord | null, session?: string): Promise<SyncRecord> {
   return locked(`kova-local:${id}`, () => {
+    if (session !== undefined && !sessionIsCurrent(session)) throw new SyncPaused('The session that made this change has ended')
     const rec = loadRecord(id)
     const next = fn(rec)
     if (!next) return rec
@@ -269,11 +300,11 @@ export function resetClockSkew(): void {
 const after = (iso: string | undefined) => (iso ? Date.parse(iso) + 1 : 0)
 
 /** An edit to an account's copy, from the stored copy (not a tab's own, maybe stale, state). */
-export function editLocal(id: string, update: (s: Snapshot) => Partial<Snapshot>, now = syncNow()): Promise<SyncRecord> {
+export function editLocal(id: string, update: (s: Snapshot) => Partial<Snapshot>, now = syncNow(), session?: string): Promise<SyncRecord> {
   return updateRecord(id, (rec) => {
     const updatedAt = new Date(Math.max(now, after(rec.local.updatedAt), after(rec.base?.updatedAt))).toISOString()
     return { ...rec, rev: rec.rev + 1, dirty: true, local: { ...rec.local, ...update(rec.local), updatedAt } }
-  })
+  }, session)
 }
 
 const sameContent = (a: Snapshot, b: Snapshot) =>
@@ -305,6 +336,8 @@ export interface SyncDeps {
   current: () => boolean
   /** Called once a fetched server copy has been merged into the record. */
   fetched?: (rec: SyncRecord) => void
+  /** The session (sessionTag) this sync runs for: every write checks it inside the lock. */
+  session?: string
 }
 
 /**
@@ -326,7 +359,7 @@ export function syncAccount(id: string, deps: SyncDeps, { fetchFirst = false } =
       if (needFetch || (rec.base && rec.base.version === null)) {
         const remote = await deps.fetch(id)
         if (!deps.current()) throw new SyncPaused('Sync paused or account changed')
-        rec = await updateRecord(id, (r) => reconcileRecord(r, remote))
+        rec = await updateRecord(id, (r) => reconcileRecord(r, remote), deps.session)
         needFetch = false
         deps.fetched?.(rec)
       } else {
@@ -342,7 +375,7 @@ export function syncAccount(id: string, deps: SyncDeps, { fetchFirst = false } =
           return r.rev === sentRev
             ? { ...r, base, dirty: false, local: { ...r.local, updatedAt: landed.updatedAt } }
             : { ...r, base } // edited meanwhile: those edits stay unsent, now against what landed
-        })
+        }, deps.session)
         if (!rec.dirty) return rec
       } catch (error) {
         if (error instanceof SyncConflict) {
@@ -351,7 +384,7 @@ export function syncAccount(id: string, deps: SyncDeps, { fetchFirst = false } =
           clockRetried = true
           noteServerTime(error.serverTime)
           const stamp = new Date(Math.max(error.serverTime, after(rec.base?.updatedAt))).toISOString()
-          rec = await updateRecord(id, (r) => ({ ...r, local: { ...r.local, updatedAt: stamp } }))
+          rec = await updateRecord(id, (r) => ({ ...r, local: { ...r.local, updatedAt: stamp } }), deps.session)
         } else {
           throw error
         }
@@ -492,9 +525,22 @@ export async function pushRemote(userID: string, snapshot: Snapshot, expected: n
 /** Removes this account's copy from the device (sign-out), with any v2 leftovers. Unsent edits
  *  held for it (holdPending) stay only when `keepHeld` (a session that expired on its own). */
 export function forgetUser(owner: string, { keepHeld = false } = {}): void {
-  if (!keepHeld) writeJSON(heldKey(owner), null)
+  if (!keepHeld) {
+    writeJSON(heldKey(owner), null)
+    writeJSON(v2HeldKey(owner), null)
+  }
   writeJSON(recordKey(owner), null)
   for (const key of Object.values(v2)) writeJSON(key(owner), null)
+}
+
+/** The end of an account's session on this device, inside the account's lock so no edit or push
+ *  is halfway through: its unsent edits are held first when `hold` (holdPending), then its copy is
+ *  removed (forgetUser). */
+export function endAccount(owner: string, { hold }: { hold: boolean }): Promise<void> {
+  return locked(`kova-local:${owner}`, () => {
+    if (hold) holdPending(owner)
+    forgetUser(owner, { keepHeld: hold })
+  })
 }
 
 /** A session that ended without the user asking (it expired): keeps only the account's unsent
@@ -502,7 +548,41 @@ export function forgetUser(owner: string, { keepHeld = false } = {}): void {
  *  Nothing is kept when nothing was unsent. */
 export function holdPending(owner: string, now = Date.now()): void {
   const rec = loadRecord(owner)
-  if (rec.dirty) writeJSON(heldKey(owner), { v: 3, heldAt: now, edits: diffEdits(rec.base, rec.local) })
+  if (!rec.dirty) return
+  // Edits already held (from an earlier expired session) stay too: the newer ones apply on top.
+  const earlier = heldPending(owner, now)
+  const edits = diffEdits(rec.base, rec.local)
+  writeJSON(heldKey(owner), { v: 3, heldAt: now, edits: earlier ? mergeEdits(earlier, edits) : edits })
+}
+
+function mergeLists<T extends { id: string }>(a: ListEdits<T>, b: ListEdits<T>): ListEdits<T> {
+  const set = new Map(a.set.map((x) => [x.id, x]))
+  for (const id of b.removed) set.delete(id)
+  for (const x of b.set) set.set(x.id, x)
+  const removed = new Set([...a.removed.filter((id) => !b.set.some((x) => x.id === id)), ...b.removed])
+  return { set: [...set.values()], removed: [...removed] }
+}
+/** `later` applied after `earlier`, as one set of edits. */
+function mergeEdits(earlier: Edits, later: Edits): Edits {
+  return {
+    addOnly: earlier.addOnly && later.addOnly,
+    favorites: mergeLists(earlier.favorites, later.favorites),
+    recents: mergeLists(earlier.recents, later.recents),
+  }
+}
+
+/** An earlier build's held change, as v3 held edits with its original time (so it expires when it
+ *  would have under the 48-hour rule); the old key is removed only once the new one is stored. */
+function migrateHeldV2(owner: string, now: number): void {
+  const old = readJSON(v2HeldKey(owner))
+  if (!old) return
+  const pending = asSnapshot(old.pending)
+  const fresh = typeof old.heldAt === 'number' && now >= old.heldAt && now - old.heldAt <= HELD_FOR_MS
+  if (pending && fresh && !readJSON(heldKey(owner))) {
+    writeJSON(heldKey(owner), { v: 3, heldAt: old.heldAt, edits: diffEdits(asSnapshot(old.base), pending) })
+    if (!readJSON(heldKey(owner))) return // not stored (storage full or blocked): keep the old one
+  }
+  writeJSON(v2HeldKey(owner), null)
 }
 
 function asEdits(v: unknown): Edits | null {
@@ -514,6 +594,7 @@ function asEdits(v: unknown): Edits | null {
 
 /** The edits held for this account, if any and less than 48 hours old (older ones are dropped). */
 export function heldPending(owner: string, now = Date.now()): Edits | null {
+  migrateHeldV2(owner, now)
   const rec = readJSON(heldKey(owner))
   const edits = asEdits(rec?.edits)
   if (!rec || rec.v !== 3 || !edits || typeof rec.heldAt !== 'number' || now - rec.heldAt > HELD_FOR_MS || now < rec.heldAt) {
@@ -525,12 +606,12 @@ export function heldPending(owner: string, now = Date.now()): Edits | null {
 
 /** Adds the held edits to the account's current copy as unsent edits (with whatever this browser
  *  already had unsent), then drops the held copy: only after the merged copy is stored. */
-export async function restoreHeld(owner: string, edits: Edits, now = syncNow()): Promise<SyncRecord> {
+export async function restoreHeld(owner: string, edits: Edits, now = syncNow(), session?: string): Promise<SyncRecord> {
   const rec = await updateRecord(owner, (r) => {
     const updatedAt = new Date(Math.max(now, after(r.local.updatedAt), after(r.base?.updatedAt))).toISOString()
     const local = applyDiff(r.local, edits, updatedAt)
     return sameContent(local, r.local) ? null : { ...r, rev: r.rev + 1, dirty: true, local }
-  })
+  }, session)
   clearHeld(owner)
   return rec
 }

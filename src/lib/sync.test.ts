@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   LEGACY_KEY, QUARANTINE_KEY, claimLegacy, clearImportable, commitTo, discardQuarantine, forgetUser, importable, loadLocal, loadRecord, editLocal, saveGuest,
   localKey, mergeImport, pushRemote, quarantined, rebasePending, SyncConflict, ClockAhead, SyncPaused, syncAccount, holdPending, heldPending, clearHeld, restoreHeld,
-  markUserSignOut, userSignedOut, sessionTag, resetClockSkew, syncNow, HELD_FOR_MS, verifyQuarantine, visibleSnapshot, type ServerCopy, type Snapshot, type SyncDeps,
+  markUserSignOut, userSignedOut, sessionTag, resetClockSkew, setSessionCheck, endAccount, locked, claim, syncNow, HELD_FOR_MS, verifyQuarantine, visibleSnapshot, type ServerCopy, type Snapshot, type SyncDeps,
 } from './sync'
 import { supabase, tidiedAuthURL } from './supabase'
 
@@ -295,6 +295,58 @@ describe('syncing an account (syncAccount)', () => {
   })
 })
 
+describe('a one-tab lock without navigator.locks (a localStorage claim)', () => {
+  it('a second taker is turned away while the claim is held, and gets it once it is given up', async () => {
+    let inside = 0
+    let release = () => {}
+    const first = locked('kova-held:u', () => new Promise<void>((done) => { inside++; release = done }), { ifAvailable: true })
+    await Promise.resolve()
+    // Another tab (same storage, a different tab id) sees a fresh claim that isn't its own.
+    storage.set('kova.claim.kova-held:u', JSON.stringify({ by: 'other-tab', at: Date.now() }))
+    expect(await locked('kova-held:u', () => inside++, { ifAvailable: true })).toBeUndefined()
+    expect(claim('kova-held:u', Date.now() + 3 * 60_000)).toBe(true) // an abandoned claim lapses
+    release()
+    await first
+    expect(inside).toBe(1)
+  })
+})
+
+describe('a session that ends while a push or edit is in flight', () => {
+  let signedIn = true
+  beforeEach(() => {
+    signedIn = true
+    setSessionCheck((tag) => signedIn && tag === 's1')
+  })
+  it('a push that lands after sign-out never brings the account’s copy back', async () => {
+    const server = fakeServer(copy(['a'], '2026-12-01T00:00:00.000Z', 1))
+    const deps = { ...server.deps, session: 's1' }
+    await syncAccount('u', deps, { fetchFirst: true })
+    await editLocal('u', addFav('b', 41), undefined, 's1')
+    // Sign-out (in any tab) happens while the push is waiting for its answer.
+    server.whilePushing(async () => {
+      signedIn = false
+      await endAccount('u', { hold: false })
+    })
+    await expect(syncAccount('u', deps)).rejects.toBeInstanceOf(SyncPaused)
+    expect([...storage.keys()].filter((k) => k.includes('.user.'))).toEqual([])
+  })
+  it('an edit queued for an ended session, or with no session, writes nothing', async () => {
+    signedIn = false
+    await expect(editLocal('u', addFav('x'), undefined, 's1')).rejects.toBeInstanceOf(SyncPaused)
+    signedIn = true
+    await expect(editLocal('u', addFav('x'), undefined, '')).rejects.toBeInstanceOf(SyncPaused)
+    await expect(editLocal('u', addFav('x'), undefined, 'another-session')).rejects.toBeInstanceOf(SyncPaused)
+    expect(storage.size).toBe(0)
+  })
+  it('ending an account waits for an edit already holding the lock, then removes it too', async () => {
+    const edit = editLocal('u', addFav('x'), undefined, 's1')
+    const end = endAccount('u', { hold: true })
+    await Promise.all([edit, end])
+    expect(storage.has(localKey('u'))).toBe(false)
+    expect(heldPending('u')).not.toBeNull() // held, since this end was not asked for
+  })
+})
+
 describe('rebasing unsent edits onto a newer server copy', () => {
   const base: Snapshot = { favorites: [fav('a'), fav('b')], recents: [], updatedAt: '2026-12-01T00:00:00.000Z' }
   it('keeps another device’s additions and deletions, and applies ours', () => {
@@ -405,6 +457,29 @@ describe('a session that ended without the user asking', () => {
     expect(heldPending('user-a')).toBeNull()
     holdPending('user-z')
     expect(storage.has('kova.held.v3.user.user-z')).toBe(false)
+  })
+  it('an earlier build’s held change moves to the new key with its original time; an expired one is dropped', async () => {
+    const base = { ...withFav('a', '2026-12-01T00:00:00.000Z') }
+    const pending = { favorites: [fav('a'), fav('new', 47)], recents: [], updatedAt: '2026-12-02T00:00:00.000Z' }
+    storage.set('kova.held.v2.user.user-a', JSON.stringify({ heldAt: 1_000, pending, base }))
+    await editLocal('user-a', addFav('z', 49)) // the record's own v2 migration leaves it alone
+    expect(heldPending('user-a', 2_000)).toEqual({ addOnly: false, favorites: { set: [fav('new', 47)], removed: [] }, recents: { set: [], removed: [] } })
+    expect(storage.has('kova.held.v2.user.user-a')).toBe(false)
+    expect(heldPending('user-a', 1_000 + HELD_FOR_MS + 1)).toBeNull() // expires on its original clock
+    storage.set('kova.held.v2.user.user-b', JSON.stringify({ heldAt: 1_000, pending, base }))
+    expect(heldPending('user-b', 1_000 + HELD_FOR_MS + 1)).toBeNull()
+    expect(storage.has('kova.held.v2.user.user-b')).toBe(false)
+  })
+  it('a second expired session adds its edits to those already held', async () => {
+    const s = server()
+    await syncAccount('user-a', s.deps, { fetchFirst: true })
+    await editLocal('user-a', addFav('one', 47))
+    holdPending('user-a', 1_000)
+    await editLocal('user-a', dropFav('a'))
+    holdPending('user-a', 2_000)
+    const held = heldPending('user-a', 3_000)!
+    expect(held.favorites.set.map((f) => f.id)).toEqual(['one'])
+    expect(held.favorites.removed).toEqual(['a'])
   })
   it('a sign-out the user asked for names its session, is seen for a minute in any tab, and keeps no account id', () => {
     const tag = sessionTag('user-a', 'session-1')

@@ -276,6 +276,42 @@ test('a place saved and then removed while the save is still being sent ends up 
   expect((await record(page))?.local.favorites).toHaveLength(1)
 })
 
+test('a push that is answered after sign-out never brings the account’s copy back', async ({ page }) => {
+  const server = fakeSnapshotServer({ favorites: [fav('p1', 'Place One'), { ...fav('p2', 'Place Two'), latitude: 40.70, longitude: -74.01 }], recents: [], updated_at: '2026-12-01T00:00:00.000Z' })
+  await signedInAs(page, USER_A, { [`kova.synced.v2.user.${USER_A}`]: 1 })
+  await page.route('**/rest/v1/sync_snapshots**', server.handle)
+  await page.goto('/')
+  await page.getByRole('button', { name: /^Saved/ }).click()
+  await expect(page.getByText('Place Two')).toBeVisible()
+  // A removal whose push is still waiting for the server when the user signs out.
+  server.hold()
+  await page.getByRole('button', { name: 'Remove Place One' }).click()
+  await expect.poll(server.isHolding).toBe(true)
+  page.once('dialog', (d) => void d.accept()) // "haven't synced yet. Sign out anyway?"
+  await page.getByRole('button', { name: /^Account:/ }).click()
+  await page.getByRole('button', { name: 'Sign out' }).click()
+  await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible({ timeout: 15_000 })
+  // Now the push is answered (it landed): nothing of the account may reappear.
+  server.release()
+  await expect.poll(() => ids(server)).toBe('p2')
+  await page.waitForTimeout(500)
+  expect(await page.evaluate(() => Object.keys(localStorage).filter((k) => k.includes('.user.')))).toEqual([])
+  await expect(page.getByText('Place Two')).toHaveCount(0)
+})
+
+test('a session refused as revoked when the page opens leaves nothing of that account behind', async ({ page }) => {
+  // The stored access token has already expired, so the page's first act is a refresh, which the
+  // server refuses: the session was signed out everywhere while this browser was closed.
+  await signedInAs(page, USER_A, {
+    [`kova.snapshot.v2.user.${USER_A}`]: snap('Alpha Secret Place'),
+    [`kova.pending.v2.user.${USER_A}`]: { ...snap('Unsent Place'), updatedAt: '2026-12-04T00:00:00.000Z' },
+  }, -60)
+  await page.route('**/auth/v1/token**', (r) => r.fulfill({ status: 400, json: { error: 'invalid_grant', error_description: 'Invalid Refresh Token: Refresh Token Not Found' } }))
+  await page.goto('/')
+  await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible({ timeout: 15_000 })
+  await expect.poll(() => page.evaluate(() => Object.keys(localStorage).filter((k) => k.includes('.user.')))).toEqual([])
+})
+
 test('a sign-out the user didn’t ask for (expired session) keeps the unsent change and offers it at the next sign-in', async ({ page }) => {
   await page.clock.install()
   const pending = { favorites: [...snap('Alpha Secret Place').favorites, fav('id-new', 'Unsent Place')], recents: [], updatedAt: '2026-12-04T00:00:00.000Z' }
