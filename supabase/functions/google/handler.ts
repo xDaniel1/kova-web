@@ -175,7 +175,15 @@ class Refused extends Error {
 }
 
 export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: Deps): (req: Request) => Promise<Response> {
-  let geminiInFlight = 0
+  /** Mills this instance has reserved for Gemini calls still in flight, by bucket key. */
+  const geminiInFlight = new Map<string, number>()
+  const addInFlight = (keys: string[], mills: number) => {
+    for (const k of keys) {
+      const next = (geminiInFlight.get(k) ?? 0) + mills
+      if (next > 0) geminiInFlight.set(k, next)
+      else geminiInFlight.delete(k)
+    }
+  }
   let loggedIpSource = false
   let loggedMissingPin = false
   let loggedPinGone = false
@@ -233,13 +241,25 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
     let userHash: string | null = null
     let installHash: string | null = null
 
-    // A shared budget (global, anonymous share, a user's) that is full while Gemini calls are in
-    // flight is usually full of their upper-bound reservations, most of which come back when they
-    // answer: say "try again in a minute", not "tomorrow". Also for a Gemini call refused by them.
-    // (In flight on this instance; other instances' reservations come back the same way.)
-    const overBudget = (kind: BucketKind) => {
-      const soon = (kind === 'global' || kind === 'anon' || kind === 'user') && (geminiInFlight > 0 || route === 'gemini')
-      return new Refused(json({ error: OVER_MESSAGES[kind], limit: kind }, 429, h, 0, { 'Retry-After': String(soon ? 60 : secondsToUtcMidnight()) }))
+    // A shared budget (global, anonymous share, a user's) that is full of this instance's in-flight
+    // Gemini reservations (upper bounds, most of which come back when they answer) says "try again
+    // in a minute", but only when the refused call would fit once they are all given back; when the
+    // spend itself has filled it, Retry-After runs to the UTC reset. (Other instances' reservations
+    // aren't known here, so they count as spend: the answer errs towards "later".)
+    /** This request's own Gemini reservation while it is counted in flight (not someone else's). */
+    let ownInFlight = 0
+    const overBudget = async (bucket: Bucket | undefined, mills: number): Promise<Refused> => {
+      let wait = secondsToUtcMidnight()
+      const open = bucket ? (geminiInFlight.get(bucket.key) ?? 0) - ownInFlight : 0
+      if (bucket && open > 0 && (bucket.kind === 'global' || bucket.kind === 'anon' || bucket.kind === 'user')) {
+        try {
+          if ((await store!.fits([{ ...bucket, budget: bucket.budget + open }], mills)) < 0) wait = 60
+        } catch {
+          // Can't tell: the reset.
+        }
+      }
+      const kind = bucket?.kind ?? 'global'
+      return new Refused(json({ error: OVER_MESSAGES[kind], limit: kind }, 429, h, 0, { 'Retry-After': String(wait) }))
     }
     const requirePin = () => {
       if (config.requirePinnedIp && !config.ipHeader) {
@@ -286,7 +306,7 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
       // Sent once a day (Postgres keeps the flag): hook a log alert to it.
       if (r.verdict === 'half') console.warn(`GOOGLE_SPEND_ALERT: today's Google spend passed 50% of $${config.limits.dailyBudgetMills / 1000}`)
       if (r.verdict === 'ok' || r.verdict === 'half') return { day: r.day, keys: buckets.map((b) => b.key), mills }
-      throw overBudget(buckets[r.over ?? 0]?.kind ?? 'global')
+      throw await overBudget(buckets[r.over ?? 0], mills)
     }
 
     /** Read-only check that `mills` more would still fit this caller's budgets (as a `sku` call);
@@ -301,7 +321,7 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
         console.error('google budget check failed', (e as Error).message)
         throw new Refused(unavailable())
       }
-      if (over >= 0) throw overBudget(buckets[over]?.kind ?? 'global')
+      if (over >= 0) throw await overBudget(buckets[over], mills)
     }
 
     /** A Google reply's JSON object. An error reply passes its body through; a successful reply
@@ -501,13 +521,24 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
           console.error('google: bus allowance check failed', (e as Error).message)
           return unavailable()
         }
-        if (busDay.verdict === 'over') throw overBudget('bus')
+        if (busDay.verdict === 'over') throw await overBudget({ key: `bus:${ipHash}`, budget: config.limits.busIpDaily, kind: 'bus' }, 1)
         const key = `${parsed.operator}|${parsed.line}|${parsed.stopId}|${parsed.maxVisits}`
         const known = busAnswers.get(key)
         if (known && Date.now() - known.at < BUS_CACHE_MS) return json(known.body, 200, h, 30)
         let pending = busPending.get(key)
         if (!pending) {
-          pending = fetchBus(parsed).finally(() => busPending.delete(key))
+          // A call upstream (not a cached or shared answer): counted on the global allowance.
+          let upstream: Reservation
+          try {
+            upstream = await store!.reserve([{ key: 'busup', budget: config.limits.busUpstreamDaily, kind: 'bus' }], 1, config.limits.dailyBudgetMills)
+          } catch (e) {
+            console.error('google: bus upstream allowance check failed', (e as Error).message)
+            return unavailable()
+          }
+          if (upstream.verdict === 'over') {
+            return json({ error: 'bus times unavailable' }, 503, h, 0, { 'Retry-After': String(secondsToUtcMidnight()) })
+          }
+          pending = busPending.get(key) ?? fetchBus(parsed).finally(() => busPending.delete(key))
           busPending.set(key, pending)
         }
         const answer = await pending
@@ -519,8 +550,11 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
 
       if (route === 'ticket') {
         if (!userHash) return json({ error: 'sign in required' }, 403, h)
-        const { window, endsAt } = ticketWindow()
-        return json({ ticket: await photoTicket(config.ipKey, userHash, window), window, expiresAt: endsAt.toISOString() }, 200, h)
+        const now = new Date()
+        const { window, endsAt } = ticketWindow(now)
+        // secondsLeft lets the browser schedule its renewal on its own clock, whatever its date says.
+        const secondsLeft = Math.max(1, Math.ceil((endsAt.getTime() - now.getTime()) / 1000))
+        return json({ ticket: await photoTicket(config.ipKey, userHash, window), window, expiresAt: endsAt.toISOString(), secondsLeft }, 200, h)
       }
 
       if (route === 'search') {
@@ -681,7 +715,10 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
             console.error('google: Gemini pricing exceeds supported reservation size')
             return unavailable()
           }
-          geminiInFlight++
+          // Counted as in flight from just before it is reserved until it settles.
+          const flightKeys = bucketsFor(built.sku ?? 'gemini').map((x) => x.key)
+          addInFlight(flightKeys, maxMills)
+          ownInFlight = maxMills
           let r: Response
           let held: Held | null
           let data: Record<string, unknown>
@@ -689,7 +726,7 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
             ;({ res: r, held } = await googleHeld(built.target, { method: built.method, body: built.body, mills: maxMills }, built.sku, built.api))
             data = await replyBody(r)
           } finally {
-            geminiInFlight--
+            addInFlight(flightKeys, -maxMills)
           }
           if (held) {
             // The reservation is a hard upper bound under the provider's documented limits.

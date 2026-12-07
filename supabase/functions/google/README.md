@@ -73,7 +73,7 @@ Base URL: `{SUPABASE_URL}/functions/v1/google`
 | `POST /places/nearby` | `{ latitude, longitude, radius?, types }` |
 | `POST /transit` | `{ origin, destination, departureTime?, arrivalTime? }` |
 | `GET /places/photo` | see below |
-| `POST /photo-ticket` | `{}` → `{ ticket, window, expiresAt }` (signed in; see below) |
+| `POST /photo-ticket` | `{}` → `{ ticket, window, expiresAt, secondsLeft }` (signed in; see below) |
 | `GET /nyc/cameras` | NYC DOT camera list (no Google spend) |
 
 ## Routes for iOS and Android
@@ -165,11 +165,14 @@ This is the Places Photos media call for every client.
 ### `POST /photo-ticket` (signed-in users only)
 
 - Body `{}`. Answers `{ "ticket": "<YYYYMMDDHH>.<64 hex>.<32 hex>", "window": "YYYYMMDDHH",
-  "expiresAt": "<ISO time>" }`, or 403 for anonymous callers. No Google call and no spend.
+  "expiresAt": "<ISO time>", "secondsLeft": <n> }`, or 403 for anonymous callers. No Google call
+  and no spend.
 - The ticket is valid for its 4-hour UTC window (00, 04, … 20 h) and 15 minutes after, and only for
   photos, so one copied out of a URL or log is useful for a few hours at most. It holds a keyed hash
-  of the user, never the user id. Fetch one at sign-in and again just after `expiresAt`; one per
-  window keeps photo URLs stable for the browser cache within it.
+  of the user, never the user id. Fetch one at sign-in and again just after the window ends:
+  `secondsLeft` from now on the client's own monotonic clock (the web uses `performance.now()`),
+  so a device whose date is wrong still renews on time. One per window keeps photo URLs stable for
+  the browser cache within it; they change six times a day.
 
 ### `POST /routes`
 
@@ -216,14 +219,18 @@ This is the Places Photos media call for every client.
 - `model` must be on the allowlist (`GEMINI_MODELS`, default `gemini-3.8-flash`,
   `gemini-3.5-flash`, `gemini-3.1-flash-lite`). Anything else is a 400.
 - Before generation, the proxy reserves an upper bound on the call's cost at the configured price
-  ceilings: input tokens bounded by the request's UTF-8 size plus 4,096 tokens of framing (the
-  proxy takes text and function-call parts only, and a text token is at least one byte; capped at
-  the model's context), and the output limit it sends to Google. It releases unused spend using
-  the reply's `usageMetadata`. The caller must have room for the whole reservation (about $0.15 for
-  a short prompt on `gemini-3.5-flash`, $0.50 at the 128 KB body limit).
-- A 429 for a shared budget (`global`, `anon`, `user`) while Gemini reservations are in flight, or
-  for a Gemini call, has `Retry-After: 60`: most of those reservations come back within a minute.
-  Other 429s for a daily budget say when it resets (UTC midnight).
+  ceilings: input tokens bounded by the request's UTF-8 size × 1.25 plus 4,096 tokens of framing
+  (the proxy forwards text and function-declaration parts only, so the body is the whole prompt; a
+  text token is at least one byte, and the extra 25% covers how tools and schemas are rendered;
+  capped at the model's context), and the output limit it sends to Google, all + 10% for billable
+  tokens a reply doesn't itemise. It releases unused spend using the reply's `usageMetadata`; usage
+  reported above the reservation is charged to every bucket the call held, the global one included.
+  The caller must have room for the whole reservation (about $0.17 for a short prompt on
+  `gemini-3.5-flash`).
+- A 429 for a shared budget (`global`, `anon`, `user`) has `Retry-After: 60` only when this
+  instance's in-flight Gemini reservations, once given back, would leave room for the refused call;
+  otherwise (spend has filled it, or the reservations are another instance's) it says when the
+  budget resets (UTC midnight), as other daily-budget 429s do.
 - A `Part` is one of `{ "text" }`, `{ "functionCall": { "name", "args" } }` or
   `{ "functionResponse": { "name", "response" } }`, each optionally with `thoughtSignature`. No
   files, inline data, URLs, code execution or Google Search tools.
@@ -270,6 +277,8 @@ minute limits apply, and answers are shared between callers for 30 s.
 - Bus Time doesn't depend on Google: `GOOGLE_DISABLED` and a missing `GOOGLE_API_KEY` don't stop it.
 - Each network also has a daily allowance of Bus Time requests (`GOOGLE_BUS_IP_DAILY`, 2,000;
   cached answers count). Over it: **429** `limit: "bus"` with `Retry-After` until UTC midnight.
+- All networks together have a daily allowance of calls upstream to MTA (`GOOGLE_BUS_UPSTREAM_DAILY`,
+  20,000; only cache misses count). Over it: **503** with `Retry-After` until UTC midnight.
 
 ## Limits (summary)
 

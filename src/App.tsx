@@ -32,7 +32,7 @@ import { allows } from './lib/remote'
 import { prefers3D, setPrefers3D } from './lib/mapStyle'
 import { VERSION_LABEL } from './lib/version'
 import { config } from './lib/config'
-import { listPlaces, photoTicketExpiry, setPhotoTicketUser, toPlace, type NearbyPlace } from './lib/google'
+import { listPlaces, photoTicketMsLeft, setPhotoTicketUser, toPlace, type NearbyPlace } from './lib/google'
 import { retrieve, reverseGeocode } from './lib/mapbox'
 import { deleteReport, fetchReports, flagReport, type Bounds, type TrafficReport } from './lib/reports'
 import { fetchRoutes } from './lib/routing'
@@ -469,8 +469,8 @@ export default function App() {
         attempt = 0
         // Every window while the page stays open, not just the first (the proxy accepts the
         // previous window's ticket for 15 minutes, so the renewal 30 s after it ends is in time).
-        const ends = photoTicketExpiry() ?? Date.now() + 3_600_000
-        t = window.setTimeout(renew, Math.max(30_000, ends - Date.now() + 30_000))
+        // From the proxy's secondsLeft on this page's monotonic clock, not the device's date.
+        t = window.setTimeout(renew, Math.max(30_000, (photoTicketMsLeft() ?? 3_600_000) + 30_000))
       } else {
         t = window.setTimeout(renew, [5_000, 15_000, 60_000][attempt++] ?? 300_000)
       }

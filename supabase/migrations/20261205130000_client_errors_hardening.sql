@@ -43,3 +43,57 @@ create policy "Anyone can file an error report" on public.client_errors for inse
 -- Callers may write only the report columns.
 revoke insert on public.client_errors from anon, authenticated;
 grant insert (app, message, stack, url, user_agent, user_id) on public.client_errors to anon, authenticated;
+
+-- Ingestion quota: anyone may file reports, so without one a script could fill the table. Each
+-- report from the API roles (anon, authenticated) counts against a global per-minute and per-day
+-- allowance and, when signed in, the user's own per-minute one (counters in google_counters, which
+-- the bucket migration 20261205120000 creates and prunes). Over any of them the row is dropped
+-- silently (the trigger returns null): the caller sees the same success, nothing is stored, and a
+-- crashing client doesn't retry. Rows are counted in one order (user, minute, day), so concurrent
+-- reports can't deadlock. Service-role inserts (none today) are not counted.
+create or replace function public.client_errors_quota()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+    v_now timestamptz := now();
+    v_minute text := to_char(v_now at time zone 'utc', 'YYYYMMDDHH24MI');
+    v_day text := to_char(v_now at time zone 'utc', 'YYYYMMDD');
+    v_uid uuid := (select auth.uid());
+    v_count integer;
+    v_over boolean := false;
+begin
+    if coalesce(nullif(current_setting('request.jwt.claim.role', true), ''), current_setting('role', true)) not in ('anon', 'authenticated') then
+        return new;
+    end if;
+    if v_uid is not null then
+        insert into public.google_counters as c (bucket, count, expires_at)
+        values ('cerr:user:' || v_uid || ':' || v_minute, 1, v_now + interval '2 minutes')
+        on conflict (bucket) do update set count = c.count + 1
+        returning c.count into v_count;
+        v_over := v_over or v_count > 20;
+    end if;
+    insert into public.google_counters as c (bucket, count, expires_at)
+    values ('cerr:min:' || v_minute, 1, v_now + interval '2 minutes')
+    on conflict (bucket) do update set count = c.count + 1
+    returning c.count into v_count;
+    v_over := v_over or v_count > 120;
+    insert into public.google_counters as c (bucket, count, expires_at)
+    values ('cerr:day:' || v_day, 1, v_now + interval '2 days')
+    on conflict (bucket) do update set count = c.count + 1
+    returning c.count into v_count;
+    v_over := v_over or v_count > 20000;
+    if v_over then
+        return null;
+    end if;
+    return new;
+end;
+$$;
+revoke all on function public.client_errors_quota() from public, anon, authenticated;
+
+drop trigger if exists client_errors_quota on public.client_errors;
+create trigger client_errors_quota
+    before insert on public.client_errors
+    for each row execute function public.client_errors_quota();

@@ -77,13 +77,16 @@ describe('secrets and client headers', () => {
     expect(g.pricing['gemini-3.8-flash']).toEqual({ inputTokens: 1_048_576, inPerM: 1.5, outPerM: 8 })
     expect(geminiFrom(env({ GEMINI_MODELS: 'unknown-model' })).models).toEqual([])
   })
-  it('Gemini reservations use the full input ceiling and do not truncate configured prices', () => {
+  it('Gemini reservations bound the input from the request size, with a margin, and never truncate prices', () => {
     const price = { inPerM: 0.5, outPerM: 3 }
-    expect(geminiMaxMills({ ...price, inputTokens: 10_000 }, 9216)).toBe(Math.ceil((10_000 * 0.5 + 9216 * 3) / 1e6 * 1000))
-    expect(geminiMaxMills({ inPerM: 1000, outPerM: 1000, inputTokens: 1_000_000 }, 16_384)).toBe(1_016_384)
-    // From the request's size: bytes + 4096 framing tokens, capped at the context.
-    expect(geminiMaxMills({ ...price, inputTokens: 10_000 }, 9216, 1000)).toBe(Math.ceil(((1000 + 4096) * 0.5 + 9216 * 3) / 1e6 * 1000))
+    const mills = (input: number, output: number, p = price) => Math.ceil((input * p.inPerM + output * p.outPerM) / 1e6 * 1.1 * 1000)
+    expect(geminiMaxMills({ ...price, inputTokens: 10_000 }, 9216)).toBe(mills(10_000, 9216))
+    expect(geminiMaxMills({ inPerM: 1000, outPerM: 1000, inputTokens: 1_000_000 }, 16_384)).toBe(mills(1_000_000, 16_384, { inPerM: 1000, outPerM: 1000 }))
+    // bytes × 1.25 (tools and schemas render larger) + 4096 framing tokens, capped at the context.
+    expect(geminiMaxMills({ ...price, inputTokens: 10_000 }, 9216, 1000)).toBe(mills(1250 + 4096, 9216))
     expect(geminiMaxMills({ ...price, inputTokens: 10_000 }, 9216, 1_000_000)).toBe(geminiMaxMills({ ...price, inputTokens: 10_000 }, 9216))
+    // A reply that used every input token the bound allows and the whole output ceiling fits.
+    expect(geminiUsedMills(price, { promptTokenCount: 1250 + 4096, candidatesTokenCount: 1216, thoughtsTokenCount: 8000 })).toBeLessThanOrEqual(geminiMaxMills({ ...price, inputTokens: 10_000 }, 9216, 1000))
     expect(geminiUsedMills(price, { promptTokenCount: 2000, candidatesTokenCount: 100, thoughtsTokenCount: 900 })).toBe(Math.ceil((2000 * 0.5 + 1000 * 3) / 1e6 * 1000))
     expect(geminiUsedMills(price, undefined)).toBeNull()
     expect(geminiUsedMills(price, { candidatesTokenCount: 5 })).toBeNull()
@@ -94,7 +97,7 @@ describe('limits and origins', () => {
   const env = (vars: Record<string, string>) => (n: string) => vars[n]
   it('defaults', () => {
     expect(limitsFrom(env({}))).toEqual({
-      disabled: false, perIpPerMinute: 120, signedInIpPerMinute: 600, ipLookupsPerMinute: 60, busIpDaily: 2000, perUserPerMinute: 120, signedInIpDailyBudgetMills: 15_000, dailyBudgetMills: 20_000, ipDailyBudgetMills: 3_000,
+      disabled: false, perIpPerMinute: 120, signedInIpPerMinute: 600, ipLookupsPerMinute: 60, busIpDaily: 2000, busUpstreamDaily: 20_000, perUserPerMinute: 120, signedInIpDailyBudgetMills: 15_000, dailyBudgetMills: 20_000, ipDailyBudgetMills: 3_000,
       userDailyBudgetMills: 3_000, installDailyBudgetMills: 2_000, anonExpensiveDailyMills: 1_000, signedInReservedShare: 0.4,
     })
   })

@@ -40,6 +40,11 @@
     - **Without a known server copy, unsent places only add to the account** (never overwrite or remove).
     - **A session that expires keeps only the unsent edits** (not the account's places) for 48 hours, offered once, in one tab, after the next sign-in's first sync, and added to whatever is unsent then before the held copy is dropped; Cancel then asks before discarding. Nothing is kept after a sign-out the user asked for (the marker names that session, not the account) or a session revoked by "sign out everywhere".
     - **Rollout:** the newest-wins migration waits for iOS and Android builds that handle 40001, 23514 and the stamping rule (`docs/google-cost.md`).
+    - **Gemini reserves conservatively before the call and settles after:** the input bound is the request's bytes × 1.25 (tools and schemas) + 4,096 framing tokens, plus the output ceiling, + 10% for billable tokens a reply doesn't itemise. Unused spend comes back; usage reported above the reservation is charged to every bucket the call held, the global cap included.
+    - **Retry-After is a minute only when it would help:** a shared budget answers 60 s only if this instance's in-flight Gemini reservations, given back, leave room for the refused call; otherwise it says when the budget resets.
+    - **Photo tickets carry `secondsLeft`,** and the web schedules the renewal from it on its own monotonic clock, so a wrong device date doesn't delay or hurry it.
+    - **MTA Bus Time has a global upstream allowance** (`GOOGLE_BUS_UPSTREAM_DAILY`, 20,000 calls a day; only cache misses count); over it the route answers 503 until midnight UTC.
+    - **`client_errors` ingestion is capped in the database:** 120 reports a minute and 20,000 a day for everyone, 20 a minute per signed-in user; extra reports are dropped silently.
     - **Deploys run only from `main`.** The production channel and the deploy job both require `refs/heads/main`; Pages and OIDC write permissions belong to the deploy job only.
   - **Before deploying:** see `docs/google-cost.md` → Rollout (migrations first, then the function, then the web and app builds; rotate the old keys).
 

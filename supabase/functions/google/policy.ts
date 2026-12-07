@@ -105,6 +105,9 @@ export interface Limits {
   ipLookupsPerMinute: number
   /** MTA Bus Time requests per network per UTC day (GOOGLE_BUS_IP_DAILY), cached answers included. */
   busIpDaily: number
+  /** MTA Bus Time calls the proxy makes upstream (cache misses), all networks together, per UTC day
+   *  (GOOGLE_BUS_UPSTREAM_DAILY): many networks together can't spend the server key's MTA quota. */
+  busUpstreamDaily: number
   /** One signed-in user, requests per minute. */
   perUserPerMinute: number
   /** All callers together, per UTC day, in mills. */
@@ -147,6 +150,7 @@ export function limitsFrom(env: (name: string) => string | undefined): Limits {
     signedInIpPerMinute: Math.floor(positive(env('GOOGLE_SIGNED_IN_IP_PER_MINUTE'), 600)),
     ipLookupsPerMinute: Math.floor(positive(env('GOOGLE_IP_LOOKUPS_PER_MINUTE'), 60)),
     busIpDaily: Math.floor(positive(env('GOOGLE_BUS_IP_DAILY'), 2000)),
+    busUpstreamDaily: Math.floor(positive(env('GOOGLE_BUS_UPSTREAM_DAILY'), 20_000)),
     dailyBudgetMills: usd('GOOGLE_DAILY_BUDGET_USD', 20),
     ipDailyBudgetMills: usd('GOOGLE_IP_DAILY_BUDGET_USD', 3),
     signedInIpDailyBudgetMills: usd('GOOGLE_SIGNED_IN_IP_DAILY_BUDGET_USD', 15),
@@ -209,19 +213,27 @@ const toMills = (usd: number) => Math.ceil(usd * 1000)
 /** Prompt tokens Gemini may add around a request's own text (role and turn markers, the tool
  *  declarations rendered as a prompt). Generous: an unused part is refunded from the reply's usage. */
 export const GEMINI_FRAMING_TOKENS = 4096
+/** Prompt tokens per request byte, at most: a text token is never shorter than one byte, and the
+ *  extra 25% covers how Google renders function declarations and their schemas into the prompt. */
+export const GEMINI_INPUT_PER_BYTE = 1.25
+/** Headroom on the whole estimate for billable tokens a reply doesn't itemise. */
+export const GEMINI_MARGIN = 1.1
 
-/** The most a Gemini call can cost: its input bound plus the exact output ceiling sent upstream.
- *  The proxy accepts text and function-call parts only, and a text token is never shorter than one
- *  byte, so the request's UTF-8 size plus GEMINI_FRAMING_TOKENS bounds the prompt tokens (capped
- *  at the model's context). Sizing from the body, not the full 1M-token context, keeps a handful of
- *  overlapping calls from holding the whole day's budget. If Google ever reports more, the
- *  difference is still charged (google_charge). */
+/** The most a Gemini call is reserved for, before it is made: an input bound from the request's
+ *  size (the proxy forwards text and function-declaration parts only, so the body is the whole
+ *  prompt, tools and schemas included): bytes × GEMINI_INPUT_PER_BYTE + GEMINI_FRAMING_TOKENS,
+ *  capped at the model's context; plus the exact output ceiling sent upstream (answer and
+ *  reasoning); all × GEMINI_MARGIN. Sizing from the body, not the full 1M-token context, keeps a
+ *  handful of overlapping calls from holding the whole day's budget. Afterwards the reply's usage
+ *  settles it: unused spend is given back, and anything Google reports beyond the reservation is
+ *  still charged to every bucket the call held, the global one included (google_charge). */
 export function geminiMaxMills(model: GeminiModel, outputTokens: number, bodyBytes?: number): number {
-  const input = bodyBytes === undefined ? model.inputTokens : Math.min(model.inputTokens, Math.ceil(bodyBytes) + GEMINI_FRAMING_TOKENS)
-  return Math.max(1, toMills((input * model.inPerM + outputTokens * model.outPerM) / 1e6))
+  const input = bodyBytes === undefined
+    ? model.inputTokens
+    : Math.min(model.inputTokens, Math.ceil(bodyBytes * GEMINI_INPUT_PER_BYTE) + GEMINI_FRAMING_TOKENS)
+  return Math.max(1, toMills(((input * model.inPerM + outputTokens * model.outPerM) / 1e6) * GEMINI_MARGIN))
 }
 
-/** What a reply's usageMetadata says the call cost, or null when it doesn't say. */
 export function geminiUsedMills(price: GeminiPrice, usage: unknown): number | null {
   const u = asObject(usage)
   if (!u) return null

@@ -178,6 +178,18 @@ check "old rows were brought within the limits" "$(P -c "select app || ':' || le
 P -c "delete from auth.users where id = '22222222-2222-2222-2222-222222222222';" >/dev/null || fail "deleting a user who filed an old report failed"
 echo "ok - deleting a user who filed an old (normalized) report works"
 echo "ok - other ids, unknown apps, oversize text, extra columns and reads are refused"
+# Ingestion quota. Away from a minute boundary, so the per-minute counts stay in one minute.
+[ "$(date -u +%S | sed 's/^0//')" -lt 45 ] || sleep 16
+U3=33333333-3333-3333-3333-333333333333; P -c "insert into auth.users values ('$U3');"
+P -c "$(AS authenticated $U3) do \$\$ begin for i in 1..25 loop insert into public.client_errors (app, message, user_id) values ('web', 'loop', '$U3'); end loop; end \$\$;" >/dev/null
+check "a signed-in user's reports stop at 20 a minute (the rest are dropped, not errors)" "$(P -c "select count(*) from public.client_errors where user_id = '$U3';")" "20"
+P -c "$(AS anon '') do \$\$ begin for i in 1..150 loop insert into public.client_errors (app, message) values ('web', 'flood'); end loop; end \$\$;" >/dev/null
+check "everyone together stops at 120 reports a minute" "$(P -c "select count(*) <= 120 and count(*) >= 90 from public.client_errors where message in ('flood', 'loop', 'boom');")" "t"
+P -c "update google_counters set count = 20000 where bucket like 'cerr:day:%';"
+P -c "delete from google_counters where bucket like 'cerr:min:%';"
+P -c "$(AS anon '') insert into public.client_errors (app, message) values ('web', 'after the daily cap');" >/dev/null
+check "  ...and 20,000 a day" "$(P -c "select count(*) from public.client_errors where message = 'after the daily cap';")" "0"
+check "callers can't run the quota function or read its counters" "$(P -c "select has_function_privilege('anon', 'public.client_errors_quota()', 'execute')::text;")" "false"
 # ── sync_snapshots: newest write wins ─────────────────────────────────────────────────────────
 P -c "create table public.sync_snapshots (user_id uuid primary key, favorites jsonb not null default '[]', recents jsonb not null default '[]', updated_at timestamptz not null);"
 P -f "$ROOT/supabase/migrations/20261205140000_sync_snapshots_newest_wins.sql" >/dev/null
