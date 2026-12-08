@@ -78,7 +78,13 @@ Disabled speed limits hide signs and the viewport control, abort overlay work an
 - The signed-out copy survives blocked or full storage within the tab: edits carry on in memory (and
   are lost when the tab closes) instead of one edit replacing another. If another signed-out tab
   saves while this tab's edits are only in memory, this tab takes that copy and re-applies its own
-  unsaved changes by id, so neither tab's places are lost.
+  unsaved changes by id (when nothing was stored as this tab started, each of its places is added
+  unless that id or the very same entry is already there), so neither tab's places are lost.
+- Importing signed-out places adds exactly what the offer showed (ids and content); a place saved in
+  another tab after the offer stays in the signed-out copy and is offered again.
+- Held edits from several expired sessions are combined per entry: entries from a session that had no
+  server copy yet may only add (never replacing the account's entry with that id, nor duplicating one
+  at the same spot), whatever the other sessions' edits were.
 - **Browsers without Web Locks** (older than Safari 15.4, Chrome 69, Firefox 96) never store a signed-in
   account's places in localStorage: they live only in that tab's memory. There are no held edits and no
   cross-tab offer; edits not yet sent when the tab closes are lost, and the app says so once when the

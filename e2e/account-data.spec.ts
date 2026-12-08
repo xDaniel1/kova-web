@@ -544,3 +544,23 @@ test('without Web Locks, imported signed-out places leave this browser only once
   await expect.poll(guestKept).toBe(false)
   expect(ids(server)).toBe('id-phone,id-guest')
 })
+
+test('importing adds exactly the places offered; one saved in another tab since then is offered again', async ({ page }) => {
+  const g1 = { ...fav('id-g1', 'Offered Corner'), latitude: 40.70, longitude: -74.01 }
+  const g2 = { ...fav('id-g2', 'Later Corner'), latitude: 40.71, longitude: -74.02 }
+  await signedInAs(page, USER_A, { 'kova.snapshot.v2.guest': { favorites: [g1], recents: [], updatedAt: '2026-11-01T00:00:00.000Z' } })
+  const server = fakeSnapshotServer({ favorites: [fav('id-phone', 'Phone Favourite')], recents: [], updated_at: '2026-12-01T00:00:00.000Z' })
+  await page.route('**/rest/v1/sync_snapshots**', server.handle)
+  await page.goto('/')
+  await page.getByRole('button', { name: /^Saved/ }).click()
+  await expect(page.getByText('One place was saved on this device while signed out')).toBeVisible()
+  // Another (signed-out) tab saves a second place after the offer was shown.
+  await page.evaluate((places) => localStorage.setItem('kova.snapshot.v2.guest', JSON.stringify({ favorites: places, recents: [], updatedAt: '2026-11-02T00:00:00.000Z' })), [g1, g2])
+  await page.getByRole('button', { name: 'Add to my account' }).click()
+  await expect.poll(() => ids(server), { timeout: 10_000 }).toBe('id-phone,id-g1')
+  await expect(page.getByText('Later Corner')).toHaveCount(0)
+  // The later place stays in the signed-out copy and is offered on its own.
+  await expect(page.getByText('One place was saved on this device while signed out')).toBeVisible()
+  const left = await page.evaluate(() => JSON.parse(localStorage.getItem('kova.snapshot.v2.guest') ?? 'null')?.favorites.map((f: { id: string }) => f.id))
+  expect(left).toEqual(['id-g2'])
+})

@@ -211,6 +211,32 @@ describe('importing places saved while signed out', () => {
     expect(ids(JSON.parse(storage.get('kova.snapshot.v2.guest')!))).toEqual(['A', 'C', 'B', 'D'])
     expect(Date.parse(snap.updatedAt)).toBeGreaterThan(Date.parse('2026-11-03T00:00:00.000Z'))
   })
+  it('a tab that began with nothing stored keeps its memory-only places, even at another tab’s spot', async () => {
+    const real = localStorage
+    expect(loadLocal(null).favorites).toEqual([]) // nothing stored when this tab read
+    vi.stubGlobal('localStorage', { ...real, setItem: () => { throw new DOMException('quota', 'QuotaExceededError') } })
+    await editGuest(addFav('mine', 40))
+    await editGuest((s) => ({ recents: [{ id: 'r1', title: 'r', subtitle: '', latitude: 1, longitude: 1, date: '2026-11-05T00:00:00.000Z' }], favorites: s.favorites }))
+    // The other tab stores a different place at the same spot, and the same place under another id.
+    storage.set('kova.snapshot.v2.guest', JSON.stringify({ favorites: [{ ...fav('theirs', 40), title: 'theirs' }], recents: [], updatedAt: '2026-11-03T00:00:00.000Z' }))
+    expect(ids(loadLocal(null))).toEqual(['theirs', 'mine']) // same spot, not the same entry: both kept
+    expect(loadLocal(null).recents.map((r) => r.id)).toEqual(['r1'])
+    vi.stubGlobal('localStorage', real)
+    await editGuest((s) => s)
+    expect(ids(JSON.parse(storage.get('kova.snapshot.v2.guest')!))).toEqual(['theirs', 'mine'])
+  })
+  it('…but an identical entry under another id is not added twice', async () => {
+    const real = localStorage
+    expect(loadLocal(null).favorites).toEqual([])
+    vi.stubGlobal('localStorage', { ...real, setItem: () => { throw new DOMException('quota', 'QuotaExceededError') } })
+    await editGuest(addFav('mine', 40))
+    storage.set('kova.snapshot.v2.guest', JSON.stringify({ favorites: [{ ...fav('mine', 40), id: 'copy' }], recents: [], updatedAt: '2026-11-03T00:00:00.000Z' }))
+    // Same content except the id: only the stored one stays.
+    const merged = ids(loadLocal(null))
+    vi.stubGlobal('localStorage', real)
+    await editGuest((s) => s)
+    expect(merged).toEqual(['copy'])
+  })
   it('an import counts as landed only when the server copy holds every imported place', () => {
     const incoming = withFav('g', '2026-11-01T00:00:00Z', 45)
     expect(importLanded(copy(['a'], '2026-12-01T00:00:00.000Z', 1), incoming)).toBe(false)
@@ -674,6 +700,34 @@ describe('a session that ended without the user asking', () => {
     expect(await endAccount('c', { hold: true })).toEqual({ lost: false })
     expect(storage.has('kova.sync.v3.user.c')).toBe(false)
     expect(heldPending('c')!.favorites.set.map((f) => f.id)).toEqual(['unsent'])
+  })
+  it('merged held batches keep add-only per entry: a no-base batch never overwrites the server’s entries', async () => {
+    const s = server()
+    await syncAccount('user-a', s.deps, { fetchFirst: true }) // the account has 'a' and 'b'
+    const now = Date.now()
+    const plain = (set: ReturnType<typeof fav>[], removed: string[] = []) => ({ addOnly: false, favorites: { set, removed }, recents: { set: [], removed: [] } })
+    const noBase = (set: ReturnType<typeof fav>[]) => ({ addOnly: true, favorites: { set, removed: [] }, recents: { set: [], removed: [] } })
+    // Batch 1 had no base: its 'a' (other content) and a place at b's spot may only add.
+    // Batch 2 was an ordinary edit: it renames nothing of the server's but adds 'n2'.
+    const bSpot = loadLocal('user-a').favorites.find((f) => f.id === 'b')!
+    storage.set('kova.held.v3.user.user-a', JSON.stringify({ v: 4, batches: [
+      { heldAt: now - 2_000, edits: noBase([{ ...fav('a', 10), title: 'stale a' }, { ...fav('dup', 0), latitude: bSpot.latitude, longitude: bSpot.longitude }, fav('n1', 11)]) },
+      { heldAt: now - 1_000, edits: plain([fav('n2', 12)]) },
+    ] }))
+    const offer = (await heldOffer('user-a'))!
+    expect(offer.edits.addOnly).toBe(false)
+    expect(offer.edits.favorites.addOnly?.sort()).toEqual(['a', 'dup', 'n1'])
+    const rec = await restoreHeld('user-a', offer)
+    expect(rec.local.favorites.find((f) => f.id === 'a')!.title).not.toBe('stale a') // the server's 'a' kept
+    expect(ids(rec.local).sort()).toEqual(['a', 'b', 'n1', 'n2']) // 'dup' (same spot as 'b') skipped
+  })
+  it('a later ordinary edit of an add-only entry is applied normally', () => {
+    const now = Date.now()
+    storage.set('kova.held.v3.user.user-c', JSON.stringify({ v: 4, batches: [
+      { heldAt: now - 2_000, edits: { addOnly: true, favorites: { set: [fav('x', 10)], removed: [] }, recents: { set: [], removed: [] } } },
+      { heldAt: now - 1_000, edits: { addOnly: false, favorites: { set: [{ ...fav('x', 10), title: 'renamed' }], removed: [] }, recents: { set: [], removed: [] } } },
+    ] }))
+    expect(heldPending('user-c')!.favorites.addOnly).toEqual([])
   })
   it('the startup sweep drops expired batches and removes keys left empty, for accounts that never sign in again', async () => {
     const edits = (id: string) => ({ addOnly: true, favorites: { set: [fav(id, 40)], removed: [] }, recents: { set: [], removed: [] } })

@@ -88,6 +88,11 @@
     - **Dropped error reports no longer use up the shared quota:** new migration `20261205170000_client_errors_count_accepted.sql` gives back counters taken for a report that is then dropped, so only accepted reports count toward the per-minute and daily totals (SQL checks). A new migration rather than an edit, so it is correct whether or not `20261205130000` is already applied.
     - **Unpinned proxy writes no caller-chosen rows:** until `GOOGLE_IP_HEADER` is set, the per-network minute counters aren't written (billed calls are refused then anyway); the rollout probe still works (test).
     - **Two signed-out tabs with storage full:** a tab whose edits are only in memory takes another tab's newer stored copy and re-applies its own unsaved changes by id instead of overwriting it (two-tab test).
+  - **Review round 13 (Sol 8.2 on `4621ab2`):**
+    - **Importing adds exactly what was offered:** the import uses the offer's snapshot (ids and content), not the signed-out copy as it is now; a place saved in another tab since is left there and offered again (E2E).
+    - **Held batches keep add-only per entry:** combining a no-base batch with ordinary ones no longer lets its entries overwrite the account's (same id) or duplicate one at the same spot; a later ordinary edit of such an entry applies normally (tests).
+    - **Signed-out memory merge on an empty start:** a tab that began with nothing stored re-applies its places by id; only the same id or the very same entry is skipped, not a different place at the same spot (tests).
+    - **Quota SQL test is deterministic:** the client_errors counters are summed across minute rows and checked per minute, so a run crossing a UTC minute can't flake.
   - **Before deploying:** see `docs/google-cost.md` → Rollout (migrations first, then the function, then the web and app builds; rotate the old keys).
 
 - **Lower Google cost.**

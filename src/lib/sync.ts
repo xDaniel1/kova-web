@@ -228,6 +228,12 @@ const GUEST_LOCK = 'kova-guest'
 /** The signed-out copy as this tab last read or wrote it. Storage that is blocked (getItem throws)
  *  or full (setItem throws) never loses a signed-out edit: the copy carries on in memory, and while
  *  the last write didn't reach storage, memory is the copy (what storage holds is older). */
+const withoutId = (x: { id: string }) => JSON.stringify({ ...x, id: undefined })
+function addMissing<T extends { id: string }>(into: T[], mine: T[]): T[] {
+  const out = [...into]
+  for (const x of mine) if (!out.some((y) => y.id === x.id || withoutId(y) === withoutId(x))) out.push(x)
+  return out
+}
 let guestMem: Snapshot | null = null
 let guestMemAhead = false
 /** The raw stored value this tab's copy was last read from or written as: while this tab is ahead,
@@ -251,7 +257,12 @@ function readGuest(): Snapshot | null {
   const stored = parse(raw) ?? emptySnapshot()
   const mine = guestMem ?? emptySnapshot()
   const updatedAt = new Date(Math.max(Date.parse(stored.updatedAt) + 1, Date.parse(mine.updatedAt))).toISOString()
-  guestMem = applyDiff(stored, diffEdits(parse(guestBase), mine), updatedAt)
+  const base = parse(guestBase)
+  guestMem = base
+    ? applyDiff(stored, diffEdits(base, mine), updatedAt)
+    // Nothing was stored when this tab started: all of its places are its own unsaved edits. Each is
+    // added unless the other tab's copy has that id or the very same entry (not just the same spot).
+    : { ...stored, favorites: addMissing(stored.favorites, mine.favorites), recents: addMissing(stored.recents, mine.recents).sort((x, y) => Date.parse(y.date) - Date.parse(x.date)).slice(0, 30), updatedAt }
   guestBase = raw
   return guestMem
 }
@@ -554,7 +565,9 @@ export async function fetchRemote(userID: string): Promise<ServerCopy | null> {
   }
 }
 
-interface ListEdits<T> { set: T[]; removed: string[] }
+/** `addOnly`: ids in `set` that may only add (held edits merged from a batch that had no base):
+ *  never replacing a server entry with that id, nor duplicating one at the same spot. */
+interface ListEdits<T> { set: T[]; removed: string[]; addOnly?: string[] }
 /** Unsent edits relative to the server copy they were made against: entries added or changed, ids
  *  removed. With no known base (`addOnly`), the local copy can only add what the server lacks. */
 export interface Edits { addOnly: boolean; favorites: ListEdits<FavoritePlace>; recents: ListEdits<RecentSearch> }
@@ -583,8 +596,9 @@ export function diffEdits(base: Snapshot | null, local: Snapshot): Edits {
 function applyList<T extends { id: string; latitude: number; longitude: number }>(target: T[], edits: ListEdits<T>, addOnly: boolean): T[] {
   const next = new Map(target.map((entry) => [entry.id, entry]))
   for (const id of edits.removed) next.delete(id)
+  const onlyAdd = new Set(edits.addOnly ?? [])
   for (const entry of edits.set) {
-    if (addOnly && [...next.values()].some((x) => x.id === entry.id || near(x, entry))) continue
+    if ((addOnly || onlyAdd.has(entry.id)) && [...next.values()].some((x) => x.id === entry.id || near(x, entry))) continue
     next.set(entry.id, entry)
   }
   return [...next.values()]
@@ -723,19 +737,29 @@ function heldBatches(now: number, read: HeldRead): HeldBatch[] {
   return batches.filter((b) => freshBatch(b, now)).sort((a, b) => a.heldAt - b.heldAt)
 }
 
-/** `later` applied after `earlier`, as one set of edits. */
-function mergeLists<T extends { id: string }>(a: ListEdits<T>, b: ListEdits<T>): ListEdits<T> {
+/** `later` applied after `earlier`, as one set of edits. Each entry keeps whether its own batch
+ *  could only add (`aAll`/`bAll`: the whole batch had no base), so merging an add-only batch with
+ *  an ordinary one never lets the add-only entries overwrite the server's. */
+function mergeLists<T extends { id: string }>(a: ListEdits<T>, b: ListEdits<T>, aAll: boolean, bAll: boolean): ListEdits<T> {
   const set = new Map(a.set.map((x) => [x.id, x]))
-  for (const id of b.removed) set.delete(id)
-  for (const x of b.set) set.set(x.id, x)
+  const onlyAdd = new Set(a.set.filter((x) => aAll || a.addOnly?.includes(x.id)).map((x) => x.id))
+  for (const id of b.removed) {
+    set.delete(id)
+    onlyAdd.delete(id)
+  }
+  for (const x of b.set) {
+    set.set(x.id, x)
+    if (bAll || b.addOnly?.includes(x.id)) onlyAdd.add(x.id)
+    else onlyAdd.delete(x.id)
+  }
   const removed = new Set([...a.removed.filter((id) => !b.set.some((x) => x.id === id)), ...b.removed])
-  return { set: [...set.values()], removed: [...removed] }
+  return { set: [...set.values()], removed: [...removed], addOnly: [...onlyAdd] }
 }
 function mergeEdits(earlier: Edits, later: Edits): Edits {
   return {
     addOnly: earlier.addOnly && later.addOnly,
-    favorites: mergeLists(earlier.favorites, later.favorites),
-    recents: mergeLists(earlier.recents, later.recents),
+    favorites: mergeLists(earlier.favorites, later.favorites, earlier.addOnly, later.addOnly),
+    recents: mergeLists(earlier.recents, later.recents, earlier.addOnly, later.addOnly),
   }
 }
 
@@ -743,6 +767,7 @@ function asEdits(v: unknown): Edits | null {
   const e = v as Partial<Edits> | null
   const ok = (l: unknown) => !!l && Array.isArray((l as ListEdits<unknown>).set) && Array.isArray((l as ListEdits<unknown>).removed)
     && (l as ListEdits<unknown>).removed.every((x) => typeof x === 'string')
+    && ((l as ListEdits<unknown>).addOnly === undefined || (Array.isArray((l as ListEdits<unknown>).addOnly) && (l as ListEdits<unknown>).addOnly!.every((x) => typeof x === 'string')))
   return e && typeof e.addOnly === 'boolean' && ok(e.favorites) && ok(e.recents) ? e as Edits : null
 }
 

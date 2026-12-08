@@ -436,7 +436,9 @@ export default function App() {
   }, [owner, syncOn, runSync, syncFailed])
   // Places saved while signed out join an account only when the user asks.
   const importGuestPlaces = useCallback(async () => {
-    const incoming = importable()
+    // Exactly what the offer showed (ids and content), never places saved since: those stay in the
+    // signed-out copy and are offered again afterwards.
+    const incoming = importOffer
     if (!incoming || !ownerRef.current) return
     // The guest copy goes only once the account's copy holding them is stored.
     const stored = await commit((s) => {
@@ -458,7 +460,7 @@ export default function App() {
     // stays, and is offered again).
     await clearImportable(incoming)
     setImportOffer(importable())
-  }, [commit, syncOn, runSync, notify])
+  }, [importOffer, commit, syncOn, runSync, notify])
   const discardGuestPlaces = useCallback(async () => {
     const shown = importOffer ?? importable()
     if (shown) await clearImportable(shown)

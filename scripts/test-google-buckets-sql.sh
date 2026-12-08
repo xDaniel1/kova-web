@@ -185,17 +185,18 @@ check "old rows were brought within the limits" "$(P -c "select app || ':' || le
 P -c "delete from auth.users where id = '22222222-2222-2222-2222-222222222222';" >/dev/null || fail "deleting a user who filed an old report failed"
 echo "ok - deleting a user who filed an old (normalized) report works"
 echo "ok - other ids, unknown apps, oversize text, extra columns and reads are refused"
-# Ingestion quota. Away from a minute boundary, so the per-minute counts stay in one minute.
-[ "$(date -u +%S | sed 's/^0//')" -lt 45 ] || sleep 16
+# Ingestion quota.
 U3=33333333-3333-3333-3333-333333333333; P -c "insert into auth.users values ('$U3');"
-CDAY() { P -c "select coalesce((select count from google_counters where bucket like 'cerr:day:%'), 0);"; }
-CMIN() { P -c "select coalesce((select count from google_counters where bucket like 'cerr:min:%'), 0);"; }
+# Summed over every row, so a run that crosses a UTC minute (or day) boundary still adds up. Each
+# insert loop below is one statement, so one transaction with one now(): it counts in one minute.
+CDAY() { P -c "select coalesce(sum(count), 0) from google_counters where bucket like 'cerr:day:%';"; }
+CMIN() { P -c "select coalesce(sum(count), 0) from google_counters where bucket like 'cerr:min:%';"; }
 DAY0="$(CDAY)"; MIN0="$(CMIN)"
 P -c "$(AS authenticated $U3) do \$\$ begin for i in 1..25 loop insert into public.client_errors (app, message, user_id) values ('web', 'loop', '$U3'); end loop; end \$\$;" >/dev/null
 check "a signed-in user's reports stop at 20 a minute (the rest are dropped, not errors)" "$(P -c "select count(*) from public.client_errors where user_id = '$U3';")" "20"
 check "  ...and only the 20 accepted count toward the shared minute and day quotas" "$(( $(CMIN) - MIN0 )),$(( $(CDAY) - DAY0 )),$(P -c "select count from google_counters where bucket like 'cerr:user:$U3:%';")" "20,20,20"
 P -c "$(AS anon '') do \$\$ begin for i in 1..150 loop insert into public.client_errors (app, message) values ('web', 'flood'); end loop; end \$\$;" >/dev/null
-check "everyone together stops at 120 reports a minute" "$(P -c "select count(*) <= 120 and count(*) >= 90 from public.client_errors where message in ('flood', 'loop', 'boom');")" "t"
+check "everyone together stops at 120 reports a minute" "$(P -c "select (select max(count) from google_counters where bucket like 'cerr:min:%') = 120 and (select count(*) from public.client_errors where message = 'flood') between 1 and 120;")" "t"
 check "  ...and the day quota counts only the accepted ones" "$(( $(CDAY) - DAY0 ))" "$(( $(CMIN) - MIN0 ))"
 P -c "update google_counters set count = 20000 where bucket like 'cerr:day:%';"
 P -c "delete from google_counters where bucket like 'cerr:min:%';"
