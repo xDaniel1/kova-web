@@ -68,6 +68,10 @@ end;
 $$;
 
 drop trigger if exists sync_snapshots_newest_wins on public.sync_snapshots;
+-- Tower 0027's sync_snapshots_touch clamps updated_at to now() and runs after this trigger (name
+-- order), so a write this trigger accepted (up to 5 minutes ahead) would commit with a different
+-- time than the client validated. This trigger already bounds the time, so the clamp goes.
+drop trigger if exists sync_snapshots_touch on public.sync_snapshots;
 -- Rows already stamped in the future (by a fast clock before this check existed) are brought back
 -- to now, or no correct device could write until then. Done with the trigger off (it would refuse
 -- moving a row's time back); the whole migration runs as one transaction in the SQL editor.

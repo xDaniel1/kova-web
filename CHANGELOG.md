@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Security hardening (`sec/hardening`).**
+  - **After-mobile sync migration drops Tower's `sync_snapshots_touch` clamp.** It ran after the newest-wins check and moved accepted timestamps, so a write could commit with a different time than the client validated and come back as a conflict. Matches the iOS schema.
   - **Google proxy for every app.** The `google` edge function now serves the iOS and Android apps too: Places autocomplete, text and nearby search, Details, photo media, Routes, and Gemini (signed-in only). Each request is rebuilt from an allowlist of fields with pinned field masks, so the apps can ship without Google or Gemini keys. The contract is `supabase/functions/google/README.md`.
   - **Proxy budgets** enforce signed-in user, anonymous install, network and global limits. Anonymous traffic stops at its share of the daily cap. Gemini reserves the model's full input cost and bounded generation cost before calling Google. Cached sessions use a separate quota from new Auth lookups.
   - **MTA Bus Time** now has a proxy route for iPhone builds that use the server-held key. Arrival responses are trimmed and cached for 30 seconds. Places search accepts masks that omit the place ID. Gemini returns 503 for upstream 404s so mobile clients can fall back.
