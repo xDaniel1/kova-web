@@ -8,6 +8,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BASE="$ROOT/supabase/migrations/20261128120000_google_proxy_cache_and_limits.sql"
 BUCKETS="$ROOT/supabase/migrations/20261205120000_google_proxy_buckets.sql"
 ERRORS="$ROOT/supabase/migrations/20261205130000_client_errors_hardening.sql"
+HELPERS="$ROOT/supabase/migrations/20261205160000_google_row_helpers_revoke.sql"
 DIR="$(mktemp -d)"
 PORT="${PGTEST_PORT:-55440}"
 trap 'pg_ctl -D "$DIR/db" stop -m immediate >/dev/null 2>&1 || true; [ -n "${KEEP:-}" ] || rm -rf "$DIR"' EXIT
@@ -34,6 +35,9 @@ P -f "$BASE" >/dev/null
 TODAY0="$(P -c "select to_char(now() at time zone 'utc', 'YYYYMMDD');")"
 P -c "insert into google_counters (bucket, count, expires_at, alerted) values ('day:$TODAY0', 600, now() + interval '1 day', true), ('ipday:$(H a):$TODAY0', 250, now() + interval '1 day', false);"
 P -f "$BUCKETS" >/dev/null
+P -f "$HELPERS" >/dev/null
+check "the bucket helpers are not callable by API roles" "$(P -c "select string_agg(has_function_privilege(r, f, 'execute')::text, ',' order by r, f) from unnest(array['anon','authenticated']) r, unnest(array['public.google_row(text,text)','public.google_row_rank(text)']) f;")" "false,false,false,false"
+check "  ...while the bucket functions that use them still work for service_role" "$(P -c "set role service_role; select split_part(google_fits(array['spend:helpers-check'], array[1000], 1)::text, ':', 1);")" "0"
 check "the previous version's spend today is this version's spend (no copy)" "$(spend global),$(spend "$IP1"),$(P -c "select count(*) from google_counters where bucket like 'spend:%';")" "600,250,0"
 check "  ...and the 50% alert it already sent is not sent again" "$(P -c "select $(R "$(keys global "$IP1"), array[1000,1000], 10, 1000");")" "ok"
 check "a new reservation lands in the old rows" "$(P -c "select count from google_counters where bucket = 'day:$TODAY0';"),$(P -c "select count from google_counters where bucket = 'ipday:$(H a):$TODAY0';")" "610,260"

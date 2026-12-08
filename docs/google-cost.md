@@ -162,6 +162,7 @@ Apply the migration **before** deploying the function. The new function fails cl
 
 1. `supabase db push`, or run `supabase/migrations/20261128120000_google_proxy_cache_and_limits.sql` and then `supabase/migrations/20261205120000_google_proxy_buckets.sql` in the SQL editor.
    - Then `20261205130000_client_errors_hardening.sql`. It also caps report ingestion (120 a minute and 20,000 a day for everyone, 20 a minute per signed-in user; extra reports are dropped silently), counted in `google_counters`, so it needs the bucket migration first.
+   - Then `20261205160000_google_row_helpers_revoke.sql` (any time after the buckets migration: it only revokes execute on two internal helpers from API roles).
    - Then `20261205140000_sync_snapshots_version.sql`, **before the web build from this branch** (it reads the column). It only adds a database-issued `version` (+1 per change); no write is refused, so today's iOS and Android builds keep working.
    - **Later, once iOS and Android follow the contract below:** `supabase/after-mobile/20261205150000_sync_snapshots_newest_wins.sql`. It is outside `supabase/migrations` so `supabase db push` can't apply it early; move it in (or run it in the SQL editor) then. It refuses a stale write (40001), a write more than 5 minutes ahead of the database clock (23514), and an equal-time write with different data (40001). Applied before the apps handle these, their saves fail. The contract:
      - 40001: fetch the server copy, apply this device's unsent edits to it, push again (never just retry the same write).

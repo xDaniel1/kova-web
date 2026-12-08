@@ -213,7 +213,7 @@ export function commitTo(state: OwnedSnapshot, who: Owner, update: (s: Snapshot)
 
 /** What this browser shows for `owner`. */
 export function loadLocal(owner: Owner): Snapshot {
-  return owner ? loadRecord(owner).local : read(GUEST_KEY) ?? emptySnapshot()
+  return owner ? loadRecord(owner).local : readGuest() ?? emptySnapshot()
 }
 
 /** The signed-out copy only; an account's copy changes through editLocal. Written under the
@@ -221,18 +221,43 @@ export function loadLocal(owner: Owner): Snapshot {
  *  removes a place saved here meanwhile. Writes from one tab keep their order (the lock's queue).
  *  Without Web Locks that lock covers this tab only: across tabs it is best effort there. */
 export function saveGuest(snapshot: Snapshot): Promise<void> {
-  return locked(GUEST_LOCK, () => write(GUEST_KEY, snapshot))
+  return locked(GUEST_LOCK, () => writeGuest(snapshot))
 }
 const GUEST_LOCK = 'kova-guest'
+
+/** The signed-out copy as this tab last read or wrote it. Storage that is blocked (getItem throws)
+ *  or full (setItem throws) never loses a signed-out edit: the copy carries on in memory, and while
+ *  the last write didn't reach storage, memory is the copy (what storage holds is older). */
+let guestMem: Snapshot | null = null
+let guestMemAhead = false
+function readGuest(): Snapshot | null {
+  if (guestMemAhead) return guestMem
+  try {
+    guestMem = parse(localStorage.getItem(GUEST_KEY))
+  } catch {
+    // Blocked storage: this tab's copy.
+  }
+  return guestMem
+}
+function writeGuest(snapshot: Snapshot | null): void {
+  guestMem = snapshot
+  try {
+    if (snapshot) localStorage.setItem(GUEST_KEY, JSON.stringify(snapshot))
+    else localStorage.removeItem(GUEST_KEY)
+    guestMemAhead = false
+  } catch {
+    guestMemAhead = true // kept in memory for this tab
+  }
+}
 
 /** A signed-out edit: `update` applied to the stored signed-out copy (read, changed and written
  *  inside the `kova-guest` lock), so a place another signed-out tab saved is never overwritten by
  *  this tab's older in-memory copy. Returns the copy as stored. */
 export function editGuest(update: (s: Snapshot) => Partial<Snapshot>, now = Date.now()): Promise<Snapshot> {
   return locked(GUEST_LOCK, () => {
-    const cur = read(GUEST_KEY) ?? emptySnapshot()
+    const cur = readGuest() ?? emptySnapshot()
     const next = { ...cur, ...update(cur), updatedAt: new Date(Math.max(now, Date.parse(cur.updatedAt) + 1)).toISOString() }
-    write(GUEST_KEY, next)
+    writeGuest(next)
     return next
   })
 }
@@ -446,7 +471,7 @@ export function hasContent(s: Snapshot | null): s is Snapshot {
 /** Places saved on this device while signed out, offered to a signed-in user for an explicit
  *  import; null when there are none. The quarantined old copy is never offered. */
 export function importable(): Snapshot | null {
-  const guest = read(GUEST_KEY)
+  const guest = readGuest()
   return hasContent(guest) ? guest : null
 }
 
@@ -456,9 +481,9 @@ export function importable(): Snapshot | null {
  *  content) go and the rest stays, to be offered again. */
 export function clearImportable(shown: Snapshot): Promise<void> {
   return locked(GUEST_LOCK, () => {
-    const now = read(GUEST_KEY)
+    const now = readGuest()
     if (!now) return
-    if (JSON.stringify(now) === JSON.stringify(shown)) return write(GUEST_KEY, null)
+    if (JSON.stringify(now) === JSON.stringify(shown)) return writeGuest(null)
     const gone = (list: { id: string }[]) => new Set(list.map((x) => JSON.stringify(x)))
     const favs = gone(shown.favorites)
     const recs = gone(shown.recents)
@@ -467,7 +492,7 @@ export function clearImportable(shown: Snapshot): Promise<void> {
       favorites: now.favorites.filter((f) => !favs.has(JSON.stringify(f))),
       recents: now.recents.filter((r) => !recs.has(JSON.stringify(r))),
     }
-    write(GUEST_KEY, hasContent(rest) ? rest : null)
+    writeGuest(hasContent(rest) ? rest : null)
   })
 }
 
@@ -763,8 +788,8 @@ export function discardHeld(owner: string, offer: HeldOffer, now?: number): Prom
 }
 
 /** At startup: every account's held edits on this browser lose their expired batches, and keys
- *  left with none are removed (so nothing outlives its 48 hours just because that account never
- *  signs in again). Each account under its `kova-local` lock. Without Web Locks no account data is
+ *  left with none are removed. Expired held edits are so removed the next time Kova is opened on
+ *  this browser, whether or not that account signs in again (not at the 48-hour mark itself). Each account under its `kova-local` lock. Without Web Locks no account data is
  *  kept on disk, so any held keys there are leftovers and are removed. A failed write leaves the
  *  keys as they were (the next start tries again). */
 export async function sweepHeld(now = Date.now()): Promise<void> {

@@ -172,6 +172,26 @@ describe('importing places saved while signed out', () => {
     expect(ids(loadLocal(null))).toEqual(['mine', 'theirs', 'new'])
     expect(snap.updatedAt).toBe('2026-11-02T00:00:00.001Z') // never older than what it replaced
   })
+  it('with storage blocked or full, signed-out edits carry on in memory: a second save never wipes the first', async () => {
+    const real = localStorage
+    expect(loadLocal(null).favorites).toEqual([]) // read while storage works: nothing signed-out yet
+    const blocked = () => { throw new DOMException('blocked', 'SecurityError') }
+    vi.stubGlobal('localStorage', { ...real, getItem: blocked, setItem: blocked, removeItem: blocked })
+    await editGuest(addFav('A', 40))
+    const snap = await editGuest(addFav('B', 41))
+    expect(ids(snap)).toEqual(['A', 'B'])
+    expect(ids(loadLocal(null))).toEqual(['A', 'B'])
+    // Full (reads work, writes throw): storage still holds the older copy, the tab keeps the newer one.
+    vi.stubGlobal('localStorage', { ...real, setItem: () => { throw new DOMException('quota', 'QuotaExceededError') } })
+    expect(ids(await editGuest(addFav('C', 42)))).toEqual(['A', 'B', 'C'])
+    expect(storage.has('kova.snapshot.v2.guest')).toBe(false)
+    // Storage working again: the next write stores the whole copy, and reads come from storage again.
+    vi.stubGlobal('localStorage', real)
+    expect(ids(await editGuest(addFav('D', 43)))).toEqual(['A', 'B', 'C', 'D'])
+    expect(ids(JSON.parse(storage.get('kova.snapshot.v2.guest')!))).toEqual(['A', 'B', 'C', 'D'])
+    storage.set('kova.snapshot.v2.guest', JSON.stringify(withFav('other-tab')))
+    expect(ids(loadLocal(null))).toEqual(['other-tab'])
+  })
   it('an import counts as landed only when the server copy holds every imported place', () => {
     const incoming = withFav('g', '2026-11-01T00:00:00Z', 45)
     expect(importLanded(copy(['a'], '2026-12-01T00:00:00.000Z', 1), incoming)).toBe(false)

@@ -79,6 +79,10 @@
     - **Dedicated bucket secret:** caller buckets and photo tickets are keyed with `GOOGLE_BUCKET_SECRET` (at least 32 characters), not the service-role key; Google routes refuse without it.
     - **One photo-ticket request at a time:** renewals that fire together (timer, coming online, a tab shown again) share one request instead of asking twice.
     - **Upgrade note:** places this browser kept in the old shared key (`kova.snapshot.v1`) from before this release are quarantined: no longer shown while signed out or signed in, only offered for removal, and dropped once a signed-in account's server copy holds all of them.
+  - **Review round 11 (Opus 8.7 on `76574af`):**
+    - **Signed-out edits survive blocked or full storage:** the signed-out copy is kept in memory as well, used whenever storage can't be read or the last write didn't reach it, so saving a second place no longer wipes the first (unit test with throwing storage).
+    - **Held-edit wording:** expired held edits are removed the next time Kova is opened on this browser (they are never offered after 48 hours); docs and comments now say so.
+    - **New migration `20261205160000_google_row_helpers_revoke.sql`:** revokes execute on `google_row` and `google_row_rank` from public, anon and authenticated, like the other bucket functions (SQL check added). Added to the production migration list.
   - **Before deploying:** see `docs/google-cost.md` → Rollout (migrations first, then the function, then the web and app builds; rotate the old keys).
 
 - **Lower Google cost.**
