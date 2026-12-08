@@ -230,23 +230,41 @@ const GUEST_LOCK = 'kova-guest'
  *  the last write didn't reach storage, memory is the copy (what storage holds is older). */
 let guestMem: Snapshot | null = null
 let guestMemAhead = false
+/** The raw stored value this tab's copy was last read from or written as: while this tab is ahead,
+ *  a different stored value means another tab saved meanwhile. */
+let guestBase: string | null = null
 function readGuest(): Snapshot | null {
-  if (guestMemAhead) return guestMem
+  let raw: string | null
   try {
-    guestMem = parse(localStorage.getItem(GUEST_KEY))
+    raw = localStorage.getItem(GUEST_KEY)
   } catch {
-    // Blocked storage: this tab's copy.
+    return guestMem // blocked storage: this tab's copy
   }
+  if (!guestMemAhead) {
+    guestBase = raw
+    guestMem = parse(raw)
+    return guestMem
+  }
+  if (raw === guestBase) return guestMem // nobody else wrote: this tab's newer copy stands
+  // Another tab saved while this tab's last edits couldn't be stored: take its copy and re-apply
+  // this tab's unsaved difference (by id) on top, instead of either side overwriting the other.
+  const stored = parse(raw) ?? emptySnapshot()
+  const mine = guestMem ?? emptySnapshot()
+  const updatedAt = new Date(Math.max(Date.parse(stored.updatedAt) + 1, Date.parse(mine.updatedAt))).toISOString()
+  guestMem = applyDiff(stored, diffEdits(parse(guestBase), mine), updatedAt)
+  guestBase = raw
   return guestMem
 }
 function writeGuest(snapshot: Snapshot | null): void {
   guestMem = snapshot
   try {
-    if (snapshot) localStorage.setItem(GUEST_KEY, JSON.stringify(snapshot))
+    const raw = snapshot ? JSON.stringify(snapshot) : null
+    if (raw) localStorage.setItem(GUEST_KEY, raw)
     else localStorage.removeItem(GUEST_KEY)
+    guestBase = raw
     guestMemAhead = false
   } catch {
-    guestMemAhead = true // kept in memory for this tab
+    guestMemAhead = true // kept in memory for this tab (guestBase stays what storage held)
   }
 }
 
@@ -674,7 +692,10 @@ export function holdPending(owner: string, now = Date.now()): void {
 }
 
 interface HeldBatch { heldAt: number; edits: Edits }
-const freshBatch = (b: HeldBatch | null, now: number): b is HeldBatch => !!b && now >= b.heldAt && now - b.heldAt <= HELD_FOR_MS
+/** A batch stamped up to this far after `now` still counts (another tab's clock read a moment
+ *  later); beyond it the stamp is invalid. */
+const HELD_SKEW_MS = 5 * 60_000
+const freshBatch = (b: HeldBatch | null, now: number): b is HeldBatch => !!b && b.heldAt <= now + HELD_SKEW_MS && now - b.heldAt <= HELD_FOR_MS
 function asBatch(v: unknown): HeldBatch | null {
   const x = v as { heldAt?: unknown; edits?: unknown } | null
   const edits = asEdits(x?.edits)
@@ -792,7 +813,7 @@ export function discardHeld(owner: string, offer: HeldOffer, now?: number): Prom
  *  this browser, whether or not that account signs in again (not at the 48-hour mark itself). Each account under its `kova-local` lock. Without Web Locks no account data is
  *  kept on disk, so any held keys there are leftovers and are removed. A failed write leaves the
  *  keys as they were (the next start tries again). */
-export async function sweepHeld(now = Date.now()): Promise<void> {
+export async function sweepHeld(now?: number): Promise<void> {
   const keys: string[] = []
   try {
     for (let i = 0; i < localStorage.length; i++) {
@@ -807,8 +828,10 @@ export async function sweepHeld(now = Date.now()): Promise<void> {
     return
   }
   const owners = new Set(keys.map((k) => k.replace(/^kova\.held\.v[23]\.user\./, '')))
-  await Promise.all([...owners].map((owner) => locked(`kova-local:${owner}`, () => pruneHeld(owner, now)).catch(() => {})))
+  await Promise.all([...owners].map((owner) => locked(`kova-local:${owner}`, () => pruneHeld(owner, now ?? Date.now())).catch(() => {})))
 }
+/** Under the account's lock, with the time read once that lock is held (a batch another tab held
+ *  while the sweep waited is fresh, not from the future). */
 function pruneHeld(owner: string, now: number): void {
   const read = readHeld(owner)
   const fresh = heldBatches(now, read)

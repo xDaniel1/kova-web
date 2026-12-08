@@ -489,7 +489,11 @@ export function createHandler({ config, store, fetch: fetchImpl, verifyUser }: D
         const refused = await minute(`user:${userHash}`, config.limits.perUserPerMinute)
         if (refused) return refused
       }
-      const refused = userHash
+      // Until GOOGLE_IP_HEADER is pinned the caller picks its own network bucket (forged forwarding
+      // headers), so no per-network row is written for it: billed calls are refused then anyway
+      // (requirePin), and what is left (validation, cached replies) writes nothing caller-chosen.
+      const unpinned = config.requirePinnedIp && !config.ipHeader
+      const refused = unpinned ? null : userHash
         ? await minute(`ipu:${ipHash}`, config.limits.signedInIpPerMinute)
         : await minute(`ip:${ipHash}`, config.limits.perIpPerMinute)
       if (refused) return refused

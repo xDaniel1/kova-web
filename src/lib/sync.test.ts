@@ -192,6 +192,25 @@ describe('importing places saved while signed out', () => {
     storage.set('kova.snapshot.v2.guest', JSON.stringify(withFav('other-tab')))
     expect(ids(loadLocal(null))).toEqual(['other-tab'])
   })
+  it('two signed-out tabs: edits this tab couldn’t store are merged by id onto another tab’s newer copy', async () => {
+    const real = localStorage
+    await saveGuest({ ...withFav('A', '2026-11-01T00:00:00.000Z', 40), favorites: [fav('A', 40), fav('gone', 44)] })
+    expect(ids(loadLocal(null))).toEqual(['A', 'gone']) // this tab's read
+    // Storage full for this tab: it saves B and removes "gone", in memory only.
+    vi.stubGlobal('localStorage', { ...real, setItem: () => { throw new DOMException('quota', 'QuotaExceededError') } })
+    await editGuest(addFav('B', 41))
+    await editGuest(dropFav('gone'))
+    // Meanwhile the other tab (whose writes work) saves C onto what it read.
+    storage.set('kova.snapshot.v2.guest', JSON.stringify({ favorites: [fav('A', 40), fav('gone', 44), fav('C', 42)], recents: [], updatedAt: '2026-11-03T00:00:00.000Z' }))
+    // This tab's next read takes the other tab's copy and re-applies its own unsaved changes.
+    expect(ids(loadLocal(null))).toEqual(['A', 'C', 'B'])
+    // Storage works again: the next edit stores everything, neither tab's places lost.
+    vi.stubGlobal('localStorage', real)
+    const snap = await editGuest(addFav('D', 43))
+    expect(ids(snap)).toEqual(['A', 'C', 'B', 'D'])
+    expect(ids(JSON.parse(storage.get('kova.snapshot.v2.guest')!))).toEqual(['A', 'C', 'B', 'D'])
+    expect(Date.parse(snap.updatedAt)).toBeGreaterThan(Date.parse('2026-11-03T00:00:00.000Z'))
+  })
   it('an import counts as landed only when the server copy holds every imported place', () => {
     const incoming = withFav('g', '2026-11-01T00:00:00Z', 45)
     expect(importLanded(copy(['a'], '2026-12-01T00:00:00.000Z', 1), incoming)).toBe(false)
@@ -668,6 +687,33 @@ describe('a session that ended without the user asking', () => {
     expect(storage.has('kova.held.v2.user.gone2')).toBe(false)
     expect(JSON.parse(storage.get('kova.held.v3.user.mixed')!).batches.map((x: { heldAt: number }) => x.heldAt)).toEqual([HELD_FOR_MS])
     expect(storage.get('kova.held.v3.user.fresh')).toBe(keep) // untouched
+  })
+  it('the sweep reads the time once the lock is its own: a batch another tab held meanwhile survives', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      const t0 = Date.now()
+      const edits = { addOnly: true, favorites: { set: [fav('x', 40)], removed: [] }, recents: { set: [], removed: [] } }
+      storage.set('kova.held.v3.user.race', JSON.stringify({ v: 4, batches: [{ heldAt: t0, edits }] }))
+      let release!: () => void
+      const busy = locked('kova-local:race', () => new Promise<void>((r) => { release = r }))
+      const sweep = sweepHeld()
+      // Another tab, holding the lock, holds a new batch ten minutes later (well past the skew allowance).
+      vi.setSystemTime(t0 + 10 * 60_000)
+      await editLocal('race2', addFav('y', 41)) // unrelated account
+      storage.set('kova.held.v3.user.race', JSON.stringify({ v: 4, batches: [{ heldAt: t0, edits }, { heldAt: t0 + 10 * 60_000, edits }] }))
+      release()
+      await Promise.all([busy, sweep])
+      expect(JSON.parse(storage.get('kova.held.v3.user.race')!).batches).toHaveLength(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+  it('a batch stamped a little ahead (another tab’s clock) is fresh; far ahead, it is invalid', () => {
+    const edits = { addOnly: true, favorites: { set: [fav('x', 40)], removed: [] }, recents: { set: [], removed: [] } }
+    storage.set('kova.held.v3.user.skew', JSON.stringify({ v: 4, batches: [{ heldAt: 10_000 + 60_000, edits }] }))
+    expect(heldPending('skew', 10_000)).not.toBeNull()
+    storage.set('kova.held.v3.user.skew', JSON.stringify({ v: 4, batches: [{ heldAt: 10_000 + 6 * 60_000, edits }] }))
+    expect(heldPending('skew', 10_000)).toBeNull()
   })
   it('the sweep waits for the account’s lock', async () => {
     storage.set('kova.held.v3.user.busy', JSON.stringify({ v: 4, batches: [{ heldAt: 1_000, edits: { addOnly: true, favorites: { set: [], removed: [] }, recents: { set: [], removed: [] } } }] }))

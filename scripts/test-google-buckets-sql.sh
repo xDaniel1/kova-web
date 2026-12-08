@@ -162,6 +162,9 @@ insert into public.client_errors (app, message, user_id) values ('legacy-app', r
 SQL
 P -f "$ERRORS" >/dev/null
 P -f "$ERRORS" >/dev/null 2>&1 || fail "client_errors migration is not re-runnable"
+COUNTED="$ROOT/supabase/migrations/20261205170000_client_errors_count_accepted.sql"
+P -f "$COUNTED" >/dev/null
+P -f "$COUNTED" >/dev/null 2>&1 || fail "client_errors count-accepted migration is not re-runnable"
 echo "ok - client_errors migration applies over old rows, twice"
 AS() { echo "set role $1; select set_config('request.jwt.claim.sub', '$2', false);"; }
 ins() { P -c "$(AS "$1" "$2") insert into public.client_errors ($3) values ($4);" >/dev/null 2>&1; }
@@ -185,10 +188,15 @@ echo "ok - other ids, unknown apps, oversize text, extra columns and reads are r
 # Ingestion quota. Away from a minute boundary, so the per-minute counts stay in one minute.
 [ "$(date -u +%S | sed 's/^0//')" -lt 45 ] || sleep 16
 U3=33333333-3333-3333-3333-333333333333; P -c "insert into auth.users values ('$U3');"
+CDAY() { P -c "select coalesce((select count from google_counters where bucket like 'cerr:day:%'), 0);"; }
+CMIN() { P -c "select coalesce((select count from google_counters where bucket like 'cerr:min:%'), 0);"; }
+DAY0="$(CDAY)"; MIN0="$(CMIN)"
 P -c "$(AS authenticated $U3) do \$\$ begin for i in 1..25 loop insert into public.client_errors (app, message, user_id) values ('web', 'loop', '$U3'); end loop; end \$\$;" >/dev/null
 check "a signed-in user's reports stop at 20 a minute (the rest are dropped, not errors)" "$(P -c "select count(*) from public.client_errors where user_id = '$U3';")" "20"
+check "  ...and only the 20 accepted count toward the shared minute and day quotas" "$(( $(CMIN) - MIN0 )),$(( $(CDAY) - DAY0 )),$(P -c "select count from google_counters where bucket like 'cerr:user:$U3:%';")" "20,20,20"
 P -c "$(AS anon '') do \$\$ begin for i in 1..150 loop insert into public.client_errors (app, message) values ('web', 'flood'); end loop; end \$\$;" >/dev/null
 check "everyone together stops at 120 reports a minute" "$(P -c "select count(*) <= 120 and count(*) >= 90 from public.client_errors where message in ('flood', 'loop', 'boom');")" "t"
+check "  ...and the day quota counts only the accepted ones" "$(( $(CDAY) - DAY0 ))" "$(( $(CMIN) - MIN0 ))"
 P -c "update google_counters set count = 20000 where bucket like 'cerr:day:%';"
 P -c "delete from google_counters where bucket like 'cerr:min:%';"
 P -c "$(AS anon '') insert into public.client_errors (app, message) values ('web', 'after the daily cap');" >/dev/null

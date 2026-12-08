@@ -239,6 +239,19 @@ describe('place lookup', () => {
     expect(error.mock.calls.filter(([m]) => String(m).includes('GOOGLE_IP_HEADER is not set'))).toHaveLength(1)
   })
 
+  it('unpinned, a forged forwarding header writes no per-network minute row (the caller would pick it)', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const store = new MemoryStore()
+    const handle = createHandler({ config: { ...config(), requirePinnedIp: true, ipHeader: undefined }, store, fetch: standardGoogle().f })
+    for (const ip of ['192.0.2.1', '192.0.2.2', '192.0.2.3']) expect((await handle(search('x', { 'x-real-ip': ip }))).status).toBe(503)
+    expect([...store.minute.keys()].filter((k) => /^(ip|ipu):/.test(k))).toEqual([])
+    // Pinned, the same request is counted on its network.
+    const pinned = new MemoryStore()
+    await createHandler({ config: { ...config(), requirePinnedIp: true, ipHeader: 'x-real-ip' }, store: pinned, fetch: standardGoogle().f })(search('x', { 'x-real-ip': '192.0.2.1' }))
+    expect([...pinned.minute.keys()].filter((k) => k.startsWith('ip:'))).toHaveLength(1)
+  })
+
   it('a search is refused (429) once a Details call wouldn’t fit, before reaching Google', async () => {
     const store = new MemoryStore()
     const g = standardGoogle()

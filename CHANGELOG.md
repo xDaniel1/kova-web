@@ -83,6 +83,11 @@
     - **Signed-out edits survive blocked or full storage:** the signed-out copy is kept in memory as well, used whenever storage can't be read or the last write didn't reach it, so saving a second place no longer wipes the first (unit test with throwing storage).
     - **Held-edit wording:** expired held edits are removed the next time Kova is opened on this browser (they are never offered after 48 hours); docs and comments now say so.
     - **New migration `20261205160000_google_row_helpers_revoke.sql`:** revokes execute on `google_row` and `google_row_rank` from public, anon and authenticated, like the other bucket functions (SQL check added). Added to the production migration list.
+  - **Review round 12 (Sol 8.3 / Opus 9.0 on `84340b6`):**
+    - **The held-edits sweep keeps fresh batches:** it reads the time only once it holds the account's lock, so a batch another tab held while it waited survives; a stamp up to 5 minutes ahead counts as fresh (tests for both).
+    - **Dropped error reports no longer use up the shared quota:** new migration `20261205170000_client_errors_count_accepted.sql` gives back counters taken for a report that is then dropped, so only accepted reports count toward the per-minute and daily totals (SQL checks). A new migration rather than an edit, so it is correct whether or not `20261205130000` is already applied.
+    - **Unpinned proxy writes no caller-chosen rows:** until `GOOGLE_IP_HEADER` is set, the per-network minute counters aren't written (billed calls are refused then anyway); the rollout probe still works (test).
+    - **Two signed-out tabs with storage full:** a tab whose edits are only in memory takes another tab's newer stored copy and re-applies its own unsaved changes by id instead of overwriting it (two-tab test).
   - **Before deploying:** see `docs/google-cost.md` → Rollout (migrations first, then the function, then the web and app builds; rotate the old keys).
 
 - **Lower Google cost.**

@@ -72,9 +72,13 @@ Disabled speed limits hide signs and the viewport control, abort overlay work an
   once a sync returns a clean server copy holding all of them.
 - Held edits are never offered after their 48 hours. Expired ones are removed from disk the next time
   Kova is opened on this browser (a sweep at every page start, for every account on the browser, each
-  under its account lock), whether or not that account signs in again.
+  under its account lock, reading the time only once that lock is held, so a batch another tab holds
+  meanwhile is kept), whether or not that account signs in again. A batch stamped up to 5 minutes
+  ahead still counts; further ahead it is invalid.
 - The signed-out copy survives blocked or full storage within the tab: edits carry on in memory (and
-  are lost when the tab closes) instead of one edit replacing another.
+  are lost when the tab closes) instead of one edit replacing another. If another signed-out tab
+  saves while this tab's edits are only in memory, this tab takes that copy and re-applies its own
+  unsaved changes by id, so neither tab's places are lost.
 - **Browsers without Web Locks** (older than Safari 15.4, Chrome 69, Firefox 96) never store a signed-in
   account's places in localStorage: they live only in that tab's memory. There are no held edits and no
   cross-tab offer; edits not yet sent when the tab closes are lost, and the app says so once when the
