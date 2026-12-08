@@ -26,7 +26,19 @@ export interface Snapshot {
  *  before versions; it is fetched again before writing). */
 export interface ServerCopy extends Snapshot { version: number | null }
 
-export interface SyncRecord { v: 3; rev: number; local: Snapshot; base: ServerCopy | null; dirty: boolean }
+export interface SyncRecord {
+  v: 3; rev: number; local: Snapshot; base: ServerCopy | null; dirty: boolean
+  /** What this browser pushed and saw land, for up to 7 days (see journalCheck). */
+  journal?: Journal
+  /** Ids of unsent entries that may only add (restored from a held batch that had no base). */
+  addOnly?: IdLists
+}
+export interface IdLists { favorites: string[]; recents: string[] }
+/** One change this browser pushed and saw land as server `version` (`item` null: a deletion). */
+export interface JournalEntry<T> { id: string; item: T | null; at: number; version: number }
+export interface Journal { favorites: JournalEntry<FavoritePlace>[]; recents: JournalEntry<RecentSearch>[] }
+/** How long a pushed change is watched for (a bridge until the after-mobile enforcement). */
+export const JOURNAL_MS = 7 * 24 * 3_600_000
 
 /** Whose copy: a Supabase user id, or null for signed out. */
 export type Owner = string | null
@@ -302,7 +314,22 @@ function parseRecord(raw: Record<string, unknown> | null): SyncRecord | null {
   if (!raw || raw.v !== 3 || typeof raw.rev !== 'number' || typeof raw.dirty !== 'boolean') return null
   const local = asSnapshot(raw.local)
   if (!local) return null
-  return { v: 3, rev: raw.rev, local, base: asServerCopy(raw.base), dirty: raw.dirty }
+  const rec: SyncRecord = { v: 3, rev: raw.rev, local, base: asServerCopy(raw.base), dirty: raw.dirty }
+  const journal = asJournal(raw.journal)
+  if (journal) rec.journal = journal
+  const addOnly = asIdLists(raw.addOnly)
+  if (addOnly) rec.addOnly = addOnly
+  return rec
+}
+function asIdLists(v: unknown): IdLists | null {
+  const x = v as Partial<IdLists> | null
+  const ok = (l: unknown) => Array.isArray(l) && l.every((id) => typeof id === 'string')
+  return x && ok(x.favorites) && ok(x.recents) ? { favorites: x.favorites!, recents: x.recents! } : null
+}
+function asJournal(v: unknown): Journal | null {
+  const x = v as Partial<Journal> | null
+  const ok = (l: unknown) => Array.isArray(l) && l.every((e) => !!e && typeof e.id === 'string' && typeof e.at === 'number' && typeof e.version === 'number' && (e.item === null || (typeof e.item === 'object' && e.item.id === e.id)))
+  return x && ok(x.favorites) && ok(x.recents) ? x as Journal : null
 }
 
 /** The copy an earlier build kept under several keys, as one record. A change it hadn't sent is
@@ -392,7 +419,15 @@ const after = (iso: string | undefined) => (iso ? Date.parse(iso) + 1 : 0)
 export function editLocal(id: string, update: (s: Snapshot) => Partial<Snapshot>, now = syncNow(), session?: string): Promise<SyncRecord> {
   return updateRecord(id, (rec) => {
     const updatedAt = new Date(Math.max(now, after(rec.local.updatedAt), after(rec.base?.updatedAt))).toISOString()
-    return { ...rec, rev: rec.rev + 1, dirty: true, local: { ...rec.local, ...update(rec.local), updatedAt } }
+    const local = { ...rec.local, ...update(rec.local), updatedAt }
+    const next: SyncRecord = { ...rec, rev: rec.rev + 1, dirty: true, local }
+    // An entry the user changes or removes here is their own edit now, no longer add-only.
+    if (rec.addOnly) {
+      const keep = <T extends { id: string }>(ids: string[], before: T[], after: T[]) =>
+        ids.filter((i) => { const b = before.find((x) => x.id === i); const a = after.find((x) => x.id === i); return !!a && !!b && sameEntry(b, a) })
+      next.addOnly = { favorites: keep(rec.addOnly.favorites, rec.local.favorites, local.favorites), recents: keep(rec.addOnly.recents, rec.local.recents, local.recents) }
+    }
+    return next
   }, session)
 }
 
@@ -403,10 +438,67 @@ const sameContent = (a: Snapshot, b: Snapshot) =>
  *  the server copy; unsent edits are applied to it (rebasePending) and stay unsent. */
 export function reconcileRecord(rec: SyncRecord, remote: ServerCopy | null, now = syncNow()): SyncRecord {
   if (!remote) return { ...rec, base: null, dirty: rec.dirty || hasContent(rec.local) }
-  if (!rec.dirty) return { ...rec, rev: rec.rev + 1, local: remote, base: remote }
-  const local = rebasePending(rec.base, rec.local, remote, new Date(now).toISOString())
+  // What this browser pushed that a newer server copy lost (an older app's whole-copy save) is
+  // applied again, under this browser's unsent edits, and sent again.
+  const { journal, restore } = journalCheck(rec.journal, remote, Date.now())
+  const target = restore ? applyDiff(remote, restore, remote.updatedAt) : remote
+  const withJournal = (r: SyncRecord): SyncRecord => {
+    const next = { ...r }
+    if (journal) next.journal = journal
+    else delete next.journal
+    if (!next.dirty) delete next.addOnly // nothing unsent: nothing add-only
+    return next
+  }
+  const stamp = new Date(Math.max(now, after(remote.updatedAt))).toISOString()
+  if (!rec.dirty) {
+    const dirty = !sameContent(target, remote)
+    return withJournal({ ...rec, rev: rec.rev + 1, local: dirty ? { ...target, updatedAt: stamp } : remote, base: remote, dirty })
+  }
+  const local = rebasePending(rec.base, rec.local, target, new Date(now).toISOString(), rec.addOnly)
   const dirty = !sameContent(local, remote)
-  return { ...rec, rev: rec.rev + 1, local: dirty ? local : remote, base: remote, dirty }
+  return withJournal({ ...rec, rev: rec.rev + 1, local: dirty ? local : remote, base: remote, dirty })
+}
+
+/** The journal against a fetched server copy. Only a copy newer than an entry's own push says
+ *  anything about it: an entry whose item is there as pushed (or still absent, for a deletion) is
+ *  done; an item changed there was edited later by someone else, and theirs stands; an item missing
+ *  (or a deleted one back) was lost to a write that never saw it, and is returned to restore.
+ *  Entries older than JOURNAL_MS go. */
+export function journalCheck(journal: Journal | undefined, remote: ServerCopy, now: number): { journal: Journal | null; restore: Edits | null } {
+  if (!journal) return { journal: null, restore: null }
+  const restore: Edits = { addOnly: false, favorites: { set: [], removed: [] }, recents: { set: [], removed: [] } }
+  const check = <T extends { id: string }>(entries: JournalEntry<T>[], there: T[], out: ListEdits<T>) => entries.filter((e) => {
+    if (now - e.at > JOURNAL_MS) return false
+    if (remote.version === null || remote.version <= e.version) return true // not newer: nothing to learn
+    const found = there.find((x) => x.id === e.id)
+    if (e.item) {
+      if (found) return false // there as pushed, or edited later by someone else: done either way
+      out.set.push(e.item)
+      return true
+    }
+    if (!found) return false // still deleted
+    out.removed.push(e.id)
+    return true
+  })
+  const next: Journal = {
+    favorites: check(journal.favorites, remote.favorites, restore.favorites),
+    recents: check(journal.recents, remote.recents, restore.recents),
+  }
+  const any = restore.favorites.set.length + restore.favorites.removed.length + restore.recents.set.length + restore.recents.removed.length > 0
+  return { journal: next.favorites.length + next.recents.length ? next : null, restore: any ? restore : null }
+}
+
+/** `journal` with what one push changed (`edits`, relative to the copy it replaced) recorded as
+ *  landed in `version`; a later entry for an id replaces the earlier one. */
+export function journalPush(journal: Journal | undefined, edits: Edits, version: number, now: number): Journal | null {
+  const put = <T extends { id: string }>(entries: JournalEntry<T>[], list: ListEdits<T>) => {
+    const changed = new Map<string, JournalEntry<T>>()
+    for (const item of list.set) changed.set(item.id, { id: item.id, item, at: now, version })
+    for (const id of list.removed) changed.set(id, { id, item: null, at: now, version })
+    return [...entries.filter((e) => !changed.has(e.id) && now - e.at <= JOURNAL_MS), ...changed.values()]
+  }
+  const next = { favorites: put(journal?.favorites ?? [], edits.favorites), recents: put(journal?.recents ?? [], edits.recents) }
+  return next.favorites.length + next.recents.length ? next : null
 }
 
 /** The database refused a time more than 5 minutes ahead of its clock (23514). */
@@ -457,13 +549,21 @@ export function syncAccount(id: string, deps: SyncDeps, { fetchFirst = false } =
       if (!rec.dirty) return rec
       const sent = rec.local
       const sentRev = rec.rev
+      const sentEdits = diffEdits(rec.base, sent)
       try {
         const landed = await deps.push(id, sent, rec.base?.version ?? null)
         rec = await updateRecord(id, (r) => {
           const base: ServerCopy = { ...sent, updatedAt: landed.updatedAt, version: landed.version }
-          return r.rev === sentRev
+          // What this push changed is watched for a while (journalCheck), in case an older app's
+          // whole-copy save drops it.
+          const journal = journalPush(r.journal, sentEdits, landed.version, Date.now())
+          const next: SyncRecord = r.rev === sentRev
             ? { ...r, base, dirty: false, local: { ...r.local, updatedAt: landed.updatedAt } }
             : { ...r, base } // edited meanwhile: those edits stay unsent, now against what landed
+          if (journal) next.journal = journal
+          else delete next.journal
+          if (!next.dirty) delete next.addOnly // landed: nothing unsent is add-only any more
+          return next
         }, deps.session)
         if (!rec.dirty) return rec
       } catch (error) {
@@ -617,11 +717,17 @@ export function applyDiff(target: Snapshot, edits: Edits, updatedAt: string): Sn
 /** Apply only the unsent edits (local relative to base) to a newer server copy, preserving other
  *  devices' edits. With no base, nothing on the server is changed or removed: places it lacks are
  *  added. Stamped after the server copy, so the write is newer than it. */
-export function rebasePending(base: Snapshot | null, local: Snapshot, remote: Snapshot, now: string): Snapshot {
+export function rebasePending(base: Snapshot | null, local: Snapshot, remote: Snapshot, now: string, addOnly?: IdLists): Snapshot {
   const updatedAt = new Date(Math.max(Date.parse(now), Date.parse(local.updatedAt), Date.parse(remote.updatedAt) + 1)).toISOString()
   // Nobody else wrote since our last reconcile: the local copy goes as it is (order included).
   if (base && 'version' in base && 'version' in remote && base.version !== null && base.version === remote.version) return { favorites: local.favorites, recents: local.recents, updatedAt }
-  return applyDiff(remote, diffEdits(base, local), updatedAt)
+  return applyDiff(remote, withAddOnly(diffEdits(base, local), addOnly), updatedAt)
+}
+/** `edits` with the record's add-only ids marked on its entries. */
+function withAddOnly(edits: Edits, ids?: IdLists): Edits {
+  if (!ids) return edits
+  const mark = <T extends { id: string }>(l: ListEdits<T>, only: string[]) => ({ ...l, addOnly: [...new Set([...(l.addOnly ?? []), ...l.set.filter((x) => only.includes(x.id)).map((x) => x.id)])] })
+  return { ...edits, favorites: mark(edits.favorites, ids.favorites), recents: mark(edits.recents, ids.recents) }
 }
 
 export class SyncConflict extends Error {}
@@ -692,7 +798,7 @@ export function holdPending(owner: string, now = Date.now()): void {
   if (!persistAccounts()) return
   const rec = loadRecord(owner)
   if (!rec.dirty) return
-  const held = { v: 4, batches: [...heldBatches(now, readHeld(owner)), { heldAt: now, edits: diffEdits(rec.base, rec.local) }] }
+  const held = { v: 4, batches: [...heldBatches(now, readHeld(owner)), { heldAt: now, edits: withAddOnly(diffEdits(rec.base, rec.local), rec.addOnly) }] }
   try {
     acctWrite(heldKey(owner), held)
   } catch (e) {
@@ -813,7 +919,16 @@ export function restoreHeld(owner: string, offer: HeldOffer, session?: string, n
     const r = loadRecord(owner)
     const updatedAt = new Date(Math.max(syncNow(), after(r.local.updatedAt), after(r.base?.updatedAt))).toISOString()
     const local = applyDiff(r.local, offer.edits, updatedAt)
-    const next = sameContent(local, r.local) ? r : { ...r, rev: r.rev + 1, dirty: true, local }
+    let next: SyncRecord = sameContent(local, r.local) ? r : { ...r, rev: r.rev + 1, dirty: true, local }
+    // Entries restored from a batch that had no base stay add-only while unsent, so a rebase onto a
+    // newer server copy (a conflict) still never replaces the server's entry or duplicates a spot.
+    const only = <T extends { id: string }>(l: ListEdits<T>, all: T[]) =>
+      l.set.filter((x) => (offer.edits.addOnly || l.addOnly?.includes(x.id)) && all.some((y) => y.id === x.id && sameEntry(y, x))).map((x) => x.id)
+    const fav = only(offer.edits.favorites, local.favorites)
+    const rec = only(offer.edits.recents, local.recents)
+    if (next !== r && fav.length + rec.length) {
+      next = { ...next, addOnly: { favorites: [...new Set([...(r.addOnly?.favorites ?? []), ...fav])], recents: [...new Set([...(r.addOnly?.recents ?? []), ...rec])] } }
+    }
     if (next !== r || !acctGet(recordKey(owner))) {
       acctWrite(recordKey(owner), next)
       for (const key of Object.values(v2)) acctRemove(key(owner))

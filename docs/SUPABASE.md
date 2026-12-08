@@ -85,6 +85,19 @@ Disabled speed limits hide signs and the viewport control, abort overlay work an
 - Held edits from several expired sessions are combined per entry: entries from a session that had no
   server copy yet may only add (never replacing the account's entry with that id, nor duplicating one
   at the same spot), whatever the other sessions' edits were.
+- **Recently-pushed journal (a bridge until `after-mobile` enforcement):** while today's phone apps
+  still save the whole copy unconditionally, one of their saves can drop a place the web just pushed,
+  or bring back one it deleted. So for 7 days the record also keeps what each push changed (`journal`:
+  places added or edited, and deletions, with the version they landed in). When a fetched server copy
+  is newer than that version and is missing such a place (or has a deleted one back), the web applies
+  it again as unsent and pushes it again. An entry ends once a newer server copy has it as expected, or
+  has it with other content (someone edited it later, and that stands), or after 7 days. The journal is
+  part of the account's record: memory-only without Web Locks, removed at sign-out, never held with
+  the 48-hour held edits, never shared between accounts. Once `supabase/after-mobile` is applied (old
+  apps' stale saves are refused), it is no longer needed.
+- Entries restored from held edits that had no server copy stay add-only while unsent (`addOnly` in
+  the record), so a conflict rebase still never replaces the account's entry with that id or
+  duplicates a place at the same spot. Editing such an entry makes it an ordinary edit.
 - **Browsers without Web Locks** (older than Safari 15.4, Chrome 69, Firefox 96) never store a signed-in
   account's places in localStorage: they live only in that tab's memory. There are no held edits and no
   cross-tab offer; edits not yet sent when the tab closes are lost, and the app says so once when the

@@ -198,9 +198,9 @@ check "  ...and only the 20 accepted count toward the shared minute and day quot
 P -c "$(AS anon '') do \$\$ begin for i in 1..150 loop insert into public.client_errors (app, message) values ('web', 'flood'); end loop; end \$\$;" >/dev/null
 check "everyone together stops at 120 reports a minute" "$(P -c "select (select max(count) from google_counters where bucket like 'cerr:min:%') = 120 and (select count(*) from public.client_errors where message = 'flood') between 1 and 120;")" "t"
 check "  ...and the day quota counts only the accepted ones" "$(( $(CDAY) - DAY0 ))" "$(( $(CMIN) - MIN0 ))"
-P -c "update google_counters set count = 20000 where bucket like 'cerr:day:%';"
-P -c "delete from google_counters where bucket like 'cerr:min:%';"
-P -c "$(AS anon '') insert into public.client_errors (app, message) values ('web', 'after the daily cap');" >/dev/null
+# Fill and insert in ONE transaction: now() (and so the day the trigger counts in) is the same for
+# both, so a run across UTC midnight can't put the report in a fresh day's row.
+P -c "begin; insert into google_counters (bucket, count, expires_at) values ('cerr:day:' || to_char(now() at time zone 'utc', 'YYYYMMDD'), 20000, now() + interval '2 days') on conflict (bucket) do update set count = 20000; delete from google_counters where bucket like 'cerr:min:%'; $(AS anon '') insert into public.client_errors (app, message) values ('web', 'after the daily cap'); commit;" >/dev/null
 check "  ...and 20,000 a day" "$(P -c "select count(*) from public.client_errors where message = 'after the daily cap';")" "0"
 check "callers can't run the quota function or read its counters" "$(P -c "select has_function_privilege('anon', 'public.client_errors_quota()', 'execute')::text;")" "false"
 # ── sync_snapshots: newest write wins ─────────────────────────────────────────────────────────

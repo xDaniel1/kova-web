@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   LEGACY_KEY, QUARANTINE_KEY, claimLegacy, clearImportable, commitTo, discardQuarantine, forgetUser, importable, loadLocal, loadRecord, editLocal, saveGuest,
-  localKey, mergeImport, pushRemote, quarantined, rebasePending, SyncConflict, ClockAhead, SyncPaused, syncAccount, holdPending, heldPending, clearHeld, restoreHeld, sweepHeld, editGuest, importLanded,
+  localKey, mergeImport, pushRemote, quarantined, rebasePending, SyncConflict, ClockAhead, SyncPaused, syncAccount, holdPending, heldPending, clearHeld, restoreHeld, sweepHeld, editGuest, importLanded, journalCheck, JOURNAL_MS,
   markUserSignOut, userSignedOut, sessionTag, resetClockSkew, setSessionCheck, endAccount, locked, heldOffer, HeldChanged, discardHeld, StorageFailed, syncNow, HELD_FOR_MS, verifyQuarantine, visibleSnapshot, type ServerCopy, type Snapshot, type SyncDeps,
 } from './sync'
 import { supabase, tidiedAuthURL } from './supabase'
@@ -325,6 +325,77 @@ function fakeServer(initial: ServerCopy | null) {
     refuseWith(...errors: Error[]) { refuse = errors },
   }
 }
+
+describe('the recently-pushed journal (until the after-mobile enforcement)', () => {
+  beforeEach(() => resetClockSkew())
+  const phoneSaves = (server: ReturnType<typeof fakeServer>, favs: ReturnType<typeof fav>[]) => {
+    // An older app's unconditional whole-copy upsert: the database moves the version on.
+    server.row = { favorites: favs, recents: [], updatedAt: new Date().toISOString(), version: server.row!.version! + 1 }
+  }
+  it('a place the web pushed that an older app’s save dropped is added again and re-sent', async () => {
+    const server = fakeServer(copy(['a'], '2026-12-01T00:00:00.000Z', 1))
+    await syncAccount('j', server.deps, { fetchFirst: true })
+    await editLocal('j', addFav('w', 45))
+    await syncAccount('j', server.deps)
+    expect(ids(server.row!)).toEqual(['a', 'w'])
+    expect(loadRecord('j').journal!.favorites.map((e) => e.id)).toEqual(['w'])
+    phoneSaves(server, [fav('a', 40), fav('phone', 46)]) // never saw 'w'
+    const rec = await syncAccount('j', server.deps, { fetchFirst: true })
+    expect(ids(server.row!).sort()).toEqual(['a', 'phone', 'w'])
+    expect(rec.dirty).toBe(false)
+    // A newer copy that holds it as pushed (the phone has now seen it) ends the watch.
+    phoneSaves(server, server.row!.favorites)
+    await syncAccount('j', server.deps, { fetchFirst: true })
+    expect(loadRecord('j').journal).toBeUndefined()
+  })
+  it('a place the web deleted that an older app’s save brought back is deleted again', async () => {
+    const server = fakeServer(copy(['a', 'b'], '2026-12-01T00:00:00.000Z', 1))
+    await syncAccount('j2', server.deps, { fetchFirst: true })
+    await editLocal('j2', dropFav('b'))
+    await syncAccount('j2', server.deps)
+    phoneSaves(server, [fav('a', 40), fav('b', 41)])
+    await syncAccount('j2', server.deps, { fetchFirst: true })
+    expect(ids(server.row!)).toEqual(['a'])
+  })
+  it('an entry changed later by someone else stands; a copy that isn’t newer says nothing; old entries expire', () => {
+    const item = fav('w', 45)
+    const journal = { favorites: [{ id: 'w', item, at: 1_000, version: 2 }], recents: [] }
+    const changed = { ...copy(['a'], '2026-12-02T00:00:00.000Z', 3), favorites: [fav('a', 40), { ...item, title: 'renamed on a phone' }] }
+    expect(journalCheck(journal, changed, 2_000)).toEqual({ journal: null, restore: null })
+    const same = { ...copy(['a'], '2026-12-02T00:00:00.000Z', 2) }
+    expect(journalCheck(journal, same, 2_000)).toEqual({ journal, restore: null })
+    expect(journalCheck(journal, { ...same, version: 5 }, 1_000 + JOURNAL_MS + 1)).toEqual({ journal: null, restore: null })
+  })
+  it('the journal is account data: in the account’s record only, gone at sign-out, memory-only without Web Locks', async () => {
+    const server = fakeServer(copy(['a'], '2026-12-01T00:00:00.000Z', 1))
+    await syncAccount('j3', server.deps, { fetchFirst: true })
+    await editLocal('j3', addFav('w', 45))
+    await syncAccount('j3', server.deps)
+    expect(JSON.parse(storage.get('kova.sync.v3.user.j3')!).journal.favorites).toHaveLength(1)
+    expect(loadRecord('other').journal).toBeUndefined()
+    await endAccount('j3', { hold: false })
+    expect([...storage.keys()].filter((k) => k.includes('j3'))).toEqual([])
+  })
+  it('restored add-only entries stay add-only through a conflict rebase', async () => {
+    const server = fakeServer(copy(['a'], '2026-12-01T00:00:00.000Z', 1))
+    await syncAccount('r', server.deps, { fetchFirst: true })
+    storage.set('kova.held.v3.user.r', JSON.stringify({ v: 4, batches: [{ heldAt: Date.now() - 1_000, edits: { addOnly: true, favorites: { set: [fav('n1', 47), fav('n2', 48)], removed: [] }, recents: { set: [], removed: [] } } }] }))
+    await restoreHeld('r', (await heldOffer('r'))!)
+    expect(loadRecord('r').addOnly!.favorites.sort()).toEqual(['n1', 'n2'])
+    // Before the push lands, another device writes 'n1' (its own version) and a place at n2's spot.
+    server.row = { ...server.row!, favorites: [fav('a', 40), { ...fav('n1', 47), title: 'device n1' }, { ...fav('other', 48) }], version: 2 }
+    const rec = await syncAccount('r', server.deps)
+    expect(server.row!.favorites.find((f) => f.id === 'n1')!.title).toBe('device n1') // not replaced
+    expect(ids(server.row!).sort()).toEqual(['a', 'n1', 'other']) // n2 skipped (same spot as 'other')
+    expect(rec.addOnly).toBeUndefined() // landed: nothing add-only left
+  })
+  it('an add-only entry the user then edits is theirs, and is sent as edited', async () => {
+    await editLocal('r2', addFav('x', 40))
+    storage.set('kova.sync.v3.user.r2', JSON.stringify({ ...JSON.parse(storage.get('kova.sync.v3.user.r2')!), addOnly: { favorites: ['x'], recents: [] } }))
+    await editLocal('r2', (s) => ({ favorites: s.favorites.map((f) => ({ ...f, title: 'renamed' })) }))
+    expect(loadRecord('r2').addOnly).toEqual({ favorites: [], recents: [] })
+  })
+})
 
 describe('syncing an account (syncAccount)', () => {
   beforeEach(() => resetClockSkew())
