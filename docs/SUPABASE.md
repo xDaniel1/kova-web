@@ -93,6 +93,11 @@ Disabled speed limits hide signs and the viewport control, abort overlay work an
   the web build ships together with the new iOS and Android builds (which follow the version
   contract), and `supabase/after-mobile/20261205150000_sync_snapshots_newest_wins.sql` is applied as
   soon as those builds are live. Keep that window short.
+- **Don't re-run Tower 0027 after `after-mobile`.** The after-mobile migration drops Tower's
+  `sync_snapshots_touch` clamp (it ran after newest-wins and moved accepted times). Tower 0027 is
+  rerunnable and recreates that trigger; if it is ever re-run, apply the after-mobile migration again
+  right after it. The web copes with the clamp (one conflict per write, then clean), but phones
+  would see needless conflicts.
 - Old data: places this browser kept in the old shared key (`kova.snapshot.v1`) from before this
   release are quarantined at the first load: never shown or imported, only offered for removal, and
   dropped once a signed-in account's server copy holds all of them.
