@@ -85,16 +85,17 @@ Disabled speed limits hide signs and the viewport control, abort overlay work an
 - Held edits from several expired sessions are combined per entry: entries from a session that had no
   server copy yet may only add (never replacing the account's entry with that id, nor duplicating one
   at the same spot), whatever the other sessions' edits were.
-- **Recently-pushed journal (a bridge until `after-mobile` enforcement):** while today's phone apps
-  still save the whole copy unconditionally, one of their saves can drop a place the web just pushed,
-  or bring back one it deleted. So for 7 days the record also keeps what each push changed (`journal`:
-  places added or edited, and deletions, with the version they landed in). When a fetched server copy
-  is newer than that version and is missing such a place (or has a deleted one back), the web applies
-  it again as unsent and pushes it again. An entry ends once a newer server copy has it as expected, or
-  has it with other content (someone edited it later, and that stands), or after 7 days. The journal is
-  part of the account's record: memory-only without Web Locks, removed at sign-out, never held with
-  the 48-hour held edits, never shared between accounts. Once `supabase/after-mobile` is applied (old
-  apps' stale saves are refused), it is no longer needed.
+- **Rollout limitation (until `after-mobile` is applied):** today's phone apps save the whole copy
+  unconditionally, and the versions-only migration refuses nothing. So until the after-mobile
+  enforcement is live, a phone save made from an older copy can overwrite what the web saved (a
+  place added on the web can disappear, one removed can come back). The client can't tell such a
+  save from an intentional edit on the phone, so this is handled by release order, not by the web:
+  the web build ships together with the new iOS and Android builds (which follow the version
+  contract), and `supabase/after-mobile/20261205150000_sync_snapshots_newest_wins.sql` is applied as
+  soon as those builds are live. Keep that window short.
+- Old data: places this browser kept in the old shared key (`kova.snapshot.v1`) from before this
+  release are quarantined at the first load: never shown or imported, only offered for removal, and
+  dropped once a signed-in account's server copy holds all of them.
 - Entries restored from held edits that had no server copy stay add-only while unsent (`addOnly` in
   the record), so a conflict rebase still never replaces the account's entry with that id or
   duplicates a place at the same spot. Editing such an entry makes it an ordinary edit.

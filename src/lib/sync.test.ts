@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   LEGACY_KEY, QUARANTINE_KEY, claimLegacy, clearImportable, commitTo, discardQuarantine, forgetUser, importable, loadLocal, loadRecord, editLocal, saveGuest,
-  localKey, mergeImport, pushRemote, quarantined, rebasePending, SyncConflict, ClockAhead, SyncPaused, syncAccount, holdPending, heldPending, clearHeld, restoreHeld, sweepHeld, editGuest, importLanded, journalCheck, JOURNAL_MS,
+  localKey, mergeImport, pushRemote, quarantined, rebasePending, SyncConflict, ClockAhead, SyncPaused, syncAccount, holdPending, heldPending, clearHeld, restoreHeld, sweepHeld, editGuest, importLanded,
   markUserSignOut, userSignedOut, sessionTag, resetClockSkew, setSessionCheck, endAccount, locked, heldOffer, HeldChanged, discardHeld, StorageFailed, syncNow, HELD_FOR_MS, verifyQuarantine, visibleSnapshot, type ServerCopy, type Snapshot, type SyncDeps,
 } from './sync'
 import { supabase, tidiedAuthURL } from './supabase'
@@ -326,56 +326,8 @@ function fakeServer(initial: ServerCopy | null) {
   }
 }
 
-describe('the recently-pushed journal (until the after-mobile enforcement)', () => {
+describe('restored add-only entries while unsent', () => {
   beforeEach(() => resetClockSkew())
-  const phoneSaves = (server: ReturnType<typeof fakeServer>, favs: ReturnType<typeof fav>[]) => {
-    // An older app's unconditional whole-copy upsert: the database moves the version on.
-    server.row = { favorites: favs, recents: [], updatedAt: new Date().toISOString(), version: server.row!.version! + 1 }
-  }
-  it('a place the web pushed that an older app’s save dropped is added again and re-sent', async () => {
-    const server = fakeServer(copy(['a'], '2026-12-01T00:00:00.000Z', 1))
-    await syncAccount('j', server.deps, { fetchFirst: true })
-    await editLocal('j', addFav('w', 45))
-    await syncAccount('j', server.deps)
-    expect(ids(server.row!)).toEqual(['a', 'w'])
-    expect(loadRecord('j').journal!.favorites.map((e) => e.id)).toEqual(['w'])
-    phoneSaves(server, [fav('a', 40), fav('phone', 46)]) // never saw 'w'
-    const rec = await syncAccount('j', server.deps, { fetchFirst: true })
-    expect(ids(server.row!).sort()).toEqual(['a', 'phone', 'w'])
-    expect(rec.dirty).toBe(false)
-    // A newer copy that holds it as pushed (the phone has now seen it) ends the watch.
-    phoneSaves(server, server.row!.favorites)
-    await syncAccount('j', server.deps, { fetchFirst: true })
-    expect(loadRecord('j').journal).toBeUndefined()
-  })
-  it('a place the web deleted that an older app’s save brought back is deleted again', async () => {
-    const server = fakeServer(copy(['a', 'b'], '2026-12-01T00:00:00.000Z', 1))
-    await syncAccount('j2', server.deps, { fetchFirst: true })
-    await editLocal('j2', dropFav('b'))
-    await syncAccount('j2', server.deps)
-    phoneSaves(server, [fav('a', 40), fav('b', 41)])
-    await syncAccount('j2', server.deps, { fetchFirst: true })
-    expect(ids(server.row!)).toEqual(['a'])
-  })
-  it('an entry changed later by someone else stands; a copy that isn’t newer says nothing; old entries expire', () => {
-    const item = fav('w', 45)
-    const journal = { favorites: [{ id: 'w', item, at: 1_000, version: 2 }], recents: [] }
-    const changed = { ...copy(['a'], '2026-12-02T00:00:00.000Z', 3), favorites: [fav('a', 40), { ...item, title: 'renamed on a phone' }] }
-    expect(journalCheck(journal, changed, 2_000)).toEqual({ journal: null, restore: null })
-    const same = { ...copy(['a'], '2026-12-02T00:00:00.000Z', 2) }
-    expect(journalCheck(journal, same, 2_000)).toEqual({ journal, restore: null })
-    expect(journalCheck(journal, { ...same, version: 5 }, 1_000 + JOURNAL_MS + 1)).toEqual({ journal: null, restore: null })
-  })
-  it('the journal is account data: in the account’s record only, gone at sign-out, memory-only without Web Locks', async () => {
-    const server = fakeServer(copy(['a'], '2026-12-01T00:00:00.000Z', 1))
-    await syncAccount('j3', server.deps, { fetchFirst: true })
-    await editLocal('j3', addFav('w', 45))
-    await syncAccount('j3', server.deps)
-    expect(JSON.parse(storage.get('kova.sync.v3.user.j3')!).journal.favorites).toHaveLength(1)
-    expect(loadRecord('other').journal).toBeUndefined()
-    await endAccount('j3', { hold: false })
-    expect([...storage.keys()].filter((k) => k.includes('j3'))).toEqual([])
-  })
   it('restored add-only entries stay add-only through a conflict rebase', async () => {
     const server = fakeServer(copy(['a'], '2026-12-01T00:00:00.000Z', 1))
     await syncAccount('r', server.deps, { fetchFirst: true })
@@ -632,6 +584,36 @@ describe('pushRemote', () => {
     await expect(pushRemote('user-a', snap, null)).rejects.toBeInstanceOf(SyncConflict)
     expect(calls[0][0]).toBe('upsert')
     expect(calls[0][2]).toEqual({ ignoreDuplicates: true })
+  })
+  it('a write the database clamped (Tower’s touch trigger) is a conflict once, then clean, nothing lost, no loop', async () => {
+    const server = fakeServer(copy(['a'], '2026-12-01T00:00:00.000Z', 1))
+    await syncAccount('c', server.deps, { fetchFirst: true })
+    await editLocal('c', addFav('w', 45))
+    let pushes = 0
+    let editDuringFirst = true
+    const deps: SyncDeps = {
+      ...server.deps,
+      // The real pushRemote against a table that accepts the write but stamps its own time.
+      push: async (id, sent, expected) => {
+        pushes++
+        const clamped = new Date(Date.parse(sent.updatedAt) - 1_234).toISOString()
+        const version = server.row!.version! + 1
+        server.row = { ...sent, updatedAt: clamped, version }
+        fakeTable([{ updated_at: clamped, version }])
+        if (editDuringFirst) {
+          editDuringFirst = false
+          await editLocal('c', addFav('during', 46)) // made while the clamped write is in flight
+        }
+        return pushRemote(id, sent, expected)
+      },
+    }
+    const rec = await syncAccount('c', deps)
+    expect(rec.dirty).toBe(false)
+    expect(ids(rec.local).sort()).toEqual(['a', 'during', 'w'])
+    expect(ids(server.row!).sort()).toEqual(['a', 'during', 'w'])
+    expect(pushes).toBe(2) // the first write, then the edit made meanwhile; no loop
+    expect(rec.base!.version).toBe(server.row!.version)
+    expect(server.log.filter((l) => l === 'fetch')).toHaveLength(3) // first sync, then one refetch per clamped write
   })
   it('40001 and a row with another time are conflicts; 23514 names the database time; others pass on', async () => {
     fakeTable([{ updated_at: '2026-12-09T00:00:00Z', version: 2 }])

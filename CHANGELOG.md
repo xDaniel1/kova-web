@@ -95,9 +95,12 @@
     - **Signed-out memory merge on an empty start:** a tab that began with nothing stored re-applies its places by id; only the same id or the very same entry is skipped, not a different place at the same spot (tests).
     - **Quota SQL test is deterministic:** the client_errors counters are summed across minute rows and checked per minute, so a run crossing a UTC minute can't flake.
   - **Review round 14 (Sol 8.4 on `64a7300`):**
-    - **A legacy phone save can no longer silently erase a web save during the staged rollout:** for 7 days the account's record keeps a journal of what each web push changed (adds, edits, deletions, with the version they landed in). A newer server copy missing a journaled place, or with a journaled deletion back, gets it applied again as unsent and re-sent; an entry ends once a newer copy has it as expected (or edited by someone else, which stands) or after 7 days. Account data like the copy itself (memory-only without Web Locks, gone at sign-out, per account). A bridge until the after-mobile enforcement (tests).
     - **Restored add-only entries keep their protection through a conflict rebase:** the record carries their ids while unsent, so a 40001 rebase still skips an existing id or spot; an entry the user edits becomes an ordinary edit (tests).
     - **Quota SQL test:** the daily-cap fill and the report run in one transaction, so a run across UTC midnight can't flake.
+  - **Review round 15 (Sol 8.1 on `dfca1c2`):**
+    - **The recently-pushed journal (round 14) is removed:** the client can't tell an old phone's stale overwrite from an intentional edit on a phone, so re-applying pushed changes could re-delete a place renamed on a phone or bring back one removed there. The overwrite window is handled by release order instead: the web build ships with the new iOS and Android builds, and the after-mobile migration follows as soon as they are live; until then an old phone's save can overwrite a web save (documented rollout limitation). Records saved with a journal drop it on their next write.
+    - **A write the database clamps (Tower's touch trigger, versions-only phase) ends clean:** the reply's other time is a conflict once, the refetch has the same content, and the record ends clean with nothing lost and no loop, including an edit made while that write was in flight (test).
+    - Kept from round 14: restored add-only entries stay add-only through a conflict rebase; the midnight-safe daily-cap SQL check.
   - **Before deploying:** see `docs/google-cost.md` → Rollout (migrations first, then the function, then the web and app builds; rotate the old keys).
 
 - **Lower Google cost.**
