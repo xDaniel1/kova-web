@@ -624,6 +624,12 @@ describe('pushRemote', () => {
     await expect(pushRemote('user-a', snap, 1)).rejects.toMatchObject({ serverTime: Date.parse('2026-12-01T00:30:00.000Z') })
     fakeTable(null, { message: 'down' })
     await expect(pushRemote('user-a', snap, 1)).rejects.toEqual({ message: 'down' })
+    // A 23514 without server_time= (Tower's size cap) is not a clock problem.
+    const sizeCap = { code: '23514', message: 'sync snapshot too large', details: null }
+    fakeTable(null, sizeCap)
+    await expect(pushRemote('user-a', snap, 1)).rejects.toEqual(sizeCap)
+    fakeTable(null, { code: '23514', message: 'future', details: 'server_time=garbage' })
+    await expect(pushRemote('user-a', snap, 1)).rejects.not.toBeInstanceOf(ClockAhead)
   })
 })
 

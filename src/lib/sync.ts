@@ -436,7 +436,7 @@ function dropAddOnly(r: SyncRecord): SyncRecord {
   return rest
 }
 
-/** The database refused a time more than 5 minutes ahead of its clock (23514). */
+/** The database refused a time more than 5 minutes ahead of its clock (23514 with server_time=). */
 export class ClockAhead extends Error {
   constructor(readonly serverTime: number) {
     super('Device clock is ahead of the server')
@@ -674,9 +674,11 @@ export async function pushRemote(userID: string, snapshot: Snapshot, expected: n
   const code = (error as { code?: string } | null)?.code
   // The database refused it as stale (sync_snapshots_newest_wins): another device wrote first.
   if (code === '40001') throw new SyncConflict('Server snapshot is newer')
+  // Only the clock check names the database time; any other 23514 (Tower's snapshot size cap) is
+  // not a clock problem and passes on as an ordinary error, without a clock retry.
   if (code === '23514') {
-    const at = /server_time=(\S+)/.exec((error as { details?: string }).details ?? '')?.[1]
-    throw new ClockAhead(at ? Date.parse(at) : Date.now() - 60_000)
+    const at = Date.parse(/server_time=(\S+)/.exec((error as { details?: string }).details ?? '')?.[1] ?? '')
+    if (Number.isFinite(at)) throw new ClockAhead(at)
   }
   if (error) throw error
   const row = data?.length === 1 ? data[0] as { updated_at: string; version: number } : null

@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Security hardening (`sec/hardening`).**
+  - **Only a clock refusal is a clock error.** A 23514 is treated as a fast device clock only when it carries `server_time=`. Any other 23514 (Tower's snapshot size cap) is an ordinary sync error, not a "check your clock" message with a pointless retry. Matches iOS and Android.
   - **After-mobile sync migration drops Tower's `sync_snapshots_touch` clamp.** It ran after the newest-wins check and moved accepted timestamps, so a write could commit with a different time than the client validated and come back as a conflict. Matches the iOS schema.
   - **Google proxy for every app.** The `google` edge function now serves the iOS and Android apps too: Places autocomplete, text and nearby search, Details, photo media, Routes, and Gemini (signed-in only). Each request is rebuilt from an allowlist of fields with pinned field masks, so the apps can ship without Google or Gemini keys. The contract is `supabase/functions/google/README.md`.
   - **Proxy budgets** enforce signed-in user, anonymous install, network and global limits. Anonymous traffic stops at its share of the daily cap. Gemini reserves the model's full input cost and bounded generation cost before calling Google. Cached sessions use a separate quota from new Auth lookups.
