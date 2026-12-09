@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { favoriteFrom, reopenedPlace } from './favorites'
 import {
-  collapsingFavorites, distanceMeters, favoriteMatching, identityOf, isSameNamedPlace, mergingFavorites, newestPerPlace, places, starMatch,
+  collapsingFavorites, distanceMeters, favoriteMatching, identityOf, isSameNamedPlace, kept, mergingFavorites, newestPerPlace, oneFavoritePerRole,
+  places, starMatch,
 } from './placeIdentity'
 import { mergeImport, rebasePending, type ServerCopy, type Snapshot } from './sync'
 import type { FavoritePlace, Place, RecentSearch } from './types'
@@ -260,5 +261,137 @@ describe('the star', () => {
     expect(same(unplaced, unplacedSaved)).toBe(false)
     expect(same(unplacedSaved, fav('Smile Dental', '123 Main St, Orlando', 0, 0))).toBe(true)
     expect(same(unplacedSaved, fav('Smile Dental', '123 Main St, Orlando', 28.5, -81.4))).toBe(false)
+  })
+})
+
+describe('distance on the WGS84 ellipsoid, as iOS measures it', () => {
+  // CLLocation.distance(from:) on macOS (CoreLocation), for [lat1, lon1, lat2, lon2, metres].
+  const reference: [number, number, number, number, number][] = [
+    [40.7, -73.9, 40.700810810810815, -73.9, 90.039017],
+    [40.7, -73.9, 40.7, -73.89880000000001, 101.417994],
+    [40.7128, -74.006, 40.8075, -73.9626, 11136.596373],
+    [0.0001, 0.0001, 0.0009, 0.0001, 88.459421],
+    [0.5, 10.0, 0.5, 10.0009, 100.183752],
+    [60.17, 24.94, 60.1708, 24.9415, 121.976630],
+    [-33.8688, 151.2093, -33.8695, 151.2101, 107.273929],
+    [78.22, 15.65, 78.2208, 15.6545, 136.026909],
+    [28.5383, -81.43, 28.5383, -81.379, 4991.305843],
+    [40.7536, -73.9838, 40.75362, -73.98381, 2.376112],
+    [51.5, -0.12, 51.5006, -0.1194, 78.689786],
+    [-54.8, -68.3, -54.8007, -68.3012, 109.671910],
+    [35.0, 179.9995, 35.0, -179.9995, 91.288170],
+    [89.9, 0.0, 89.9005, 45.0, 8527.467706],
+    [19.43, -99.13, 19.4307, -99.1294, 99.873882],
+    [40.0, -100.0, 40.0009, -100.0, 99.931177],
+    [1.0, 1.0, 1.0, 1.0, 0],
+  ]
+  it('matches CLLocation to within a millimetre at 100 m', () => {
+    for (const [lat1, lon1, lat2, lon2, metres] of reference) {
+      const d = distanceMeters({ latitude: lat1, longitude: lon1 }, { latitude: lat2, longitude: lon2 })
+      expect(Math.abs(d - metres), `${lat1},${lon1} → ${lat2},${lon2}`).toBeLessThan(Math.max(1e-3, metres * 1e-7))
+    }
+  })
+  it('is symmetric and decides the 100 m limit as iOS does', () => {
+    const a = { latitude: 40.0, longitude: -100.0 }
+    const b = { latitude: 40.0009, longitude: -100.0 }
+    expect(distanceMeters(a, b)).toBeCloseTo(distanceMeters(b, a), 9)
+    // 99.93 m on the ellipsoid (a sphere says 100.08 m): one place by the strict rule, on both apps.
+    expect(same(fav('Gym', 'Oak St', 40.0, -100.0), fav('Gym', 'Oak St', 40.0009, -100.0))).toBe(true)
+  })
+})
+
+describe('titles, subtitles and addresses compare in Unicode NFC', () => {
+  it('an "é" typed as one character or as e plus an accent is one place, and one star', () => {
+    const composed = fav('Café Lumière', 'Rue de l’Église', 48.85, 2.35)
+    const decomposed = fav('Café Lumière', 'Rue de l’Église', 48.85, 2.35)
+    expect(same(composed, decomposed)).toBe(true)
+    expect(ids(collapsingFavorites([composed, decomposed]))).toEqual([composed.id])
+    expect(favoriteMatching([composed], tap('Café Lumière', 48.85, 2.35))?.id).toBe(composed.id)
+    const home = fav('1 Rue Véron', '', 48.88, 2.33, { isAddress: true, address: '1 Rue Véron, Paris' })
+    const again = fav('1 Rue Véron', '', 48.88, 2.33, { isAddress: true, address: '1 Rue Véron, Paris' })
+    expect(same(home, again)).toBe(true)
+  })
+})
+
+describe('a guest import’s skipped copies', () => {
+  it('give the account’s copy the details it lacks, by id and by the strict rule; its own win', () => {
+    const account = fav('Joe’s Coffee', 'Coffee shop', 40.70, -73.90, { emoji: '🍩' })
+    const guest = fav('Joe’s Coffee', 'Coffee shop', 40.7002, -73.90, { customTitle: 'Mom’s coffee', emoji: '☕️', colorHex: '#00FF00' })
+    const merged = mergingFavorites([account], [guest])
+    expect(ids(merged)).toEqual([account.id])
+    expect(merged[0]).toMatchObject({ customTitle: 'Mom’s coffee', emoji: '🍩', colorHex: '#00FF00', latitude: 40.70 })
+    const byID = mergingFavorites([account], [{ ...account, customTitle: 'Renamed as a guest', emoji: '☕️' }])
+    expect(byID).toHaveLength(1)
+    expect(byID[0]).toMatchObject({ customTitle: 'Renamed as a guest', emoji: '🍩' })
+  })
+  it('an address skipped as renamed at one spot gives nothing, and stays on the guest list', () => {
+    const a1 = fav('100 Main St', '', 40.75360, -73.98380, { isAddress: true, address: '100 Main St, Springfield, IL 62701' })
+    const a2 = fav('100 Main Street', '', 40.75362, -73.98381, { isAddress: true, address: '100 Main St, Springfield, IL 62701', customTitle: 'Office' })
+    const merged = mergingFavorites([a1], [a2])
+    expect(ids(merged)).toEqual([a1.id])
+    expect(merged[0].customTitle ?? null).toBeNull()
+    expect(kept(snap([a2]), merged, []).favorites).toEqual([])
+  })
+})
+
+describe('kept: what a guest import may take off the guest list', () => {
+  it('a strict match comes off only when the account’s copy carries every detail the guest copy has', () => {
+    const guest = fav('Joe’s Coffee', 'Coffee shop', 40.70, -73.90, { customTitle: 'Mom’s coffee' })
+    const account = fav('Joe’s Coffee', 'Coffee shop', 40.7002, -73.90, { customTitle: 'Work coffee' })
+    expect(kept(snap([guest]), [account], []).favorites).toEqual([])
+    // Through the import: the account's name wins, so the guest copy stays.
+    const merged = mergeImport(snap([account]), snap([guest]))
+    expect(merged.favorites.map((f) => f.customTitle)).toEqual(['Work coffee'])
+    expect(kept(snap([guest]), merged.favorites, []).favorites).toEqual([])
+    expect(kept(snap([{ ...guest, customTitle: null, emoji: '☕️' }]), [{ ...account, customTitle: null, emoji: '🍩' }], []).favorites).toEqual([])
+    expect(kept(snap([{ ...guest, customTitle: null, colorHex: '#00FF00' }]), [{ ...account, customTitle: null, colorHex: '#FF0000' }], []).favorites).toEqual([])
+    // Details the import gave the account's copy, or the same ones, or none: it comes off.
+    const filled = mergeImport(snap([{ ...account, customTitle: null }]), snap([guest])).favorites
+    expect(filled[0].customTitle).toBe('Mom’s coffee')
+    expect(kept(snap([guest]), filled, []).favorites).toEqual([guest])
+    expect(kept(snap([guest]), [{ ...account, customTitle: 'Mom’s coffee', emoji: '🍩' }], []).favorites).toEqual([guest])
+    expect(kept(snap([{ ...guest, customTitle: '' }]), [account], []).favorites).toHaveLength(1)
+  })
+  it('the exact place with the same details comes off whatever its id; a matching id alone isn’t enough', () => {
+    const guest = fav('Gym', 'Gym St', 40.70, -73.90, { role: 'work' })
+    expect(kept(snap([guest]), [{ ...guest, id: uid(), role: null }], []).favorites).toEqual([guest])
+    expect(kept(snap([guest]), [{ ...guest, latitude: 40.7020 }], []).favorites).toEqual([])
+    expect(kept(snap([guest]), [fav('Gym', 'Oak St', 40.70, -73.90)], []).favorites).toEqual([])
+    expect(kept(snap([guest]), [fav('Gym', 'Gym St', 40.8075, -73.9626)], []).favorites).toEqual([])
+  })
+  it('a recent comes off only when the account holds its group: R10 at the end of a chain stays', () => {
+    const visit = (metresNorth: number, minutesAgo: number, title = 'Joe’s Coffee'): RecentSearch => ({
+      id: uid(), title, subtitle: 'Coffee shop', latitude: 40.70 + metresNorth / 111_000, longitude: -73.90,
+      date: new Date(Date.parse(T) - minutesAgo * 60_000).toISOString(),
+    })
+    const r10 = visit(0, 100), r20 = visit(90, 20), r30 = visit(180, 30)
+    const newer = Array.from({ length: 28 }, (_, i) => visit(0, i + 1, `Newer ${i}`))
+    const merged = mergeImport(snap([], [...newer, r20, r30]), snap([], [r10])).recents
+    expect(merged.some((r) => r.id === r10.id)).toBe(false) // three places; R10, the oldest, is past the 30
+    expect(merged.some((r) => r.id === r20.id) && merged.some((r) => r.id === r30.id)).toBe(true)
+    expect(kept(snap([], [r10]), [], merged).recents).toEqual([])
+    // Without R30 the two visits are one place and the account keeps the newer: R10 comes off.
+    const held = mergeImport(snap([], [...newer, r20]), snap([], [r10])).recents
+    expect(held.some((r) => r.id === r10.id)).toBe(false)
+    expect(kept(snap([], [r10]), [], held).recents).toEqual([r10])
+    expect(kept(snap([], [r10]), [], [r20, r30, r10]).recents).toEqual([r10])
+    // The same id 220 m off isn't this place.
+    expect(kept(snap([], [r10]), [], [{ ...r10, latitude: 40.7020 }]).recents).toEqual([])
+  })
+})
+
+describe('one favorite per role after a sync merge', () => {
+  it('two devices making different favorites Home: the earliest keeps it, every favorite stays', () => {
+    const office = fav('Office', 'HQ', 40.70, -74.00)
+    const flat = fav('Flat', 'Elm St', 40.72, -73.95)
+    // Both synced without a role; the iPad made the office Home, this browser (offline) the flat.
+    const base: ServerCopy = { ...snap([office, flat]), version: 1 }
+    const remote = { ...snap([{ ...office, role: 'home' as const }, flat]), version: 2 }
+    const local = snap([office, { ...flat, role: 'home' }])
+    const merged = rebasePending(base, local, remote, '2026-12-02T00:00:00.000Z')
+    expect(ids(merged.favorites)).toEqual([office.id, flat.id])
+    expect(merged.favorites.map((f) => f.role ?? null)).toEqual(['home', null])
+    expect(oneFavoritePerRole([{ ...flat, role: 'home' }, { ...office, role: 'home' }, fav('W', 'x', 1, 1, { role: 'work' })]).map((f) => f.role ?? null))
+      .toEqual(['home', null, 'work'])
   })
 })

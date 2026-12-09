@@ -1,6 +1,6 @@
 import { supabase } from './supabase'
 import type { FavoritePlace, RecentSearch } from './types'
-import { collapsingFavorites, mergingFavorites, newestPerPlace } from './placeIdentity'
+import { collapsingFavorites, mergingFavorites, newestPerPlace, oneFavoritePerRole } from './placeIdentity'
 
 // Same contract as SupabaseBackend.swift: one row per user in sync_snapshots, holding the
 // whole favorites + recents arrays as JSON, with a database-issued `version` (+1 per change).
@@ -634,11 +634,12 @@ function applyList<T extends { id: string }>(target: T[], edits: ListEdits<T>, a
 
 /** `edits` applied to `target`, stamped `updatedAt`, then collapsed as iOS's sync merge does
  *  (placeIdentity.ts): one favorite per id or place by the strict rule, grouped over the whole list,
- *  the earliest kept (the server's before this browser's additions); recents one per place, newest
- *  first, at most 30. */
+ *  the earliest kept (the server's before this browser's additions), then one Home and one Work
+ *  (`oneFavoritePerRole`: each device can set a role on a different favorite; the earliest keeps
+ *  it); recents one per place, newest first, at most 30. */
 export function applyDiff(target: Snapshot, edits: Edits, updatedAt: string): Snapshot {
   return {
-    favorites: collapsingFavorites(applyList(target.favorites, edits.favorites, edits.addOnly)),
+    favorites: oneFavoritePerRole(collapsingFavorites(applyList(target.favorites, edits.favorites, edits.addOnly))),
     recents: newestPerPlace(applyList(target.recents, edits.recents, edits.addOnly), MAX_RECENTS),
     updatedAt,
   }

@@ -9,6 +9,12 @@ import { browserMapBudget } from '../lib/performance'
 import { config } from '../lib/config'
 import { REPORT_KINDS, ageLabel, type Bounds, type TrafficReport } from '../lib/reports'
 import type { FavoritePlace, Place, Route } from '../lib/types'
+import { reopenedPlace } from '../lib/favorites'
+
+/** The place a favorite's pin opens: the favorite reopened under its saved title, with its address
+ *  kind and full address (the custom name is shown from the favorite), so its star finds it and a
+ *  tap on the star unsaves it rather than saving a second copy. */
+export const favoritePinPlace = (f: FavoritePlace): Place => reopenedPlace(f)
 
 mapboxgl.accessToken = config.mapbox.token
 
@@ -323,7 +329,7 @@ export function MapView(p: Props) {
       el.style.background = f.colorHex ?? '#0e809c'
       el.textContent = f.emoji ?? '★'
       el.title = f.customTitle || f.title
-      el.addEventListener('click', (e) => { e.stopPropagation(); props.current.onPoiClick({ title: f.customTitle || f.title, subtitle: f.subtitle, latitude: f.latitude, longitude: f.longitude }) })
+      el.addEventListener('click', (e) => { e.stopPropagation(); props.current.onPoiClick(favoritePinPlace(f)) })
       return new mapboxgl.Marker({ element: el }).setLngLat([f.longitude, f.latitude]).addTo(map)
     })
   }, [p.favorites, ready])

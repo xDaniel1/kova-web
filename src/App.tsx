@@ -1,5 +1,5 @@
 import { favoriteFrom, reopenedPlace as reopened, updateFavorite, type FavoritePatch } from './lib/favorites'
-import { favoriteMatching, identityOf, isSameNamedPlace } from './lib/placeIdentity'
+import { favoriteMatching, identityOf, isSameNamedPlace, kept } from './lib/placeIdentity'
 import type { User } from '@supabase/supabase-js'
 import type { Map as MapboxMap } from 'mapbox-gl'
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -445,19 +445,25 @@ export default function App() {
       return { favorites: merged.favorites, recents: merged.recents }
     })
     if (!stored) return
+    const id = ownerRef.current
+    if (!id) return
+    // What the account now holds: its stored copy, or without Web Locks (the account's copy lives
+    // only in this tab's memory) the server copy a clean sync returned holding every imported place.
+    let holds: Snapshot = loadRecord(id).local
     if (!persistAccounts()) {
-      // Without Web Locks the account's copy lives only in this tab's memory: the signed-out copy
-      // stays until a sync returns a clean server copy that holds every imported place.
-      const id = ownerRef.current
-      const rec = id && syncOn && hydrated.current === id ? await runSync(id).catch(() => null) : null
+      const rec = syncOn && hydrated.current === id ? await runSync(id).catch(() => null) : null
       if (!rec || rec.dirty || !rec.base || !importLanded(rec.base, incoming)) {
         notify('Added. This browser keeps its signed-out copy of these places until they reach your account.')
         return
       }
+      holds = rec.base
     }
-    // Only what was imported leaves the guest copy (a place another signed-out tab saved meanwhile
-    // stays, and is offered again).
-    await clearImportable(incoming)
+    // Only what was imported and the account really holds leaves the guest copy (iOS
+    // SyncCoordinator.kept): a place another signed-out tab saved meanwhile, a guest copy whose own
+    // name, emoji or colour differs from the account's, an address skipped as renamed at one spot,
+    // and a recent pushed past the newest 30 stay, and are offered again.
+    const held = kept(incoming, holds.favorites, holds.recents)
+    await clearImportable({ ...incoming, favorites: held.favorites, recents: held.recents })
     setImportOffer(importable())
   }, [importOffer, commit, syncOn, runSync, notify])
   const discardGuestPlaces = useCallback(async () => {

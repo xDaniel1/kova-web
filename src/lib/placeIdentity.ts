@@ -39,12 +39,17 @@ interface Placed {
   address?: string | null
 }
 
-/** A favorite, recent or shown place as a saved place. A recent keeps no address. */
+/** Two saves of exactly this place (coordinates round-tripped through JSON and the server). */
+export const EXACTLY_WITHIN = 1
+
+/** A favorite, recent or shown place as a saved place. A recent keeps no address. Text is compared
+ *  in Unicode NFC, as Swift's `==` compares strings by canonical equivalence: an "é" typed as one
+ *  character on one device and as "e" plus an accent on another is one title. */
 export function identityOf(p: Placed): PlaceIdentity {
   const isAddress = p.isAddress === true
   return {
-    title: p.title ?? '', subtitle: p.subtitle ?? '', isAddress,
-    address: typeof p.address === 'string' ? p.address : null,
+    title: (p.title ?? '').normalize('NFC'), subtitle: (p.subtitle ?? '').normalize('NFC'), isAddress,
+    address: typeof p.address === 'string' ? p.address.normalize('NFC') : null,
     latitude: p.latitude, longitude: p.longitude,
   }
 }
@@ -55,12 +60,48 @@ export function hasCoordinate(p: PlaceIdentity): boolean {
   return Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180 && !(lat === 0 && lon === 0)
 }
 
-/** Great-circle distance in metres. */
+const WGS84_A = 6_378_137
+const WGS84_F = 1 / 298.257223563
+const WGS84_B = WGS84_A * (1 - WGS84_F)
+
+/** Distance in metres on the WGS84 ellipsoid (Vincenty's inverse formula), as iOS's
+ *  `CLLocation.distance(from:)` measures it: a sphere is off by up to 0.5 %, which at the 100 m
+ *  and 10 m limits would make the two apps disagree about one place. Nearly antipodal points,
+ *  where the iteration doesn't converge, fall back to the sphere (no limit here reaches them). */
 export function distanceMeters(a: { latitude: number; longitude: number }, b: { latitude: number; longitude: number }): number {
   const rad = Math.PI / 180
+  let dLon = (b.longitude - a.longitude) % 360
+  if (dLon > 180) dLon -= 360
+  else if (dLon < -180) dLon += 360
+  const L = dLon * rad
+  const U1 = Math.atan((1 - WGS84_F) * Math.tan(a.latitude * rad))
+  const U2 = Math.atan((1 - WGS84_F) * Math.tan(b.latitude * rad))
+  const sinU1 = Math.sin(U1), cosU1 = Math.cos(U1), sinU2 = Math.sin(U2), cosU2 = Math.cos(U2)
+  let lambda = L
+  for (let iteration = 0; iteration < 200; iteration++) {
+    const sinLambda = Math.sin(lambda), cosLambda = Math.cos(lambda)
+    const sinSigma = Math.hypot(cosU2 * sinLambda, cosU1 * sinU2 - sinU1 * cosU2 * cosLambda)
+    if (sinSigma === 0) return 0
+    const cosSigma = sinU1 * sinU2 + cosU1 * cosU2 * cosLambda
+    const sigma = Math.atan2(sinSigma, cosSigma)
+    const sinAlpha = (cosU1 * cosU2 * sinLambda) / sinSigma
+    const cosSqAlpha = 1 - sinAlpha * sinAlpha
+    // On the equator (cosSqAlpha 0) the term is 0.
+    const cos2SigmaM = cosSqAlpha === 0 ? 0 : cosSigma - (2 * sinU1 * sinU2) / cosSqAlpha
+    const C = (WGS84_F / 16) * cosSqAlpha * (4 + WGS84_F * (4 - 3 * cosSqAlpha))
+    const previous = lambda
+    lambda = L + (1 - C) * WGS84_F * sinAlpha
+      * (sigma + C * sinSigma * (cos2SigmaM + C * cosSigma * (-1 + 2 * cos2SigmaM * cos2SigmaM)))
+    if (Math.abs(lambda - previous) > 1e-12) continue
+    const uSq = (cosSqAlpha * (WGS84_A * WGS84_A - WGS84_B * WGS84_B)) / (WGS84_B * WGS84_B)
+    const A = 1 + (uSq / 16384) * (4096 + uSq * (-768 + uSq * (320 - 175 * uSq)))
+    const B = (uSq / 1024) * (256 + uSq * (-128 + uSq * (74 - 47 * uSq)))
+    const deltaSigma = B * sinSigma * (cos2SigmaM + (B / 4) * (cosSigma * (-1 + 2 * cos2SigmaM * cos2SigmaM)
+      - (B / 6) * cos2SigmaM * (-3 + 4 * sinSigma * sinSigma) * (-3 + 4 * cos2SigmaM * cos2SigmaM)))
+    return WGS84_B * A * (sigma - deltaSigma)
+  }
   const dLat = (b.latitude - a.latitude) * rad
-  const dLon = (b.longitude - a.longitude) * rad
-  const h = Math.sin(dLat / 2) ** 2 + Math.cos(a.latitude * rad) * Math.cos(b.latitude * rad) * Math.sin(dLon / 2) ** 2
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(a.latitude * rad) * Math.cos(b.latitude * rad) * Math.sin(L / 2) ** 2
   return 2 * 6_371_008.8 * Math.asin(Math.min(1, Math.sqrt(h)))
 }
 
@@ -75,6 +116,15 @@ export function isSameNamedPlace(a: PlaceIdentity, b: PlaceIdentity): boolean {
   const placed = hasCoordinate(a)
   if (placed !== hasCoordinate(b)) return false
   return !placed || distanceMeters(a, b) <= SAME_ADDRESS_WITHIN
+}
+
+/** This exact place: the same name, subtitle, kind, full address and position (within 1 m). A
+ *  nearby or renamed copy isn't enough to clear a guest's own entry. */
+export function isExactly(a: PlaceIdentity, b: PlaceIdentity): boolean {
+  if (a.title !== b.title || a.subtitle !== b.subtitle || a.isAddress !== b.isAddress || a.address !== b.address) return false
+  const placed = hasCoordinate(a)
+  if (placed !== hasCoordinate(b)) return false
+  return !placed || distanceMeters(a, b) <= EXACTLY_WITHIN
 }
 
 /** Two addresses within 10 m whatever they're called, whose full addresses don't disagree: one
@@ -177,7 +227,8 @@ export function places<T>(items: T[], id: (item: T) => string, isSame: (a: T, b:
 }
 
 const sameFavorite = (a: FavoritePlace, b: FavoritePlace) => isSameNamedPlace(identityOf(a), identityOf(b))
-const sameRecent = (a: RecentSearch, b: RecentSearch) => isSameNamedPlace(identityOf({ ...a, isAddress: false, address: null }), identityOf({ ...b, isAddress: false, address: null }))
+const recentIdentity = (r: RecentSearch) => identityOf({ ...r, isAddress: false, address: null })
+const sameRecent = (a: RecentSearch, b: RecentSearch) => isSameNamedPlace(recentIdentity(a), recentIdentity(b))
 const missing = (v: string | null | undefined) => !v
 type Role = NonNullable<FavoritePlace['role']>
 const roleOf = (f: FavoritePlace): Role | null => f.role || null
@@ -240,7 +291,8 @@ export function newestPerPlace(items: RecentSearch[], max: number): RecentSearch
  * incoming favorite is skipped only when the list holds its id or the same place by the strict
  * rule, applied to both lists as one (`places`), so neither list's order changes what is kept. An
  * address the list holds renamed at one spot is skipped too, never a business under another name.
- * The account's version wins. A Home or Work nothing here holds moves from a skipped copy to the
+ * The account's version wins, but a copy skipped by id or by the strict rule gives the copy here any
+ * custom name, emoji or colour it lacks (`fillingDetails`). A Home or Work nothing here holds moves from a skipped copy to the
  * copy here only when that has no role; a copy holding a role that would otherwise be lost is
  * added instead (under a new id when its id is already here). A role this list holds stays put.
  */
@@ -258,10 +310,12 @@ export function mergingFavorites(existing: FavoritePlace[], incoming: FavoritePl
     // From here a role `item` still holds is one nothing in `result` holds.
     const role = roleOf(item)
     const takesRole = (kept: FavoritePlace) => roleOf(kept) === null || role === null
+    // A skipped copy's details go to the kept one, so the guest copy can come off the guest list
+    // (`kept`) without losing them. This list's own values win.
     const byID = result.findIndex((f) => f.id === item.id)
     if (byID >= 0) {
       if (takesRole(result[byID])) {
-        if (role) result[byID] = { ...result[byID], role }
+        result[byID] = fillingDetails(role ? { ...result[byID], role } : result[byID], item)
       } else {
         result.push({ ...item, id: newUUID() })
         resultPlace.push(place)
@@ -270,13 +324,76 @@ export function mergingFavorites(existing: FavoritePlace[], incoming: FavoritePl
     }
     const same = result.findIndex((f, i) => resultPlace[i] === place && takesRole(f))
     if (same >= 0) {
-      if (role) result[same] = { ...result[same], role }
+      result[same] = fillingDetails(role ? { ...result[same], role } : result[same], item)
       return
     }
     // An address renamed at one spot, with no role to carry; only this list's own entries count.
+    // Its details are never given to another name: its guest copy stays on the guest list (`kept`).
     if (role === null && existing.some((f) => isSameAddressSpot(identityOf(f), identityOf(item)))) return
     result.push(item)
     resultPlace.push(place)
   })
   return result
+}
+
+/** At most one favorite per role (iOS `SyncSnapshot.oneFavoritePerRole`): two devices can each make
+ *  a different favorite Home, and the merge keeps both edits. The earliest in list order keeps the
+ *  role and the others lose it; every favorite stays. */
+export function oneFavoritePerRole(items: FavoritePlace[]): FavoritePlace[] {
+  const held = new Set<Role>()
+  return items.map((f) => {
+    const role = roleOf(f)
+    if (!role) return f
+    if (!held.has(role)) {
+      held.add(role)
+      return f
+    }
+    return { ...f, role: null }
+  })
+}
+
+const detail = (v: string | null | undefined) => v ?? null
+
+/** This exact place with the same custom name, emoji and colour (iOS
+ *  `FavoritePlace.isExactlyWithSameDetails`). Home and Work aren't compared. */
+export function isExactlyWithSameDetails(a: FavoritePlace, b: FavoritePlace): boolean {
+  return isExactly(identityOf(a), identityOf(b)) && detail(a.customTitle) === detail(b.customTitle)
+    && detail(a.emoji) === detail(b.emoji) && detail(a.colorHex) === detail(b.colorHex)
+}
+
+/** Whether `mine` carries every custom name, emoji and colour `theirs` has: each of `theirs` is empty
+ *  or equal to `mine`'s (iOS `FavoritePlace.holdsDetails`). */
+export function holdsDetails(mine: FavoritePlace, theirs: FavoritePlace): boolean {
+  const holds = (m: string | null | undefined, t: string | null | undefined) => missing(t) || detail(m) === detail(t)
+  return holds(mine.customTitle, theirs.customTitle) && holds(mine.emoji, theirs.emoji) && holds(mine.colorHex, theirs.colorHex)
+}
+
+/**
+ * The part of a guest import an account's lists now hold (iOS `SyncCoordinator.kept`): only these
+ * come off the guest list. A guest favorite counts when the account holds it exactly with the same
+ * details, whatever its id, or holds the same place by the strict rule with every detail the guest
+ * copy has (`holdsDetails`): a copy the import skipped and filled the account's copy from. One whose
+ * own name, emoji or colour differs from the account's stays, or that detail would be lost. A guest
+ * recent counts when the account holds it exactly, or holds its place: grouped with the account's
+ * recents by the recents merge's own rule (`places`), its group also holds one of the account's, so
+ * a visit at one end of a chain reaching past 100 m that the merge pushed off the list stays. A
+ * matching id alone isn't enough, and an address skipped as renamed at one spot stays.
+ */
+export function kept(
+  offered: { favorites: FavoritePlace[]; recents: RecentSearch[] },
+  favorites: FavoritePlace[],
+  recents: RecentSearch[],
+): { favorites: FavoritePlace[]; recents: RecentSearch[] } {
+  const keptFavorites = offered.favorites.filter((o) => favorites.some((f) =>
+    isExactlyWithSameDetails(f, o) || (sameFavorite(f, o) && holdsDetails(f, o))))
+  const all = [...recents, ...offered.recents]
+  const groupOf = new Array<number>(all.length).fill(0)
+  places(all, (r) => r.id, sameRecent).forEach((members, group) => {
+    for (const i of members) groupOf[i] = group
+  })
+  const keptRecents = offered.recents.filter((o, offset) => {
+    const group = groupOf[recents.length + offset]
+    return recents.some((r, i) => isExactly(recentIdentity(r), recentIdentity(o)) || (groupOf[i] === group && sameRecent(r, o)))
+  })
+  return { favorites: keptFavorites, recents: keptRecents }
 }

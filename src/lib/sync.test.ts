@@ -5,6 +5,7 @@ import {
   markUserSignOut, userSignedOut, sessionTag, resetClockSkew, setSessionCheck, endAccount, locked, heldOffer, HeldChanged, discardHeld, StorageFailed, syncNow, HELD_FOR_MS, verifyQuarantine, visibleSnapshot, type ServerCopy, type Snapshot, type SyncDeps,
 } from './sync'
 import { supabase, tidiedAuthURL } from './supabase'
+import { kept } from './placeIdentity'
 
 const fav = (id: string, latitude = 40, longitude = -73) => ({ id, title: id, subtitle: '', latitude, longitude })
 const recent = (id: string, date: string, latitude = 41) => ({ id, title: id, subtitle: '', latitude, longitude: -74, date })
@@ -268,6 +269,32 @@ describe('importing places saved while signed out', () => {
     hold()
     await Promise.all([guestBusy, clear, save])
     expect(importable()?.favorites.map((f) => f.id)).toEqual(['newest'])
+  })
+  it('clears only the guest copies the account really holds (kept), as the app’s import does', async () => {
+    await editLocal('user-a', () => ({ favorites: [
+      { ...fav('cafe', 40, -73), title: 'Cafe', subtitle: 'Gate St' },
+      { ...fav('gym', 41, -73), title: 'Gym', subtitle: 'Oak St', emoji: '🏋️' },
+    ] }))
+    await saveGuest({
+      favorites: [
+        { ...fav('g-cafe', 40.0003, -73), title: 'Cafe', subtitle: 'Gate St', customTitle: 'Gate 40' },
+        { ...fav('g-gym', 41, -73), title: 'Gym', subtitle: 'Oak St', emoji: '💪' },
+        { ...fav('g-new', 45, -70), title: 'Library', subtitle: 'Elm St' },
+      ],
+      recents: [], updatedAt: '2026-11-01T00:00:00Z',
+    })
+    const incoming = importable()!
+    await editLocal('user-a', (s) => mergeImport(s, incoming))
+    const account = loadLocal('user-a')
+    expect(account.favorites.map((f) => f.id)).toEqual(['cafe', 'gym', 'g-new'])
+    expect(account.favorites[0].customTitle).toBe('Gate 40') // a detail the account's copy lacked
+    const held = kept(incoming, account.favorites, account.recents)
+    await clearImportable({ ...incoming, ...held })
+    // The gym's own emoji conflicts with the account's: it stays, and is offered again.
+    expect(importable()?.favorites.map((f) => f.id)).toEqual(['g-gym'])
+    // Everything held: the guest copy goes.
+    await clearImportable({ ...importable()!, ...kept(importable()!, [{ ...account.favorites[1], emoji: '💪' }], []) })
+    expect(importable()).toBeNull()
   })
   it('adds only places the account doesn’t have (by id or the strict place rule), keeps recents newest first', () => {
     const account: Snapshot = { favorites: [fav('a', 40, -73)], recents: [recent('r1', '2026-11-03T00:00:00Z')], updatedAt: '2026-11-03T00:00:00Z' }
