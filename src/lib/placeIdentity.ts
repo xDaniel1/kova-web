@@ -1,3 +1,4 @@
+import { isDefaultColor } from './categoryTint'
 import { newUUID, type FavoritePlace, type RecentSearch } from './types'
 
 // When two saved places are the same place: a port of iOS Waypoint/Models/FavoritePlace.swift
@@ -21,6 +22,10 @@ export interface PlaceIdentity {
   address: string | null
   latitude: number
   longitude: number
+  /** A favorite saved with no `isAddress` at all (a web favorite from before it existed, or any
+   *  business: neither app writes `false`). The strict rule reads it as not an address, as iOS
+   *  does; only a star (`starMatch`) lets it match an address under the same title. */
+  kindUnknown?: boolean
 }
 
 export const SAME_ADDRESS_WITHIN = 100
@@ -51,6 +56,7 @@ export function identityOf(p: Placed): PlaceIdentity {
     title: (p.title ?? '').normalize('NFC'), subtitle: (p.subtitle ?? '').normalize('NFC'), isAddress,
     address: typeof p.address === 'string' ? p.address.normalize('NFC') : null,
     latitude: p.latitude, longitude: p.longitude,
+    ...(p.isAddress === undefined || p.isAddress === null ? { kindUnknown: true } : {}),
   }
 }
 
@@ -150,21 +156,24 @@ export function compareStarMatch(a: StarMatch, b: StarMatch): number {
  *  place's subtitle differently), equal subtitles within 100 m, either subtitle empty (a map tap's)
  *  within 30 m. An address's full addresses must not disagree. Without a position on either side, a
  *  business's subtitles must be equal. Another name counts only for two addresses within 10 m whose
- *  full addresses don't disagree. */
+ *  full addresses don't disagree. A saved place of unknown kind (`kindUnknown`: an address the web
+ *  saved before `isAddress` existed) is taken as the shown place's kind, under the same title only. */
 export function starMatch(saved: PlaceIdentity, shown: PlaceIdentity): StarMatch | null {
-  if (saved.isAddress !== shown.isAddress) return null
+  const isAddress = saved.kindUnknown ? shown.isAddress : saved.isAddress
+  if (isAddress !== shown.isAddress) return null
   const apart = hasCoordinate(saved) && hasCoordinate(shown) ? distanceMeters(saved, shown) : null
   if (saved.title === shown.title && addressesAgree(saved, shown)) {
     if (apart !== null) {
-      const reach = saved.isAddress ? SAME_ADDRESS_WITHIN
+      const reach = isAddress ? SAME_ADDRESS_WITHIN
         : saved.subtitle === '' || shown.subtitle === '' ? EMPTY_SUBTITLE_WITHIN
         : saved.subtitle === shown.subtitle ? SAME_ADDRESS_WITHIN
         : SAME_SPOT_WITHIN
       if (apart <= reach) return { sameName: true, distance: apart }
-    } else if (saved.isAddress || saved.subtitle === shown.subtitle) {
+    } else if (isAddress || saved.subtitle === shown.subtitle) {
       return { sameName: true, distance: null }
     }
   }
+  // Another name: only an address saved as one (`isSameAddressSpot`), never one of unknown kind.
   if (apart === null || !isSameAddressSpot(saved, shown)) return null
   return { sameName: false, distance: apart }
 }
@@ -178,6 +187,28 @@ export function favoriteMatching(favorites: FavoritePlace[], shown: Placed): Fav
     if (match && (!best || compareStarMatch(match, best.match) < 0)) best = { favorite, match }
   }
   return best?.favorite
+}
+
+/**
+ * `favorites` with `shown`'s address kind and full address written on each favorite of unknown kind
+ * (`kindUnknown`, no address) that is exactly that address: the same title within 10 m. An address
+ * the web saved before `isAddress` existed then lights its star by the usual rule, and the strict
+ * rule (here and iOS's `PlaceIdentity.isSameNamedPlace`, which reads `isAddress` and `address` as
+ * written) sees it as the address it is, so the next sync's collapse merges it with a copy saved
+ * since as an address. Null when nothing changes (`shown` isn't an address, or no favorite matches).
+ */
+export function backfillingAddress(favorites: FavoritePlace[], shown: Placed): FavoritePlace[] | null {
+  const target = identityOf(shown)
+  if (shown.isAddress !== true || !hasCoordinate(target)) return null
+  let changed = false
+  const result = favorites.map((f) => {
+    const saved = identityOf(f)
+    if (!saved.kindUnknown || saved.address !== null || saved.title !== target.title || !hasCoordinate(saved)) return f
+    if (distanceMeters(saved, target) > SAME_SPOT_WITHIN) return f
+    changed = true
+    return { ...f, isAddress: true, address: shown.address ?? null }
+  })
+  return changed ? result : null
 }
 
 /**
@@ -233,13 +264,21 @@ const missing = (v: string | null | undefined) => !v
 type Role = NonNullable<FavoritePlace['role']>
 const roleOf = (f: FavoritePlace): Role | null => f.role || null
 
+/** The colour the person chose (iOS `FavoritePlace.customColorHex`): null when there is none, or
+ *  when it is only the default tint its title gets anyway, in light or dark mode
+ *  (categoryTint.isDefaultColor). Otherwise the stored value as is. */
+export function customColorHex(f: FavoritePlace): string | null {
+  return f.colorHex && !isDefaultColor(f.colorHex, f.title) ? f.colorHex : null
+}
+
 /** `kept` with any custom name, emoji or colour it lacks taken from `dropped`, a copy of the same
- *  place. Its own values always win. */
+ *  place. Its own values always win, and a colour that is only `dropped`'s default isn't given. */
 export function fillingDetails(kept: FavoritePlace, dropped: FavoritePlace): FavoritePlace {
   const filled = { ...kept }
   if (missing(filled.customTitle) && !missing(dropped.customTitle)) filled.customTitle = dropped.customTitle
   if (missing(filled.emoji) && !missing(dropped.emoji)) filled.emoji = dropped.emoji
-  if (missing(filled.colorHex) && !missing(dropped.colorHex)) filled.colorHex = dropped.colorHex
+  const colour = customColorHex(dropped)
+  if (missing(filled.colorHex) && colour) filled.colorHex = colour
   return filled
 }
 
@@ -362,10 +401,12 @@ export function isExactlyWithSameDetails(a: FavoritePlace, b: FavoritePlace): bo
 }
 
 /** Whether `mine` carries every custom name, emoji and colour `theirs` has: each of `theirs` is empty
- *  or equal to `mine`'s (iOS `FavoritePlace.holdsDetails`). */
+ *  or equal to `mine`'s (iOS `FavoritePlace.holdsDetails`). A colour that is only the title's
+ *  default (`customColorHex`) counts as none, on either side. */
 export function holdsDetails(mine: FavoritePlace, theirs: FavoritePlace): boolean {
   const holds = (m: string | null | undefined, t: string | null | undefined) => missing(t) || detail(m) === detail(t)
-  return holds(mine.customTitle, theirs.customTitle) && holds(mine.emoji, theirs.emoji) && holds(mine.colorHex, theirs.colorHex)
+  return holds(mine.customTitle, theirs.customTitle) && holds(mine.emoji, theirs.emoji)
+    && holds(customColorHex(mine), customColorHex(theirs))
 }
 
 /**

@@ -12,7 +12,9 @@ export interface FavoritePlace {
   emoji?: string | null
   role?: 'home' | 'work' | null
   colorHex?: string | null
-  /** Saved from an address card on iOS: reopens as one. Never written by the web, kept as is. */
+  /** Saved from an address: iOS's address card, or a Mapbox result or map tap whose feature_type is
+   *  `address` on the web. Reopens as one. Only `true` is ever written; a business has none, and so
+   *  does an address the web saved before this existed (until `backfillingAddress` fills it in). */
   isAddress?: boolean | null
   /** That address's full address, what tells "100 Main St" in one city from another. */
   address?: string | null
@@ -36,6 +38,10 @@ export interface Place {
   /** A saved address reopened from Favorites (iOS's address card): what its star is matched as. */
   isAddress?: boolean
   address?: string | null
+  /** The favorite this place was opened from (its pin, Saved, or the search card): what its star
+   *  and edits act on while it exists, so two copies of one place holding different roles each open
+   *  their own. Never saved: a new favorite or a recent takes only the place. */
+  favoriteId?: string
 }
 
 export type TravelMode = 'driving' | 'walking' | 'cycling' | 'transit'

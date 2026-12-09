@@ -1,5 +1,7 @@
-import { favoriteFrom, reopenedPlace as reopened, updateFavorite, type FavoritePatch } from './lib/favorites'
-import { favoriteMatching, identityOf, isSameNamedPlace, kept } from './lib/placeIdentity'
+import { favoriteFor, favoriteFrom, removingFavorite, reopenedPlace as reopened, starTap, unsaveQuestion, updateFavorite, type FavoritePatch } from './lib/favorites'
+import { backfillingAddress, identityOf, isSameNamedPlace, kept } from './lib/placeIdentity'
+import { conflictMessage, conflicting, entryKeys, leftOnDevice, takingGuestDetails, withoutSetAside, type GuestConflict } from './lib/guestImport'
+import { ConfirmDialog } from './components/ConfirmDialog'
 import type { User } from '@supabase/supabase-js'
 import type { Map as MapboxMap } from 'mapbox-gl'
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -43,7 +45,7 @@ import {
   discardHeld, heldOffer, heldPending, StorageFailed, persistAccounts, markUserSignOut, userSignedOut, sessionTag, localKey, locked, pushRemote, quarantined, restoreHeld, editGuest, sweepHeld, importLanded, SyncConflict, verifyQuarantine, visibleSnapshot,
   type OwnedSnapshot, type Owner, type Snapshot,
 } from './lib/sync'
-import { newUUID, type Place, type RecentSearch, type Route, type TravelMode } from './lib/types'
+import { newUUID, type FavoritePlace, type Place, type RecentSearch, type Route, type TravelMode } from './lib/types'
 import { decodeView, encodeView, type Stop } from './lib/url'
 import { forgetCamera, rememberCamera } from './lib/camera'
 
@@ -94,6 +96,16 @@ export default function App() {
   // copy and switches to the account's own copy once the session is known.
   const [owned, setOwned] = useState<OwnedSnapshot>(() => ({ owner: null, snap: loadLocal(null) }))
   const [importOffer, setImportOffer] = useState<Snapshot | null>(null)
+  // Guest entries an import this session kept on this device (guestImport.withoutSetAside): not
+  // offered again until the next session, or until they change. Cleared for another account.
+  const setAside = useRef(new Set<string>())
+  /** What the Saved banner offers to import: the guest copy without what was set aside. */
+  const offerable = useCallback(() => withoutSetAside(importable(), setAside.current), [])
+  // Guest favorites an import kept because the account holds the place under another name, emoji or
+  // colour: one question for all of them (iOS pendingGuestConflict).
+  const [conflict, setConflict] = useState<GuestConflict | null>(null)
+  // A favorite holding Home, Work or a custom name whose star was tapped: asked before it goes.
+  const [pendingUnsave, setPendingUnsave] = useState<FavoritePlace | null>(null)
   const [legacyOffer, setLegacyOffer] = useState<Snapshot | null>(null)
   const [syncState, setSyncState] = useState<SyncState>('idle')
   const [view, setView] = useState<View>(initialView)
@@ -296,10 +308,13 @@ export default function App() {
   useEffect(() => {
     setOwned({ owner, snap: loadLocal(owner) })
     if (owner && !persistAccounts()) notify('This browser can’t keep saved-place changes after this tab closes: any not yet synced are lost then.')
-    const offer = owner ? importable() : null
+    setAside.current = new Set()
+    setConflict(null)
+    setPendingUnsave(null)
+    const offer = owner ? offerable() : null
     setImportOffer(offer)
     if (offer) notify('Places saved on this device while signed out can be added to your account from Saved.')
-  }, [owner, notify])
+  }, [owner, notify, offerable])
   // Held edits past their 48 hours leave this browser at startup, whether or not that account
   // signs in again.
   useEffect(() => { void sweepHeld() }, [])
@@ -453,6 +468,9 @@ export default function App() {
     if (!persistAccounts()) {
       const rec = syncOn && hydrated.current === id ? await runSync(id).catch(() => null) : null
       if (!rec || rec.dirty || !rec.base || !importLanded(rec.base, incoming)) {
+        // Added, not yet confirmed by the server: not offered again this session.
+        for (const key of entryKeys(incoming)) setAside.current.add(key)
+        setImportOffer(offerable())
         notify('Added. This browser keeps its signed-out copy of these places until they reach your account.')
         return
       }
@@ -461,16 +479,48 @@ export default function App() {
     // Only what was imported and the account really holds leaves the guest copy (iOS
     // SyncCoordinator.kept): a place another signed-out tab saved meanwhile, a guest copy whose own
     // name, emoji or colour differs from the account's, an address skipped as renamed at one spot,
-    // and a recent pushed past the newest 30 stay, and are offered again.
+    // and a recent pushed past the newest 30 stay.
     const held = kept(incoming, holds.favorites, holds.recents)
     await clearImportable({ ...incoming, favorites: held.favorites, recents: held.recents })
-    setImportOffer(importable())
-  }, [importOffer, commit, syncOn, runSync, notify])
+    // What stayed is kept on this device and not offered again this session (only a place saved
+    // since is). A details conflict gets iOS's choice instead.
+    const left = leftOnDevice(incoming, held)
+    for (const key of entryKeys(left)) setAside.current.add(key)
+    setImportOffer(offerable())
+    const count = left.favorites.length + left.recents.length
+    if (count > 0) notify(`Added. ${count} kept on this device.`)
+    setConflict(conflicting(incoming.favorites, holds.favorites))
+  }, [importOffer, commit, syncOn, runSync, notify, offerable])
   const discardGuestPlaces = useCallback(async () => {
-    const shown = importOffer ?? importable()
+    const shown = importOffer ?? offerable()
     if (shown) await clearImportable(shown)
-    setImportOffer(importable())
-  }, [importOffer])
+    setImportOffer(offerable())
+  }, [importOffer, offerable])
+  /** The conflict question answered (iOS keepAccountVersion / useGuestVersion /
+   *  declineGuestConflict). "Keep account version" takes those guest copies off; "Use this
+   *  browser's version" gives the account's copies their details (takingGuestDetails), then takes
+   *  off the guest copies the account now holds (kept), once stored (and, without Web Locks, once
+   *  the server holds them). "Not now" leaves both as they are, offered again next session. */
+  const resolveConflict = useCallback(async (answered: GuestConflict, choice: 'account' | 'guest' | 'later') => {
+    setConflict((c) => (c === answered ? null : c))
+    const id = ownerRef.current
+    if (choice === 'later' || !id) return
+    let leaving = answered.favorites
+    if (choice === 'guest') {
+      const stored = await commit((s) => ({ favorites: takingGuestDetails(s.favorites, answered.favorites) }))
+      if (!stored || ownerRef.current !== id) return
+      let holds = loadRecord(id).local
+      if (!persistAccounts()) {
+        const rec = syncOn && hydrated.current === id ? await runSync(id).catch(() => null) : null
+        if (!rec || rec.dirty || !rec.base) return
+        holds = rec.base
+      }
+      leaving = kept({ favorites: answered.favorites, recents: [] }, holds.favorites, []).favorites
+    }
+    // Only these guest copies go, and only while unchanged (clearImportable).
+    if (leaving.length) await clearImportable({ favorites: leaving, recents: [], updatedAt: importable()?.updatedAt ?? '' })
+    setImportOffer(offerable())
+  }, [commit, syncOn, runSync, offerable])
   /** Sign-out: any change of this account's that hasn't reached the server is sent first; if that
    *  fails the user is asked before it is dropped. Then the account's copy leaves this device. */
   const signOutClean = useCallback(async () => {
@@ -624,16 +674,34 @@ export default function App() {
   // ---- favorites
   // The nearest saved place by the star's rule (placeIdentity.starMatch): a bank at a saved
   // dentist's spot isn't the dentist, nor a map tap on another branch 60 m away.
-  const favoriteOf = useCallback((p: Place | null) => (p ? favoriteMatching(snapshot.favorites, p) : undefined), [snapshot.favorites])
-  const toggleFavorite = (place: Place) => {
-    const existing = favoriteOf(place)
-    commit((s) => ({
-      favorites: existing
-        ? s.favorites.filter((f) => f.id !== existing.id)
-        : [...s.favorites, favoriteFrom(place)],
-    }))
-    notify(existing ? 'Removed from Saved' : user ? 'Saved. It will appear on your iPhone too.' : 'Saved on this device. Sign in to sync it.')
+  // A place opened from a favorite (its pin, Saved, the search card) acts on that favorite while it
+  // exists (favorites.favoriteFor), so two copies holding different roles each open their own.
+  const favoriteOf = useCallback((p: Place | null) => (p ? favoriteFor(snapshot.favorites, p) : undefined), [snapshot.favorites])
+  const unsave = (favorite: FavoritePlace) => {
+    commit((s) => ({ favorites: removingFavorite(s.favorites, favorite.id) }))
+    notify('Removed from Saved')
   }
+  const toggleFavorite = (place: Place) => {
+    // Home, Work or a custom name is asked about first (iOS toggleUnlessConfirming).
+    const tap = starTap(favoriteOf(place))
+    if (tap.kind === 'confirm') return setPendingUnsave(tap.favorite)
+    if (tap.kind === 'unsave') return unsave(tap.favorite)
+    commit((s) => ({ favorites: [...s.favorites, favoriteFrom(place)] }))
+    notify(user ? 'Saved. It will appear on your iPhone too.' : 'Saved on this device. Sign in to sync it.')
+  }
+  const cancelUnsave = useCallback(() => setPendingUnsave(null), [])
+  const cancelConflict = useCallback(() => { if (conflict) void resolveConflict(conflict, 'later') }, [conflict, resolveConflict])
+  // An address shown that a favorite saved before `isAddress` existed is exactly (the same title
+  // within 10 m): that favorite is written as the address it is (placeIdentity.backfillingAddress),
+  // so the next sync's strict collapse merges it with any copy saved since as an address.
+  const shownPlace = view.kind === 'place' ? view.place : null
+  useEffect(() => {
+    if (!shownPlace?.isAddress || !backfillingAddress(snapshot.favorites, shownPlace)) return
+    void commit((s) => {
+      const next = backfillingAddress(s.favorites, shownPlace)
+      return next ? { favorites: next } : {}
+    })
+  }, [shownPlace, snapshot.favorites, commit])
   const editFavorite = (place: Place, patch: FavoritePatch) => {
     const existing = favoriteOf(place)
     if (!existing) return
@@ -941,6 +1009,22 @@ export default function App() {
       </div>
 
       {toast && <div className="toast" role="status">{toast}</div>}
+      {pendingUnsave && (() => {
+        const q = unsaveQuestion(pendingUnsave)
+        return (
+          <ConfirmDialog title={q.title} message={q.message} onCancel={cancelUnsave} actions={[
+            { label: 'Cancel', onClick: cancelUnsave },
+            { label: 'Remove', kind: 'destructive', onClick: () => { setPendingUnsave(null); unsave(pendingUnsave) } },
+          ]} />
+        )
+      })()}
+      {!pendingUnsave && conflict && (
+        <ConfirmDialog title="Already in your account" message={conflictMessage(conflict)} onCancel={cancelConflict} actions={[
+          { label: 'Not now', onClick: cancelConflict },
+          { label: 'Use this browser’s version', onClick: () => void resolveConflict(conflict, 'guest') },
+          { label: 'Keep account version', kind: 'primary', onClick: () => void resolveConflict(conflict, 'account') },
+        ]} />
+      )}
       {webcam && <TrafficCameraView camera={webcam} onClose={closeWebcam} />}
 
       {/* Tower gates. Update-required wins over maintenance; messages never sit on top of either. */}

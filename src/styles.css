@@ -409,6 +409,9 @@ p { margin: 0; }
 .message-card.warning .message-icon .msym { color: var(--warn); }
 .message-card.critical .message-icon .msym { color: var(--closed); }
 .message-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 8px; }
+.confirm-card .message-actions { flex-wrap: wrap; align-items: center; }
+.confirm-card .gate-primary { margin-top: 0; }
+.gate-danger { display: inline-flex; align-items: center; justify-content: center; height: 46px; padding: 0 22px; border-radius: 23px; background: var(--closed); color: var(--bg); font-weight: 600; font-size: 15px; }
 @media (max-width: 759px) { .banners { top: 112px; right: 8px; } }
 
 /* Kova workspace: ink navigation, sea-glass surfaces, and squared search controls. */

@@ -1,3 +1,4 @@
+import { favoriteMatching } from './placeIdentity'
 import { newUUID, type FavoritePlace, type Place } from './types'
 
 export type FavoritePatch = Partial<Pick<FavoritePlace, 'customTitle' | 'emoji' | 'colorHex' | 'role'>>
@@ -16,13 +17,50 @@ export function sortedFavorites(favorites: FavoritePlace[]): FavoritePlace[] {
 }
 
 /** A saved favorite reopened as a place: under its saved title (its custom name is shown from the
- *  favorite) and with its address, so its star finds it again (placeIdentity.starMatch). */
+ *  favorite), with its address, and naming the favorite (`favoriteId`), so its star and edits act
+ *  on this copy even when another copy of the place holds a different role. */
 export function reopenedPlace(f: FavoritePlace): Place {
   return {
     title: f.title, subtitle: f.subtitle, latitude: f.latitude, longitude: f.longitude,
     ...(f.isAddress === true ? { isAddress: true, address: f.address ?? null } : {}),
+    favoriteId: f.id,
   }
 }
+
+/** The favorite `place` is shown as: the one it was opened from while that still exists, else the
+ *  nearest by the star's rule (placeIdentity.starMatch). */
+export function favoriteFor(favorites: FavoritePlace[], place: Place): FavoritePlace | undefined {
+  const own = place.favoriteId ? favorites.find((f) => f.id === place.favoriteId) : undefined
+  return own ?? favoriteMatching(favorites, place)
+}
+
+/** Whether a star's unsave must be confirmed first (iOS `FavoritesStore.unsavingNeedsConfirmation`):
+ *  the favorite holds Home or Work, or a name the person gave it, which the unsave would lose. A
+ *  plain favorite unsaves at once. */
+export function unsavingNeedsConfirmation(f: FavoritePlace): boolean {
+  return roleLabel(f.role) !== null || (f.customTitle ?? '').trim() !== ''
+}
+
+/** What a tap on a star does (iOS `FavoritesStore.toggleUnlessConfirming`): saves the place when no
+ *  favorite is shown, unsaves a plain one at once, or asks first about one that needs it. */
+export type StarTap = { kind: 'save' } | { kind: 'unsave'; favorite: FavoritePlace } | { kind: 'confirm'; favorite: FavoritePlace }
+export function starTap(shown: FavoritePlace | undefined): StarTap {
+  if (!shown) return { kind: 'save' }
+  return unsavingNeedsConfirmation(shown) ? { kind: 'confirm', favorite: shown } : { kind: 'unsave', favorite: shown }
+}
+
+/** The confirmation's title and message (iOS `UnsaveFavoriteConfirmation`). */
+export function unsaveQuestion(f: FavoritePlace): { title: string; message: string } {
+  const name = f.customTitle || f.title
+  const role = roleLabel(f.role)
+  return {
+    title: `Remove ${name} from Saved?`,
+    message: role ? `It's your ${role}. Removing it also clears your ${role}.` : 'The name you gave it is removed with it.',
+  }
+}
+
+/** A favorite's list without the one with `id`: an unsave acts on exactly that favorite. */
+export const removingFavorite = (favorites: FavoritePlace[], id: string) => favorites.filter((f) => f.id !== id)
 
 /** `place` saved as a new favorite (iOS FavoritesStore.toggle). */
 export function favoriteFrom(place: Place, id = newUUID()): FavoritePlace {

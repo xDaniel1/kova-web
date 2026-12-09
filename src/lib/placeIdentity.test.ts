@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { favoriteFrom, reopenedPlace } from './favorites'
 import {
-  collapsingFavorites, distanceMeters, favoriteMatching, identityOf, isSameNamedPlace, kept, mergingFavorites, newestPerPlace, oneFavoritePerRole,
+  backfillingAddress, collapsingFavorites, distanceMeters, favoriteMatching, identityOf, isSameNamedPlace, kept, mergingFavorites, newestPerPlace, oneFavoritePerRole,
   places, starMatch,
 } from './placeIdentity'
 import { mergeImport, rebasePending, type ServerCopy, type Snapshot } from './sync'
@@ -393,5 +393,61 @@ describe('one favorite per role after a sync merge', () => {
     expect(merged.favorites.map((f) => f.role ?? null)).toEqual(['home', null])
     expect(oneFavoritePerRole([{ ...flat, role: 'home' }, { ...office, role: 'home' }, fav('W', 'x', 1, 1, { role: 'work' })]).map((f) => f.role ?? null))
       .toEqual(['home', null, 'work'])
+  })
+})
+
+describe('an address the web saved before isAddress existed', () => {
+  // Saved from a Mapbox address result by an earlier web build: no isAddress, no address.
+  const fifth = { title: '350 5th Ave', subtitle: '350 5th Ave, New York, NY 10118', latitude: 40.74844, longitude: -73.98566 }
+  const result: Place = { ...fifth, isAddress: true, address: '350 5th Ave, New York, NY 10118, United States' }
+  const legacy = () => fav(fifth.title, fifth.subtitle, fifth.latitude, fifth.longitude, { customTitle: 'Office' })
+
+  it('lights the star for the same address result, under the same title only', () => {
+    const old = legacy()
+    expect(identityOf(old).kindUnknown).toBe(true)
+    expect(favoriteMatching([old], result)?.id).toBe(old.id)
+    // A map tap on the building (its own subtitle), 20 m off: the address reach, as for an address.
+    expect(favoriteMatching([old], { title: fifth.title, subtitle: 'New York, NY 10118', latitude: 40.74862, longitude: -73.98566, isAddress: true, address: null })?.id).toBe(old.id)
+    // Another name at the spot never matches a favorite of unknown kind.
+    expect(favoriteMatching([old], { ...result, title: '350 Fifth Avenue' })).toBeUndefined()
+    // Nor does the same title 150 m away.
+    expect(favoriteMatching([old], { ...result, latitude: 40.74979 })).toBeUndefined()
+    // A business of unknown kind still matches business results as before.
+    const cafe = fav('Joe’s Coffee', '9 Main St', 40.7, -73.9)
+    expect(favoriteMatching([cafe], tap('Joe’s Coffee', 40.70005, -73.9))?.id).toBe(cafe.id)
+    // An address saved as one never matches a business result.
+    expect(favoriteMatching([{ ...old, isAddress: true }], { ...fifth })).toBeUndefined()
+  })
+
+  it('is written as the address it is when that result is shown: the same title within 10 m', () => {
+    const old = legacy()
+    const other = fav('Joe’s Coffee', '9 Main St', 40.7, -73.9)
+    const filled = backfillingAddress([other, old], result)!
+    expect(filled[0]).toBe(other)
+    expect(filled[1]).toEqual({ ...old, isAddress: true, address: result.address })
+    // Nothing to do: already filled, not an address result, another title, or 15 m away.
+    expect(backfillingAddress(filled, result)).toBeNull()
+    expect(backfillingAddress([old], { ...fifth })).toBeNull()
+    expect(backfillingAddress([old], { ...result, title: '352 5th Ave' })).toBeNull()
+    expect(backfillingAddress([old], { ...result, latitude: 40.74858 })).toBeNull()
+    expect(backfillingAddress([fav(fifth.title, fifth.subtitle, 0, 0)], { ...result, latitude: 0, longitude: 0 })).toBeNull()
+    // An address saved as one (or carrying its own address) is never rewritten.
+    expect(backfillingAddress([{ ...old, isAddress: true, address: 'Elsewhere' }], result)).toBeNull()
+  })
+
+  it('then merges with a duplicate saved since by the strict rule, here and on iOS', () => {
+    const old = legacy()
+    const duplicate = favoriteFrom(result, uid())
+    // Before: two kinds, two places (iOS reads a missing isAddress as false too).
+    expect(same(old, duplicate)).toBe(false)
+    expect(collapsingFavorites([old, duplicate])).toHaveLength(2)
+    const [filled] = backfillingAddress([old], result)!
+    // iOS's PlaceIdentity.isSameNamedPlace compares isAddress == true, title, subtitle, address and
+    // 100 m: all now equal, as written to the snapshot.
+    expect(JSON.parse(JSON.stringify(filled))).toMatchObject({ isAddress: true, address: duplicate.address, title: duplicate.title, subtitle: duplicate.subtitle })
+    expect(same(filled, duplicate)).toBe(true)
+    expect(collapsingFavorites([filled, duplicate])).toEqual([filled])
+    // Through a sync: this browser's backfill onto a server copy holding the duplicate.
+    expect(syncMerge(snap([filled]), snap([filled, duplicate])).favorites).toEqual([filled])
   })
 })
