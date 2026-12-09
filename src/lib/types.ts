@@ -12,6 +12,10 @@ export interface FavoritePlace {
   emoji?: string | null
   role?: 'home' | 'work' | null
   colorHex?: string | null
+  /** Saved from an address card on iOS: reopens as one. Never written by the web, kept as is. */
+  isAddress?: boolean | null
+  /** That address's full address, what tells "100 Main St" in one city from another. */
+  address?: string | null
 }
 
 export interface RecentSearch {
@@ -29,6 +33,9 @@ export interface Place {
   latitude: number
   longitude: number
   kind?: string
+  /** A saved address reopened from Favorites (iOS's address card): what its star is matched as. */
+  isAddress?: boolean
+  address?: string | null
 }
 
 export type TravelMode = 'driving' | 'walking' | 'cycling' | 'transit'

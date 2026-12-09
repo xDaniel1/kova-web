@@ -1,5 +1,6 @@
 import { supabase } from './supabase'
 import type { FavoritePlace, RecentSearch } from './types'
+import { collapsingFavorites, mergingFavorites, newestPerPlace } from './placeIdentity'
 
 // Same contract as SupabaseBackend.swift: one row per user in sync_snapshots, holding the
 // whole favorites + recents arrays as JSON, with a database-issued `version` (+1 per change).
@@ -554,28 +555,25 @@ export function clearImportable(shown: Snapshot): Promise<void> {
   })
 }
 
-/** True when `server` already holds every place of `incoming` (importing it again adds nothing). */
+/** True when `server` already holds every place of `incoming`: importing it again adds nothing
+ *  (mergeImport's own rule, so a place it would add under the strict rule never counts as held). */
 export function importLanded(server: Snapshot, incoming: Snapshot): boolean {
-  const has = <T extends { id: string; latitude: number; longitude: number }>(list: T[], x: T) => list.some((y) => y.id === x.id || near(y, x))
-  // A recent older than 30 newer ones is dropped by the import itself (mergeImport keeps 30).
-  const oldest = server.recents.length >= 30 ? Math.min(...server.recents.map((r) => Date.parse(r.date))) : -Infinity
-  return incoming.favorites.every((f) => has(server.favorites, f))
-    && incoming.recents.every((r) => has(server.recents, r) || Date.parse(r.date) < oldest)
+  const favs = new Set(server.favorites.map((f) => f.id))
+  const recs = new Set(server.recents.map((r) => r.id))
+  return mergingFavorites(server.favorites, incoming.favorites).every((f) => favs.has(f.id))
+    && newestPerPlace([...server.recents, ...incoming.recents], MAX_RECENTS).every((r) => recs.has(r.id))
 }
 
-const near = (a: { latitude: number; longitude: number }, b: { latitude: number; longitude: number }) =>
-  Math.abs(a.latitude - b.latitude) < 1e-5 && Math.abs(a.longitude - b.longitude) < 1e-5
+const MAX_RECENTS = 30
 
-/** `incoming` added to `target`: places already there (same id or same spot) are kept as they are.
- *  Recents stay newest first, at most 30. */
+/** `incoming` added to `target` (a guest import, as iOS's): a place already there by id or by the
+ *  strict place rule (placeIdentity.ts) keeps the account's version, and another name at the same
+ *  spot is another place. Recents are one per place, newest first, at most 30. */
 export function mergeImport(target: Snapshot, incoming: Snapshot): Snapshot {
-  const favorites = [...target.favorites]
-  for (const f of incoming.favorites) if (!favorites.some((x) => x.id === f.id || near(x, f))) favorites.push(f)
-  const recents = [...target.recents]
-  for (const r of incoming.recents) if (!recents.some((x) => x.id === r.id || near(x, r))) recents.push(r)
-  recents.sort((a, b) => Date.parse(b.date) - Date.parse(a.date))
+  const favorites = mergingFavorites(target.favorites, incoming.favorites)
+  const recents = newestPerPlace([...target.recents, ...incoming.recents], MAX_RECENTS)
   const newest = Math.max(Date.parse(target.updatedAt) || 0, Date.parse(incoming.updatedAt) || 0)
-  return { favorites, recents: recents.slice(0, 30), updatedAt: new Date(newest).toISOString() }
+  return { favorites, recents, updatedAt: new Date(newest).toISOString() }
 }
 
 export async function fetchRemote(userID: string): Promise<ServerCopy | null> {
@@ -595,7 +593,8 @@ export async function fetchRemote(userID: string): Promise<ServerCopy | null> {
 }
 
 /** `addOnly`: ids in `set` that may only add (held edits merged from a batch that had no base):
- *  never replacing a server entry with that id, nor duplicating one at the same spot. */
+ *  never replacing a server entry with that id. A copy of a place the server holds is then folded
+ *  into the server's entry by the merge's collapse (applyDiff). */
 interface ListEdits<T> { set: T[]; removed: string[]; addOnly?: string[] }
 /** Unsent edits relative to the server copy they were made against: entries added or changed, ids
  *  removed. With no known base (`addOnly`), the local copy can only add what the server lacks. */
@@ -622,23 +621,25 @@ export function diffEdits(base: Snapshot | null, local: Snapshot): Edits {
   }
 }
 
-function applyList<T extends { id: string; latitude: number; longitude: number }>(target: T[], edits: ListEdits<T>, addOnly: boolean): T[] {
+function applyList<T extends { id: string }>(target: T[], edits: ListEdits<T>, addOnly: boolean): T[] {
   const next = new Map(target.map((entry) => [entry.id, entry]))
   for (const id of edits.removed) next.delete(id)
   const onlyAdd = new Set(edits.addOnly ?? [])
   for (const entry of edits.set) {
-    if ((addOnly || onlyAdd.has(entry.id)) && [...next.values()].some((x) => x.id === entry.id || near(x, entry))) continue
+    if ((addOnly || onlyAdd.has(entry.id)) && next.has(entry.id)) continue
     next.set(entry.id, entry)
   }
   return [...next.values()]
 }
 
-/** `edits` applied to `target`, stamped `updatedAt`. Recents stay newest first, at most 30. */
+/** `edits` applied to `target`, stamped `updatedAt`, then collapsed as iOS's sync merge does
+ *  (placeIdentity.ts): one favorite per id or place by the strict rule, grouped over the whole list,
+ *  the earliest kept (the server's before this browser's additions); recents one per place, newest
+ *  first, at most 30. */
 export function applyDiff(target: Snapshot, edits: Edits, updatedAt: string): Snapshot {
   return {
-    favorites: applyList(target.favorites, edits.favorites, edits.addOnly),
-    recents: applyList(target.recents, edits.recents, edits.addOnly)
-      .sort((a, b) => Date.parse(b.date) - Date.parse(a.date)).slice(0, 30),
+    favorites: collapsingFavorites(applyList(target.favorites, edits.favorites, edits.addOnly)),
+    recents: newestPerPlace(applyList(target.recents, edits.recents, edits.addOnly), MAX_RECENTS),
     updatedAt,
   }
 }

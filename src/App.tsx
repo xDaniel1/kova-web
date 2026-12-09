@@ -1,4 +1,5 @@
-import { updateFavorite, type FavoritePatch } from './lib/favorites'
+import { favoriteFrom, reopenedPlace as reopened, updateFavorite, type FavoritePatch } from './lib/favorites'
+import { favoriteMatching, identityOf, isSameNamedPlace } from './lib/placeIdentity'
 import type { User } from '@supabase/supabase-js'
 import type { Map as MapboxMap } from 'mapbox-gl'
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -56,8 +57,6 @@ type View =
 
 const PANEL_WIDTH = 408
 const EDGE = 16
-const samePoint = (a: { latitude: number; longitude: number }, b: { latitude: number; longitude: number }) =>
-  Math.abs(a.latitude - b.latitude) < 1e-5 && Math.abs(a.longitude - b.longitude) < 1e-5
 
 function privateHistoryKey(): string | null {
   const state = history.state as { kovaView?: unknown; owner?: unknown } | null
@@ -543,7 +542,8 @@ export default function App() {
   const addRecent = useCallback((place: Place) => {
     commit((s) => {
       const entry: RecentSearch = { id: newUUID(), title: place.title, subtitle: place.subtitle, latitude: place.latitude, longitude: place.longitude, date: new Date().toISOString() }
-      return { recents: [entry, ...s.recents.filter((r) => !samePoint(r, place))].slice(0, 30) }
+      // The strict place rule, as a sync merge uses: another name at the spot is another place.
+      return { recents: [entry, ...s.recents.filter((r) => !isSameNamedPlace(identityOf(r), identityOf(entry)))].slice(0, 30) }
     })
   }, [commit])
 
@@ -616,13 +616,15 @@ export default function App() {
   }, [view])
 
   // ---- favorites
-  const favoriteOf = useCallback((p: Place | null) => (p ? snapshot.favorites.find((f) => samePoint(f, p)) : undefined), [snapshot.favorites])
+  // The nearest saved place by the star's rule (placeIdentity.starMatch): a bank at a saved
+  // dentist's spot isn't the dentist, nor a map tap on another branch 60 m away.
+  const favoriteOf = useCallback((p: Place | null) => (p ? favoriteMatching(snapshot.favorites, p) : undefined), [snapshot.favorites])
   const toggleFavorite = (place: Place) => {
     const existing = favoriteOf(place)
     commit((s) => ({
       favorites: existing
         ? s.favorites.filter((f) => f.id !== existing.id)
-        : [...s.favorites, { id: newUUID(), title: place.title, subtitle: place.subtitle, latitude: place.latitude, longitude: place.longitude }],
+        : [...s.favorites, favoriteFrom(place)],
     }))
     notify(existing ? 'Removed from Saved' : user ? 'Saved. It will appear on your iPhone too.' : 'Saved on this device. Sign in to sync it.')
   }
@@ -804,7 +806,7 @@ export default function App() {
               try { openPlace(await retrieve(s)) } catch { notify('Could not open that place.') }
             }}
             onSubmit={(q) => runSearch(q)}
-            onFavorite={(f) => openPlace({ title: f.customTitle || f.title, subtitle: f.subtitle, latitude: f.latitude, longitude: f.longitude })}
+            onFavorite={(f) => openPlace(reopened(f))}
             onRecent={(r) => openPlace(r)}
             onDirections={() => startDirections()}
             onClose={closePanel}
@@ -888,7 +890,7 @@ export default function App() {
               onDiscardImport={discardGuestPlaces}
               legacyCount={legacyOffer ? legacyOffer.favorites.length + legacyOffer.recents.length : 0}
               onDiscardLegacy={discardLegacyPlaces}
-              onPick={(f) => openPlace({ title: f.customTitle || f.title, subtitle: f.subtitle, latitude: f.latitude, longitude: f.longitude }, { back: { kind: 'saved' } as View })}
+              onPick={(f) => openPlace(reopened(f), { back: { kind: 'saved' } as View })}
               onRemove={(f) => commit((s) => ({ favorites: s.favorites.filter((x) => x.id !== f.id) }))}
             />
           )}

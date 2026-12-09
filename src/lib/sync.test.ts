@@ -241,8 +241,9 @@ describe('importing places saved while signed out', () => {
     const incoming = withFav('g', '2026-11-01T00:00:00Z', 45)
     expect(importLanded(copy(['a'], '2026-12-01T00:00:00.000Z', 1), incoming)).toBe(false)
     expect(importLanded({ ...copy(['a'], '2026-12-01T00:00:00.000Z', 1), favorites: [fav('a', 41), fav('g', 45)] }, incoming)).toBe(true)
-    // Same spot under another id (merged, not duplicated) counts too.
-    expect(importLanded({ ...copy([], '2026-12-01T00:00:00.000Z', 1), favorites: [fav('other', 45)] }, incoming)).toBe(true)
+    // The same place under another id (merged, not duplicated) counts too; another name at the spot doesn't.
+    expect(importLanded({ ...copy([], '2026-12-01T00:00:00.000Z', 1), favorites: [{ ...fav('other', 45), title: 'g' }] }, incoming)).toBe(true)
+    expect(importLanded({ ...copy([], '2026-12-01T00:00:00.000Z', 1), favorites: [fav('other', 45)] }, incoming)).toBe(false)
   })
   it('a place another signed-out tab saves while the account write is queued survives the import', async () => {
     const shown = withFav('guest', '2026-11-01T00:00:00Z', 40)
@@ -268,16 +269,17 @@ describe('importing places saved while signed out', () => {
     await Promise.all([guestBusy, clear, save])
     expect(importable()?.favorites.map((f) => f.id)).toEqual(['newest'])
   })
-  it('adds only places the account doesn’t have (by id or spot), keeps recents newest first', () => {
+  it('adds only places the account doesn’t have (by id or the strict place rule), keeps recents newest first', () => {
     const account: Snapshot = { favorites: [fav('a', 40, -73)], recents: [recent('r1', '2026-11-03T00:00:00Z')], updatedAt: '2026-11-03T00:00:00Z' }
     const guest: Snapshot = {
-      favorites: [fav('a', 1, 1), fav('same-spot', 40, -73), fav('new', 45, -70)],
+      favorites: [fav('a', 40.0002, -73), { ...fav('same-place', 40, -73), title: 'a' }, fav('other-name', 40, -73), fav('new', 45, -70)],
       recents: [recent('r2', '2026-11-04T00:00:00Z', 42), recent('r1', '2026-11-01T00:00:00Z')],
       updatedAt: '2026-11-04T00:00:00Z',
     }
     const merged = mergeImport(account, guest)
-    expect(merged.favorites.map((f) => f.id)).toEqual(['a', 'new'])
+    expect(merged.favorites.map((f) => f.id)).toEqual(['a', 'other-name', 'new']) // another name at the spot is another place
     expect(merged.recents.map((r) => r.id)).toEqual(['r2', 'r1'])
+    expect(merged.recents[1].date).toBe('2026-11-03T00:00:00Z') // one per place: its newest visit
     expect(merged.favorites[0].latitude).toBe(40) // the account's own entry wins
   })
 })
@@ -334,11 +336,11 @@ describe('restored add-only entries while unsent', () => {
     storage.set('kova.held.v3.user.r', JSON.stringify({ v: 4, batches: [{ heldAt: Date.now() - 1_000, edits: { addOnly: true, favorites: { set: [fav('n1', 47), fav('n2', 48)], removed: [] }, recents: { set: [], removed: [] } } }] }))
     await restoreHeld('r', (await heldOffer('r'))!)
     expect(loadRecord('r').addOnly!.favorites.sort()).toEqual(['n1', 'n2'])
-    // Before the push lands, another device writes 'n1' (its own version) and a place at n2's spot.
-    server.row = { ...server.row!, favorites: [fav('a', 40), { ...fav('n1', 47), title: 'device n1' }, { ...fav('other', 48) }], version: 2 }
+    // Before the push lands, another device writes 'n1' (its own version) and n2's place under its own id.
+    server.row = { ...server.row!, favorites: [fav('a', 40), { ...fav('n1', 47), title: 'device n1' }, { ...fav('other', 48), title: 'n2' }], version: 2 }
     const rec = await syncAccount('r', server.deps)
     expect(server.row!.favorites.find((f) => f.id === 'n1')!.title).toBe('device n1') // not replaced
-    expect(ids(server.row!).sort()).toEqual(['a', 'n1', 'other']) // n2 skipped (same spot as 'other')
+    expect(ids(server.row!).sort()).toEqual(['a', 'n1', 'other']) // n2 folded into the same place on the server
     expect(rec.addOnly).toBeUndefined() // landed: nothing add-only left
   })
   it('an add-only entry the user then edits is theirs, and is sent as edited', async () => {
@@ -543,10 +545,12 @@ describe('rebasing unsent edits onto a newer server copy', () => {
     expect(out.updatedAt).toBe('2026-12-04T00:00:00.000Z')
   })
   it('without a recorded base nothing on the server is changed or lost: missing places are added', () => {
-    const local: Snapshot = { favorites: [{ ...fav('phone', 45), title: 'Old name' }, fav('mine', 44), fav('dupe', 45)], recents: [], updatedAt: '2026-12-02T00:00:00.000Z' }
+    // 'dupe' is the server's 'phone' saved again (same name and spot); 'bank' is another name there.
+    const local: Snapshot = { favorites: [{ ...fav('phone', 45), title: 'Old name' }, fav('mine', 44), { ...fav('dupe', 45), title: 'phone', emoji: '☕️' }, { ...fav('bank', 45), title: 'bank' }], recents: [], updatedAt: '2026-12-02T00:00:00.000Z' }
     const remote: Snapshot = { favorites: [fav('phone', 45)], recents: [], updatedAt: '2026-12-03T00:00:00.000Z' }
     const out = rebasePending(null, local, remote, '2026-12-04T00:00:00.000Z')
-    expect(out.favorites.map((f) => [f.id, f.title])).toEqual([['phone', 'phone'], ['mine', 'mine']])
+    expect(out.favorites.map((f) => [f.id, f.title])).toEqual([['phone', 'phone'], ['mine', 'mine'], ['bank', 'bank']])
+    expect(out.favorites[0].emoji).toBe('☕️') // the server's copy kept, filled from the folded one
   })
   it('an unchanged server copy (same version) takes the local copy as is, order included', () => {
     const local: Snapshot = { favorites: [fav('b'), fav('a')], recents: [], updatedAt: '2026-12-02T00:00:00.000Z' }
@@ -770,7 +774,7 @@ describe('a session that ended without the user asking', () => {
     // Batch 2 was an ordinary edit: it renames nothing of the server's but adds 'n2'.
     const bSpot = loadLocal('user-a').favorites.find((f) => f.id === 'b')!
     storage.set('kova.held.v3.user.user-a', JSON.stringify({ v: 4, batches: [
-      { heldAt: now - 2_000, edits: noBase([{ ...fav('a', 10), title: 'stale a' }, { ...fav('dup', 0), latitude: bSpot.latitude, longitude: bSpot.longitude }, fav('n1', 11)]) },
+      { heldAt: now - 2_000, edits: noBase([{ ...fav('a', 10), title: 'stale a' }, { ...fav('dup', 0), title: bSpot.title, latitude: bSpot.latitude, longitude: bSpot.longitude }, fav('n1', 11)]) },
       { heldAt: now - 1_000, edits: plain([fav('n2', 12)]) },
     ] }))
     const offer = (await heldOffer('user-a'))!
@@ -778,7 +782,7 @@ describe('a session that ended without the user asking', () => {
     expect(offer.edits.favorites.addOnly?.sort()).toEqual(['a', 'dup', 'n1'])
     const rec = await restoreHeld('user-a', offer)
     expect(rec.local.favorites.find((f) => f.id === 'a')!.title).not.toBe('stale a') // the server's 'a' kept
-    expect(ids(rec.local).sort()).toEqual(['a', 'b', 'n1', 'n2']) // 'dup' (same spot as 'b') skipped
+    expect(ids(rec.local).sort()).toEqual(['a', 'b', 'n1', 'n2']) // 'dup' (the same place as 'b') folded into it
   })
   it('a later ordinary edit of an add-only entry is applied normally', () => {
     const now = Date.now()
