@@ -7,6 +7,9 @@ const seen = new Set<string>()
 let budget = 10
 
 export async function reportError(message: string, stack?: string): Promise<void> {
+  // Automated browsers (Playwright end-to-end runs, Lighthouse, crawlers) are not users: their errors would
+  // land in production's client_errors. Same gate as the Tower check-in (reportClient in remote.ts).
+  if (typeof navigator !== 'undefined' && navigator.webdriver) return
   const key = message.slice(0, 200)
   if (seen.has(key) || budget <= 0) return
   seen.add(key)
