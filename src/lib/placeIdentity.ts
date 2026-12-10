@@ -22,9 +22,10 @@ export interface PlaceIdentity {
   address: string | null
   latitude: number
   longitude: number
-  /** A favorite saved with no `isAddress` at all (a web favorite from before it existed, or any
-   *  business: neither app writes `false`). The strict rule reads it as not an address, as iOS
-   *  does; only a star (`starMatch`) lets it match an address under the same title. */
+  /** A favorite saved with no `isAddress` at all (a web favorite from before it existed, or an iOS
+   *  business: iOS never writes `false`, the web does since review round 17). The strict rule reads
+   *  it as not an address, as iOS does; only a star (`starMatch`) lets it match an address under
+   *  the same title. An explicit `false` is a known business, as on iOS. */
   kindUnknown?: boolean
 }
 
@@ -58,6 +59,16 @@ export function identityOf(p: Placed): PlaceIdentity {
     latitude: p.latitude, longitude: p.longitude,
     ...(p.isAddress === undefined || p.isAddress === null ? { kindUnknown: true } : {}),
   }
+}
+
+/** Whether two strings are equal as Swift's `==` compares them, by canonical equivalence (an "é"
+ *  as one character equals "e" plus a combining accent): both in Unicode NFC. Null and undefined
+ *  are one value (Swift's nil) and never equal a string, even an empty one. For every comparison
+ *  that mirrors a Swift `==` on a title, custom name, emoji, subtitle, full address or shown name
+ *  outside `identityOf` (which already normalises). */
+export function sameText(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (a == null || b == null) return a == b
+  return a === b || a.normalize('NFC') === b.normalize('NFC')
 }
 
 /** A real position: finite, on the globe, and not the 0,0 an empty one decodes as. */
@@ -199,10 +210,13 @@ export function favoriteMatching(favorites: FavoritePlace[], shown: Placed): Fav
  * `address` as written) sees it as the address it is, so the next sync's collapse merges it with a
  * copy saved since as an address.
  *
- * Never on a passive view, and never under another subtitle: neither app writes `isAddress` for a
- * business, so "unknown kind" covers every business too, and an iPhone business named after its
- * street line ("30 Rockefeller Plaza", "Office building · Midtown") must not turn into Mapbox's
- * address result 6 m away. Null when nothing changes.
+ * Never on a passive view, and never under another subtitle: iOS writes no `isAddress` for a
+ * business, so "unknown kind" covers an iPhone business too, and one named after its street line
+ * ("30 Rockefeller Plaza", "Office building · Midtown") must not turn into Mapbox's address result
+ * 6 m away. Never on a favorite saved with `isAddress: false` (every non-address the web saves now,
+ * favorites.favoriteFrom): a web business whose subtitle is Mapbox's full address, like the
+ * address's own, under its street line ("432 Park Avenue") would pass every other test here.
+ * Null when nothing changes.
  */
 export function backfillingAddress(favorites: FavoritePlace[], shown: Placed, favoriteId: string): FavoritePlace[] | null {
   const target = identityOf(shown)
@@ -337,14 +351,24 @@ export function newestPerPlace(items: RecentSearch[], max: number): RecentSearch
  * rule, applied to both lists as one (`places`), so neither list's order changes what is kept. An
  * address the list holds renamed at one spot is skipped too (`sameSpotMatchIndex`: the one address
  * here it can be; an ambiguous one is added), never a business under another name. That copy's
- * name, emoji and colour aren't given to another name, only a full address the copy here lacks
- * (`fillingAddress`).
+ * name, emoji, colour and full address aren't given to another name: only a copy here shown under
+ * the same name takes a full address it lacks (`fillingAddress`). Under another name it waits for
+ * the person's choice (`conflicting`, "Use this browser's version").
  * The account's version wins, but a copy skipped by id or by the strict rule gives the copy here any
  * custom name, emoji or colour it lacks (`fillingDetails`). A Home or Work nothing here holds moves from a skipped copy to the
  * copy here only when that has no role; a copy holding a role that would otherwise be lost is
  * added instead (under a new id when its id is already here). A role this list holds stays put.
  */
 export function mergingFavorites(existing: FavoritePlace[], incoming: FavoritePlace[]): FavoritePlace[] {
+  return mergingFavoritesRecordingSpots(existing, incoming).favorites
+}
+
+/** `mergingFavorites`, also returning which entry here (its id) each incoming copy skipped at one
+ *  spot was matched to (iOS `FavoritesStore.mergingRecordingSpots`): resolved against `existing`,
+ *  before this import added anything, so the copies it adds (a guest's Home at the same door) never
+ *  make the match ambiguous afterwards (`kept`, `conflicting`, and "Use this browser's version"). */
+export function mergingFavoritesRecordingSpots(existing: FavoritePlace[], incoming: FavoritePlace[]): { favorites: FavoritePlace[]; spots: SpotMatches } {
+  const spots: [guestId: string, accountId: string][] = []
   const placeOf = new Array<number>(existing.length + incoming.length).fill(0)
   places([...existing, ...incoming], (f) => f.id, sameFavorite).forEach((members, place) => {
     for (const i of members) placeOf[i] = place
@@ -377,21 +401,25 @@ export function mergingFavorites(existing: FavoritePlace[], incoming: FavoritePl
     }
     // An address renamed at one spot, with no role to carry, and only for the one entry here it can
     // be (`sameSpotMatchIndex`: an ambiguous copy is added as its own, by the strict rule). Its name,
-    // emoji and colour stay on its guest copy (`kept`), never given to another name; a full address
-    // the entry here lacks is filled (`fillingAddress`), so taking the guest copy off loses nothing.
-    // Only this list's own entries pick the match. A second guest copy whose full address no longer
-    // agrees with the one filled is another building: it is added.
+    // emoji and colour stay on its guest copy (`kept`), never given to another name, and so does its
+    // full address: only an entry here shown under the same name takes one it lacks
+    // (`fillingAddress`), so taking that guest copy off loses nothing. Under another name it may be
+    // the next house ("102 Main St" seven metres from "100 Main St"), and the entry here changes only
+    // by the person's choice. Only this list's own entries pick the match, recorded for what follows
+    // the import. A second guest copy whose full address no longer agrees with one filled is another
+    // building: it is added.
     if (role === null) {
       const spot = sameSpotMatchIndex(item, existing)
       if (spot !== null && isSameAddressSpot(identityOf(result[spot]), identityOf(item))) {
-        result[spot] = fillingAddress(result[spot], item)
+        if (sameText(displayTitle(result[spot]), displayTitle(item))) result[spot] = fillingAddress(result[spot], item)
+        spots.push([item.id, result[spot].id])
         return
       }
     }
     result.push(item)
     resultPlace.push(place)
   })
-  return result
+  return { favorites: result, spots: Object.fromEntries(spots) }
 }
 
 /** At most one favorite per role (iOS `SyncSnapshot.oneFavoritePerRole`): two devices can each make
@@ -410,20 +438,18 @@ export function oneFavoritePerRole(items: FavoritePlace[]): FavoritePlace[] {
   })
 }
 
-const detail = (v: string | null | undefined) => v ?? null
-
 /** This exact place with the same custom name, emoji and colour (iOS
  *  `FavoritePlace.isExactlyWithSameDetails`). Home and Work aren't compared. */
 export function isExactlyWithSameDetails(a: FavoritePlace, b: FavoritePlace): boolean {
-  return isExactly(identityOf(a), identityOf(b)) && detail(a.customTitle) === detail(b.customTitle)
-    && detail(a.emoji) === detail(b.emoji) && detail(a.colorHex) === detail(b.colorHex)
+  return isExactly(identityOf(a), identityOf(b)) && sameText(a.customTitle, b.customTitle)
+    && sameText(a.emoji, b.emoji) && sameText(a.colorHex, b.colorHex)
 }
 
 /** Whether `mine` carries every custom name, emoji and colour `theirs` has: each of `theirs` is empty
  *  or equal to `mine`'s (iOS `FavoritePlace.holdsDetails`). A colour that is only the title's
  *  default (`customColorHex`) counts as none, on either side. */
 export function holdsDetails(mine: FavoritePlace, theirs: FavoritePlace): boolean {
-  const holds = (m: string | null | undefined, t: string | null | undefined) => missing(t) || detail(m) === detail(t)
+  const holds = (m: string | null | undefined, t: string | null | undefined) => missing(t) || sameText(m, t)
   return holds(mine.customTitle, theirs.customTitle) && holds(mine.emoji, theirs.emoji)
     && holds(customColorHex(mine), customColorHex(theirs))
 }
@@ -437,8 +463,8 @@ export function holdsDetails(mine: FavoritePlace, theirs: FavoritePlace): boolea
  *  Parkway Dr" green, "10 Pkwy Dr" pink), and judging the colour taken from `theirs` by `mine`'s
  *  title (`customColorHex`) would count it as none and never hold it. */
 export function holdsAtSameSpot(mine: FavoritePlace, theirs: FavoritePlace): boolean {
-  const holds = (m: string | null | undefined, t: string | null | undefined) => missing(t) || detail(m) === detail(t)
-  return isSameAddressSpot(identityOf(mine), identityOf(theirs)) && displayTitle(mine) === displayTitle(theirs)
+  const holds = (m: string | null | undefined, t: string | null | undefined) => missing(t) || sameText(m, t)
+  return isSameAddressSpot(identityOf(mine), identityOf(theirs)) && sameText(displayTitle(mine), displayTitle(theirs))
     && holds(mine.address, theirs.address) && holds(mine.customTitle, theirs.customTitle) && holds(mine.emoji, theirs.emoji)
     && holds(mine.colorHex, customColorHex(theirs))
 }
@@ -456,10 +482,10 @@ export function sameSpotMatchIndex(guest: FavoritePlace, favorites: FavoritePlac
   const at = identityOf(guest)
   let candidates = favorites.flatMap((f, i) => (isSameAddressSpot(identityOf(f), at) ? [i] : []))
   if (guest.address) {
-    const sameAddress = candidates.filter((i) => favorites[i].address === guest.address)
+    const sameAddress = candidates.filter((i) => sameText(favorites[i].address, guest.address))
     if (sameAddress.length) candidates = sameAddress
   }
-  const sameName = candidates.filter((i) => displayTitle(favorites[i]) === displayTitle(guest))
+  const sameName = candidates.filter((i) => sameText(displayTitle(favorites[i]), displayTitle(guest)))
   if (sameName.length) candidates = sameName
   return candidates.length === 1 ? candidates[0] : null
 }
@@ -470,12 +496,44 @@ export function sameSpotMatch(guest: FavoritePlace, favorites: FavoritePlace[]):
   return index === null ? null : favorites[index]
 }
 
-/** `account` with the full address `guest` has when its own is unknown (iOS
- *  `FavoritePlace.fillingAddress`): what a guest import gives the account's copy of a guest address
- *  it skipped at one spot (`mergingFavorites`), so taking the guest copy off loses nothing. Only an
- *  address whose full address is unknown takes one: two that differ aren't one spot. */
+/** Which account favorite (by id) each guest copy (by id) a guest import skipped at one spot was
+ *  matched to (iOS `FavoritePlace.SpotMatches`, `mergingFavoritesRecordingSpots`). The import
+ *  resolves the match against the account's list before it, so a guest copy it adds beside it (a
+ *  Home at the same door) can't make the match ambiguous afterwards. Built with
+ *  `Object.fromEntries` and read with `recordedSpot`, so no id is ever taken for an inherited key. */
+export type SpotMatches = Readonly<Record<string, string>>
+
+/** The account favorite's id `spots` records for `guestId`, if any. */
+export function recordedSpot(spots: SpotMatches, guestId: string): string | undefined {
+  return Object.prototype.hasOwnProperty.call(spots, guestId) ? spots[guestId] : undefined
+}
+
+/** `sameSpotMatchIndex`, but for a guest copy the import recorded a match for (`spots`): that
+ *  favorite while it is still at `guest`'s spot (`isSameAddressSpot`), else null, never another
+ *  one, so nothing the import didn't pick is named or renamed. Without a recorded match, as
+ *  `sameSpotMatchIndex` (iOS `FavoritePlace.sameSpotMatchIndex(in:recorded:)`). */
+export function sameSpotMatchIndexRecorded(guest: FavoritePlace, favorites: FavoritePlace[], spots: SpotMatches): number | null {
+  const id = recordedSpot(spots, guest.id)
+  if (id === undefined) return sameSpotMatchIndex(guest, favorites)
+  const at = identityOf(guest)
+  const index = favorites.findIndex((f) => f.id === id && isSameAddressSpot(identityOf(f), at))
+  return index < 0 ? null : index
+}
+
+/** The favorite `sameSpotMatchIndexRecorded` picks (iOS `FavoritePlace.sameSpotMatch(in:recorded:)`). */
+export function sameSpotMatchRecorded(guest: FavoritePlace, favorites: FavoritePlace[], spots: SpotMatches): FavoritePlace | null {
+  const index = sameSpotMatchIndexRecorded(guest, favorites, spots)
+  return index === null ? null : favorites[index]
+}
+
+/** `account` with the full address `guest` has when its own is unknown (null or absent: Swift's
+ *  nil; iOS `FavoritePlace.fillingAddress`): what a guest import gives the account's copy of a guest
+ *  address it skipped at one spot under the same shown name (`mergingFavorites`), so taking the
+ *  guest copy off loses nothing, and what "Use this browser's version" gives one under another name
+ *  (`takingDetailsAtSameSpot`). Only an address whose full address is unknown takes one: two that
+ *  differ (an empty one included, as `isSameAddressSpot` reads it) aren't one spot. */
 export function fillingAddress(account: FavoritePlace, guest: FavoritePlace): FavoritePlace {
-  return missing(account.address) && !missing(guest.address) ? { ...account, address: guest.address } : account
+  return account.address == null && !missing(guest.address) ? { ...account, address: guest.address } : account
 }
 
 /**
@@ -490,17 +548,20 @@ export function fillingAddress(account: FavoritePlace, guest: FavoritePlace): Fa
  * matching id alone isn't enough. An address the import skipped as renamed at one spot (whose
  * details aren't given to another name) counts only once the one account address it can be
  * (`sameSpotMatch`) shows it under the guest copy's name with its full address and all its details
- * (`holdsAtSameSpot`, what "Use this browser's version" gives it); until then it stays and is
- * offered as a choice (`conflicting`). An ambiguous copy has no such match.
+ * (`holdsAtSameSpot`, what "Use this browser's version" gives it). That address is the one the import
+ * recorded (`spots`, `sameSpotMatchRecorded`), not one resolved again against a list the import
+ * itself added to; until then it stays and is offered as a choice (`conflicting`). An ambiguous
+ * copy has no such match.
  */
 export function kept(
   offered: { favorites: FavoritePlace[]; recents: RecentSearch[] },
   favorites: FavoritePlace[],
   recents: RecentSearch[],
+  spots: SpotMatches = {},
 ): { favorites: FavoritePlace[]; recents: RecentSearch[] } {
   const keptFavorites = offered.favorites.filter((o) => {
     if (favorites.some((f) => isExactlyWithSameDetails(f, o) || (sameFavorite(f, o) && holdsDetails(f, o)))) return true
-    const match = sameSpotMatch(o, favorites)
+    const match = sameSpotMatchRecorded(o, favorites, spots)
     return match !== null && holdsAtSameSpot(match, o)
   })
   const all = [...recents, ...offered.recents]

@@ -1,6 +1,6 @@
 import { supabase } from './supabase'
 import type { FavoritePlace, RecentSearch } from './types'
-import { collapsingFavorites, mergingFavorites, newestPerPlace, oneFavoritePerRole } from './placeIdentity'
+import { collapsingFavorites, mergingFavorites, mergingFavoritesRecordingSpots, newestPerPlace, oneFavoritePerRole, type SpotMatches } from './placeIdentity'
 
 // Same contract as SupabaseBackend.swift: one row per user in sync_snapshots, holding the
 // whole favorites + recents arrays as JSON, with a database-issued `version` (+1 per change).
@@ -586,12 +586,21 @@ const MAX_RECENTS = 30
 
 /** `incoming` added to `target` (a guest import, as iOS's): a place already there by id or by the
  *  strict place rule (placeIdentity.ts) keeps the account's version, and another name at the same
- *  spot is another place. Recents are one per place, newest first, at most 30. */
+ *  spot is another place, except an address the one account address there was renamed from
+ *  (placeIdentity.mergingFavorites). Recents are one per place, newest first, at most 30. */
 export function mergeImport(target: Snapshot, incoming: Snapshot): Snapshot {
-  const favorites = mergingFavorites(target.favorites, incoming.favorites)
+  return mergeImportRecordingSpots(target, incoming).snapshot
+}
+
+/** `mergeImport`, also returning which account favorite each guest copy it skipped at one spot was
+ *  matched to (placeIdentity.mergingFavoritesRecordingSpots; iOS `importFavorites`' return), for
+ *  `kept`, `conflicting` and "Use this browser's version" after the import. Kept apart from the
+ *  snapshot, so it is never stored with the account's copy. */
+export function mergeImportRecordingSpots(target: Snapshot, incoming: Snapshot): { snapshot: Snapshot; spots: SpotMatches } {
+  const { favorites, spots } = mergingFavoritesRecordingSpots(target.favorites, incoming.favorites)
   const recents = newestPerPlace([...target.recents, ...incoming.recents], MAX_RECENTS)
   const newest = Math.max(Date.parse(target.updatedAt) || 0, Date.parse(incoming.updatedAt) || 0)
-  return { favorites, recents, updatedAt: new Date(newest).toISOString() }
+  return { snapshot: { favorites, recents, updatedAt: new Date(newest).toISOString() }, spots }
 }
 
 export async function fetchRemote(userID: string): Promise<ServerCopy | null> {

@@ -13,8 +13,10 @@ export interface FavoritePlace {
   role?: 'home' | 'work' | null
   colorHex?: string | null
   /** Saved from an address: iOS's address card, or a Mapbox result or map tap whose feature_type is
-   *  `address` on the web. Reopens as one. Only `true` is ever written; a business has none, and so
-   *  does an address the web saved before this existed (until `backfillingAddress` fills it in). */
+   *  `address` on the web. Reopens as one. iOS writes only `true` (a business has none); the web
+   *  writes `false` for everything else it saves (favorites.favoriteFrom), and both apps read `false`
+   *  as none. Missing on the web's own older saves: an address saved before this existed (until
+   *  `backfillingAddress` fills it in), or a business. */
   isAddress?: boolean | null
   /** That address's full address, what tells "100 Main St" in one city from another. */
   address?: string | null

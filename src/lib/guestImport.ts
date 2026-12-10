@@ -1,10 +1,11 @@
-import { customColorHex, fillingAddress, holdsAtSameSpot, holdsDetails, identityOf, isExactlyWithSameDetails, isSameNamedPlace, kept, sameSpotMatch, sameSpotMatchIndex } from './placeIdentity'
+import { customColorHex, fillingAddress, holdsAtSameSpot, holdsDetails, identityOf, isExactlyWithSameDetails, isSameNamedPlace, kept, sameSpotMatchIndexRecorded, sameSpotMatchRecorded, sameText, type SpotMatches } from './placeIdentity'
 import type { Snapshot } from './sync'
 import { displayTitle, newUUID, type FavoritePlace } from './types'
 
 // What a guest import leaves on this device, and the choice it offers when the account already
 // holds a guest favorite another way (iOS SyncCoordinator `conflicting`, `keepAccountVersion`,
-// `useGuestVersion`, `accountCopy`, FavoritesStore `takingDetails`; integration/build-85 at 67d132f2).
+// `useGuestVersion`, `accountCopy`, FavoritesStore `takingDetails`, ProfileSheet
+// `guestConflictMessage`; integration/build-85 at 4c5dd468).
 
 /** One guest entry exactly as stored: what clearImportable matches, so a key names that entry only
  *  until it changes. */
@@ -36,10 +37,13 @@ export const entryKeys = (snap: Pick<Snapshot, 'favorites' | 'recents'>): string
 const sameNamed = (a: FavoritePlace, b: FavoritePlace) => isSameNamedPlace(identityOf(a), identityOf(b))
 
 /** Guest favorites the account already holds as the same place (the strict rule) under another
- *  name, emoji or colour, or as an address renamed at one spot, and whether any of them differs by
- *  name (for the wording). `accountNames[i]` is the name the account shows its copy of
- *  `favorites[i]` under (`accountCopy`), so the prompt says which favorite each choice changes. */
-export interface GuestConflict { favorites: FavoritePlace[]; renamed: boolean; accountNames: string[] }
+ *  name, emoji or colour, or as an address renamed at one spot. `accountNames[i]` is the name the
+ *  account shows its copy of `favorites[i]` under (`accountCopy`), so the prompt says which favorite
+ *  each choice changes. `spots`: the account favorite the import matched each of them it skipped at
+ *  one spot to (`mergingFavoritesRecordingSpots`), so "Use this browser's version" changes that one.
+ *  It belongs to the account it was imported into, and goes with the question (cleared with it on an
+ *  account change or sign-out). */
+export interface GuestConflict { favorites: FavoritePlace[]; accountNames: string[]; spots: SpotMatches }
 
 /** The guest favorites `kept` leaves on the guest list only because the account's copy of that
  *  place has another name, emoji or colour of its own (iOS `SyncCoordinator.conflicting`): the same
@@ -47,50 +51,51 @@ export interface GuestConflict { favorites: FavoritePlace[]; renamed: boolean; a
  *  as renamed at one spot, the one account address it can be (`sameSpotMatch`), that the account
  *  shows under another name or with other details (`holdsAtSameSpot`). A place the account doesn't
  *  hold at all isn't one, nor is an ambiguous copy (the import added it as its own). Left out,
- *  either would stay on the guest list and be offered at every sign-in. Null when there is none. */
-export function conflicting(offered: FavoritePlace[], favorites: FavoritePlace[]): GuestConflict | null {
-  const held = new Set(kept({ favorites: offered, recents: [] }, favorites, []).favorites)
-  const conflicts = offered.filter((o) => !held.has(o) && accountCopy(o, favorites) !== null)
+ *  either would stay on the guest list and be offered at every sign-in. `spots`: the matches the
+ *  import recorded (`sameSpotMatchRecorded`); the conflict keeps only those of the copies it offers.
+ *  Null when there is none. */
+export function conflicting(offered: FavoritePlace[], favorites: FavoritePlace[], spots: SpotMatches = {}): GuestConflict | null {
+  const held = new Set(kept({ favorites: offered, recents: [] }, favorites, [], spots).favorites)
+  const conflicts = offered.filter((o) => !held.has(o) && accountCopy(o, favorites, spots) !== null)
   if (conflicts.length === 0) return null
+  const ids = new Set(conflicts.map((g) => g.id))
   return {
     favorites: conflicts,
-    renamed: conflicts.some((g) => isRenamed(g, favorites)),
-    accountNames: conflicts.map((g) => displayTitle(accountCopy(g, favorites) ?? g)),
+    accountNames: conflicts.map((g) => displayTitle(accountCopy(g, favorites, spots) ?? g)),
+    spots: Object.fromEntries(Object.entries(spots).filter(([guest]) => ids.has(guest))),
   }
 }
 
 /** The account's copy of `guest` that a conflict choice concerns and "Use this browser's version"
  *  changes (`takingGuestDetails`; iOS `SyncCoordinator.accountCopy`): the first of the same place by
- *  the strict rule, else the one address at its spot (`sameSpotMatch`); null when neither. */
-export function accountCopy(guest: FavoritePlace, favorites: FavoritePlace[]): FavoritePlace | null {
-  return favorites.find((f) => sameNamed(f, guest)) ?? sameSpotMatch(guest, favorites)
+ *  the strict rule, else the one address at its spot (`sameSpotMatchRecorded`, the one the import
+ *  recorded when it recorded one); null when neither. */
+export function accountCopy(guest: FavoritePlace, favorites: FavoritePlace[], spots: SpotMatches = {}): FavoritePlace | null {
+  return favorites.find((f) => sameNamed(f, guest)) ?? sameSpotMatchRecorded(guest, favorites, spots)
 }
 
-/** Whether the account's copy of `guest` has another custom name than the guest copy's, or (an
- *  address at one spot the strict rule doesn't match) shows another name (iOS `isRenamed`). */
-function isRenamed(guest: FavoritePlace, favorites: FavoritePlace[]): boolean {
-  if (!favorites.some((f) => sameNamed(f, guest))) {
-    const match = sameSpotMatch(guest, favorites)
-    return match !== null && displayTitle(match) !== displayTitle(guest)
-  }
-  if (!guest.customTitle) return false
-  return favorites.some((f) => sameNamed(f, guest) && f.customTitle !== guest.customTitle)
-}
+/** How many favorites the conflict prompt names before "and N more" (iOS
+ *  `ProfileSheet.conflictNamesShown`). */
+export const CONFLICT_NAMES_SHOWN = 3
 
 /** The prompt's message (iOS `ProfileSheet.guestConflictMessage`): names each favorite the choice
  *  concerns and, when the account shows it under another name, the name it is saved as there, so
  *  the person knows which favorite "Use this browser's version" changes: "“100 Main Street” is
- *  already in your account as “102 Main St”." */
+ *  already in your account as “102 Main St”." At most `CONFLICT_NAMES_SHOWN` are named, then "and N
+ *  more", so a long list keeps the dialog readable. */
 export function conflictMessage(conflict: GuestConflict): string {
   const quoted = (name: string) => `\u201C${name}\u201D`
   const count = Math.min(conflict.favorites.length, conflict.accountNames.length) // Swift's zip
   const pairs = conflict.favorites.slice(0, count).map((f, i) => ({ guest: displayTitle(f), account: conflict.accountNames[i] }))
   if (pairs.length === 1) {
     const [pair] = pairs
-    return `${quoted(pair.guest)} is already in your account ${pair.guest === pair.account ? 'with another pin' : `as ${quoted(pair.account)}`}.`
+    return `${quoted(pair.guest)} is already in your account ${sameText(pair.guest, pair.account) ? 'with another pin' : `as ${quoted(pair.account)}`}.`
   }
-  const how = pairs.some((p) => p.guest !== p.account) ? 'under another name' : 'with another pin'
-  const list = pairs.map((p) => (p.guest === p.account ? quoted(p.guest) : `${quoted(p.guest)} as ${quoted(p.account)}`))
+  const how = pairs.some((p) => !sameText(p.guest, p.account)) ? 'under another name' : 'with another pin'
+  const list = pairs.slice(0, CONFLICT_NAMES_SHOWN)
+    .map((p) => (sameText(p.guest, p.account) ? quoted(p.guest) : `${quoted(p.guest)} as ${quoted(p.account)}`))
+  const more = pairs.length - list.length
+  if (more > 0) list.push(`and ${more} more`)
   return `${pairs.length} favorites are already in your account ${how}: ${list.join(', ')}.`
 }
 
@@ -113,7 +118,7 @@ export function takingDetails(account: FavoritePlace, guest: FavoritePlace): Fav
  *  (`customColorHex`). */
 export function takingDetailsAtSameSpot(account: FavoritePlace, guest: FavoritePlace): FavoritePlace {
   const taken = { ...fillingAddress(takingDetails(account, guest), guest) }
-  if (displayTitle(taken) !== displayTitle(guest)) taken.customTitle = displayTitle(guest)
+  if (!sameText(displayTitle(taken), displayTitle(guest))) taken.customTitle = displayTitle(guest)
   return taken
 }
 
@@ -123,12 +128,13 @@ export function takingDetailsAtSameSpot(account: FavoritePlace, guest: FavoriteP
  *  which the import skipped) takes them, the guest copy's shown name and a full address it lacks
  *  (`takingDetailsAtSameSpot`), unless it already holds them (`holdsAtSameSpot`). An ambiguous guest
  *  copy (more than one address here could be meant) changes nothing. The match is resolved against
- *  `existing`, so the guest list's order never picks another one. Two guest copies at one spot under
+ *  `existing`, so the guest list's order never picks another one, and a match the import recorded
+ *  (`spots`, `sameSpotMatchIndexRecorded`) is the one it picks. Two guest copies at one spot under
  *  two shown names can't both be the one address here: the first in guest order renames it, and
  *  each later one is added as its own favorite (without a role this list already holds), so neither
  *  stays on the guest list to be offered again and nothing is lost. Otherwise nothing is added or
  *  removed, and roles stay. */
-export function takingGuestDetails(existing: FavoritePlace[], guest: FavoritePlace[]): FavoritePlace[] {
+export function takingGuestDetails(existing: FavoritePlace[], guest: FavoritePlace[], spots: SpotMatches = {}): FavoritePlace[] {
   const result = [...existing]
   const renamedAtSpot = new Set<number>()
   for (const item of guest) {
@@ -138,9 +144,9 @@ export function takingGuestDetails(existing: FavoritePlace[], guest: FavoritePla
       result[named] = takingDetails(result[named], item)
       continue
     }
-    const spot = sameSpotMatchIndex(item, existing)
+    const spot = sameSpotMatchIndexRecorded(item, existing, spots)
     if (spot === null) continue
-    if (renamedAtSpot.has(spot) && displayTitle(result[spot]) !== displayTitle(item)) {
+    if (renamedAtSpot.has(spot) && !sameText(displayTitle(result[spot]), displayTitle(item))) {
       if (result.some((f) => isExactlyWithSameDetails(f, item))) continue
       let added = result.some((f) => f.id === item.id) ? { ...item, id: newUUID() } : item
       if (added.role && result.some((f) => (f.role || null) === added.role)) added = { ...added, role: null }

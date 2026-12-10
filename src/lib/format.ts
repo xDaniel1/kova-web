@@ -40,8 +40,9 @@ export function websiteLink(raw: string | undefined | null): { href: string; lab
 
 /** `s` without leading and trailing whitespace as Swift's `trimmingCharacters(in:
  *  .whitespacesAndNewlines)` reads it: space separators (Zs), tab, line feed through carriage return,
- *  U+0085 and the line and paragraph separators. Unlike JS `.trim()`, it strips U+0085 and keeps
- *  U+FEFF, so a title the two apps compare trims the same way on both. */
+ *  U+0085, the line and paragraph separators, and U+200B ZERO WIDTH SPACE, which Foundation's set
+ *  holds though it isn't Zs. Unlike JS `.trim()`, it strips U+0085 and U+200B and keeps U+FEFF, so a
+ *  title the two apps compare trims the same way on both. */
 export function swiftTrim(s: string): string {
-  return s.replace(/^[\p{Zs}\t\n\v\f\r\u0085\u2028\u2029]+|[\p{Zs}\t\n\v\f\r\u0085\u2028\u2029]+$/gu, '')
+  return s.replace(/^[\p{Zs}\t\n\v\f\r\u0085\u200B\u2028\u2029]+|[\p{Zs}\t\n\v\f\r\u0085\u200B\u2028\u2029]+$/gu, '')
 }

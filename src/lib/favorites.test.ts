@@ -36,6 +36,7 @@ describe('unsaving from the star (iOS toggleUnlessConfirming)', () => {
     // Whitespace as Swift trims it: NEL is, the BOM isn't.
     expect(unsavingNeedsConfirmation({ ...plain, customTitle: '\u0085' })).toBe(false)
     expect(unsavingNeedsConfirmation({ ...plain, customTitle: '\uFEFF' })).toBe(true)
+    expect(unsavingNeedsConfirmation({ ...plain, customTitle: '\u200B' })).toBe(false) // as Foundation trims it
     expect(unsavingNeedsConfirmation({ ...plain, emoji: '☕', colorHex: '#ff0000' })).toBe(false)
     expect(unsavingNeedsConfirmation({ ...plain, role: 'home' })).toBe(true)
     expect(unsavingNeedsConfirmation({ ...plain, role: 'work' })).toBe(true)

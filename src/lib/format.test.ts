@@ -50,6 +50,10 @@ describe('swiftTrim (Swift trimmingCharacters(in: .whitespacesAndNewlines))', ()
     expect(swiftTrim('\u2028\u2029\u00A0\u3000\t\n\v\f\r home \u202F\u205F')).toBe('home')
     expect(swiftTrim('my  home')).toBe('my  home')
     expect(swiftTrim(' \u0085 ')).toBe('')
+    // U+200B ZERO WIDTH SPACE is in Foundation's .whitespacesAndNewlines, though not Zs.
+    expect(swiftTrim('\u200BHome\u200B')).toBe('Home')
+    expect(swiftTrim('\u200B')).toBe('')
+    expect(swiftTrim('Ho\u200Bme')).toBe('Ho\u200Bme')
     // JS .trim() disagrees on exactly these two.
     expect('home\u0085'.trim()).toBe('home\u0085')
     expect('\uFEFFhome'.trim()).toBe('home')

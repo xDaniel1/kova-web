@@ -1,5 +1,5 @@
 import { favoriteFor, favoriteFrom, removingFavorite, reopenedPlace as reopened, starTap, unsaveQuestion, updateFavorite, type FavoritePatch } from './lib/favorites'
-import { backfillingAddress, identityOf, isSameNamedPlace, kept } from './lib/placeIdentity'
+import { backfillingAddress, identityOf, isSameNamedPlace, kept, type SpotMatches } from './lib/placeIdentity'
 import { conflictMessage, conflicting, entryKeys, leftOnDevice, passAnswers, takingGuestDetails, withoutSetAside, type GuestConflict, type PendingRemoval } from './lib/guestImport'
 import { ConfirmDialog } from './components/ConfirmDialog'
 import type { User } from '@supabase/supabase-js'
@@ -41,7 +41,7 @@ import { deleteReport, fetchReports, flagReport, type Bounds, type TrafficReport
 import { fetchRoutes } from './lib/routing'
 import { endedSession, persistedSession, sessionIdOf, signOut, supabase, tidiedAuthURL } from './lib/supabase'
 import {
-  claimLegacy, clearImportable, discardQuarantine, endAccount, fetchRemote, importable, listReadCount, setSessionCheck, loadLocal, loadRecord, mergeImport, editLocal, syncAccount, ClockAhead,
+  claimLegacy, clearImportable, discardQuarantine, endAccount, fetchRemote, importable, listReadCount, setSessionCheck, loadLocal, loadRecord, mergeImportRecordingSpots, editLocal, syncAccount, ClockAhead,
   discardHeld, heldOffer, heldPending, StorageFailed, persistAccounts, markUserSignOut, userSignedOut, sessionTag, localKey, locked, pushRemote, quarantined, restoreHeld, editGuest, sweepHeld, importLanded, SyncConflict, verifyQuarantine, visibleSnapshot,
   type OwnedSnapshot, type Owner, type Snapshot,
 } from './lib/sync'
@@ -462,14 +462,21 @@ export default function App() {
     // signed-out copy and are offered again afterwards.
     const incoming = importOffer
     if (!incoming || !ownerRef.current) return
-    // The guest copy goes only once the account's copy holding them is stored.
+    // The guest copy goes only once the account's copy holding them is stored. `spots`: which
+    // account favorite each guest copy it skipped at one spot was matched to (iOS importFavorites'
+    // return), resolved against the account's copy the import was applied to: what `kept`,
+    // `conflicting` and the choice resolve those copies to. Only this call holds it (and the
+    // question it asks), so it never reaches another account.
+    const importedInto = ownerRef.current
+    let spots: SpotMatches = {}
     const stored = await commit((s) => {
-      const merged = mergeImport(s, incoming)
-      return { favorites: merged.favorites, recents: merged.recents }
+      const merged = mergeImportRecordingSpots(s, incoming)
+      spots = merged.spots
+      return { favorites: merged.snapshot.favorites, recents: merged.snapshot.recents }
     })
     if (!stored) return
     const id = ownerRef.current
-    if (!id) return
+    if (!id || id !== importedInto) return
     // What the account now holds: its stored copy, or without Web Locks (the account's copy lives
     // only in this tab's memory) the server copy a clean sync returned holding every imported place.
     let holds: Snapshot = loadRecord(id).local
@@ -494,8 +501,10 @@ export default function App() {
     // SyncCoordinator.kept): a place another signed-out tab saved meanwhile, a guest copy whose own
     // name, emoji or colour differs from the account's, an address skipped as renamed at one spot,
     // and a recent pushed past the newest 30 stay.
-    const held = kept(incoming, holds.favorites, holds.recents)
+    const held = kept(incoming, holds.favorites, holds.recents, spots)
     await clearImportable({ ...incoming, favorites: held.favorites, recents: held.recents })
+    // Signed out or another account meanwhile: its question (and the matches) aren't asked there.
+    if (ownerRef.current !== id) return
     // What stayed is kept on this device and not offered again this session (only a place saved
     // since is). A details conflict gets iOS's choice instead.
     const left = leftOnDevice(incoming, held)
@@ -503,7 +512,7 @@ export default function App() {
     setImportOffer(offerable())
     const count = left.favorites.length + left.recents.length
     if (count > 0) notify(`Added. ${count} kept on this device.`)
-    setConflict(conflicting(incoming.favorites, holds.favorites))
+    setConflict(conflicting(incoming.favorites, holds.favorites, spots))
   }, [importOffer, commit, syncOn, runSync, notify, offerable])
   const discardGuestPlaces = useCallback(async () => {
     const shown = importOffer ?? offerable()
@@ -521,7 +530,7 @@ export default function App() {
     if (choice === 'later' || !id) return
     let leaving = answered.favorites
     if (choice === 'guest') {
-      const stored = await commit((s) => ({ favorites: takingGuestDetails(s.favorites, answered.favorites) }))
+      const stored = await commit((s) => ({ favorites: takingGuestDetails(s.favorites, answered.favorites, answered.spots) }))
       if (!stored || ownerRef.current !== id) return
       let holds = loadRecord(id).local
       if (!persistAccounts()) {
@@ -535,7 +544,7 @@ export default function App() {
         if (!answers || !rec || rec.dirty || !rec.base) return
         holds = rec.base
       }
-      leaving = kept({ favorites: answered.favorites, recents: [] }, holds.favorites, []).favorites
+      leaving = kept({ favorites: answered.favorites, recents: [] }, holds.favorites, [], answered.spots).favorites
     }
     // Only these guest copies go, and only while unchanged (clearImportable).
     if (leaving.length) await clearImportable({ favorites: leaving, recents: [], updatedAt: importable()?.updatedAt ?? '' })

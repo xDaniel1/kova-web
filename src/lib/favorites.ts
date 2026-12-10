@@ -71,10 +71,15 @@ export function unsaveQuestion(f: FavoritePlace): { title: string; message: stri
 /** A favorite's list without the one with `id`: an unsave acts on exactly that favorite. */
 export const removingFavorite = (favorites: FavoritePlace[], id: string) => favorites.filter((f) => f.id !== id)
 
-/** `place` saved as a new favorite (iOS FavoritesStore.toggle). */
+/** `place` saved as a new favorite (iOS FavoritesStore.toggle). Its kind is always written: an
+ *  address with its full address, anything else `isAddress: false`. iOS reads `false` exactly as it
+ *  reads none (`isAddress == true` everywhere it decides), but here a missing kind is an address
+ *  saved before `isAddress` existed (`identityOf`'s `kindUnknown`), which an edit from that
+ *  address's card can backfill (`backfillingAddress`). A business saved here under its street line
+ *  ("432 Park Avenue", whose subtitle is Mapbox's full address) must never become that address. */
 export function favoriteFrom(place: Place, id = newUUID()): FavoritePlace {
   return {
     id, title: place.title, subtitle: place.subtitle, latitude: place.latitude, longitude: place.longitude,
-    ...(place.isAddress ? { isAddress: true, address: place.address ?? null } : {}),
+    ...(place.isAddress ? { isAddress: true, address: place.address ?? null } : { isAddress: false }),
   }
 }

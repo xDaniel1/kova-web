@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   LEGACY_KEY, QUARANTINE_KEY, claimLegacy, clearImportable, commitTo, discardQuarantine, forgetUser, importable, loadLocal, loadRecord, editLocal, saveGuest,
-  localKey, mergeImport, pushRemote, quarantined, rebasePending, SyncConflict, ClockAhead, SyncPaused, syncAccount, holdPending, heldPending, clearHeld, restoreHeld, sweepHeld, editGuest, importLanded,
+  localKey, mergeImport, mergeImportRecordingSpots, pushRemote, quarantined, rebasePending, SyncConflict, ClockAhead, SyncPaused, syncAccount, holdPending, heldPending, clearHeld, restoreHeld, sweepHeld, editGuest, importLanded,
   markUserSignOut, userSignedOut, sessionTag, resetClockSkew, listReadCount, setSessionCheck, endAccount, locked, heldOffer, HeldChanged, discardHeld, StorageFailed, syncNow, HELD_FOR_MS, verifyQuarantine, visibleSnapshot, type ServerCopy, type Snapshot, type SyncDeps,
 } from './sync'
 import { supabase, tidiedAuthURL } from './supabase'
@@ -928,7 +928,7 @@ describe('"Use this browser’s version" during a sync', () => {
     const server = fakeServer({ favorites: [accountCafe], recents: [], updatedAt: '2026-12-01T00:00:00.000Z', version: 1 })
     await syncAccount('u', server.deps, { fetchFirst: true })
     const conflict = conflicting([guestCafe], loadRecord('u').local.favorites)
-    expect(conflict).toEqual({ favorites: [guestCafe], renamed: true, accountNames: ['Work coffee'] })
+    expect(conflict).toEqual({ favorites: [guestCafe], accountNames: ['Work coffee'], spots: {} })
 
     // A pass with something to send reads the record, then waits on the server; the choice is made
     // and stored meanwhile.
@@ -1001,5 +1001,59 @@ describe('iOS round 16: an ambiguous guest address through an import and a sync'
     expect(held.favorites).toEqual([guestCopy])
     await clearImportable({ ...incoming, favorites: held.favorites, recents: held.recents })
     expect(importable()).toBeNull() // the guest copy comes off, and nothing is offered at the next sign-in
+  })
+})
+
+// iOS Build 85 round 17 (integration/build-85 at 4c5dd468): AccountIsolationTests
+// testANeighboursFullAddressWaitsForTheChoiceThroughASync.
+describe('iOS round 17: a neighbour’s full address through an import and a sync', () => {
+  beforeEach(() => resetClockSkew())
+  it('waits for the choice: the server never gets it from the import or "Keep account version" (testANeighboursFullAddressWaitsForTheChoiceThroughASync)', async () => {
+    const full = '102 Main St, Springfield, IL 62701'
+    for (const useGuest of [true, false]) {
+      const u = useGuest ? 'u-guest' : 'u-account'
+      const account100: FavoritePlace = { id: 'A100', title: '100 Main St', subtitle: '', latitude: 40.75360, longitude: -73.98380, isAddress: true, address: null }
+      const guest102: FavoritePlace = { id: 'G102', title: '102 Main St', subtitle: '', latitude: 40.75360 + 7 / 111_000, longitude: -73.98380, isAddress: true, address: full }
+      await saveGuest({ favorites: [guest102], recents: [], updatedAt: '2026-11-01T00:00:00.000Z' })
+      const server = fakeServer({ favorites: [account100], recents: [], updatedAt: '2026-12-01T00:00:00.000Z', version: 1 })
+      await syncAccount(u, server.deps, { fetchFirst: true })
+      // The import, as App.importGuestPlaces runs it: merged and stored (recording the match), synced,
+      // then only what the account holds leaves the guest copy, and the rest is asked about.
+      const incoming = importable()!
+      let spots = {}
+      await editLocal(u, (s) => {
+        const merged = mergeImportRecordingSpots(s, incoming)
+        spots = merged.spots
+        return { favorites: merged.snapshot.favorites, recents: merged.snapshot.recents }
+      })
+      expect(spots).toEqual({ G102: 'A100' })
+      const pass = await syncAccount(u, server.deps)
+      expect(pass.dirty).toBe(false)
+      expect(server.row!.favorites).toEqual([account100]) // the import gives the server no neighbour's address
+      expect(loadRecord(u).local.favorites).toEqual([account100])
+      const held = kept(incoming, pass.base!.favorites, pass.base!.recents, spots)
+      expect(held.favorites).toEqual([])
+      await clearImportable({ ...incoming, favorites: held.favorites, recents: held.recents })
+      const conflict = conflicting(incoming.favorites, pass.base!.favorites, spots)
+      expect(conflict).toEqual({ favorites: [guest102], accountNames: ['100 Main St'], spots: { G102: 'A100' } })
+
+      // The choice, as App.resolveConflict runs it.
+      let leaving = conflict!.favorites
+      if (useGuest) {
+        await editLocal(u, (s) => ({ favorites: takingGuestDetails(s.favorites, conflict!.favorites, conflict!.spots) }))
+        const after = await syncAccount(u, server.deps)
+        expect(after.dirty).toBe(false)
+        expect(server.row!.favorites.map((f) => f.id)).toEqual(['A100']) // nothing added
+        expect(server.row!.favorites.map((f) => f.address)).toEqual([full]) // the person chose it
+        expect(server.row!.favorites.map(displayTitle)).toEqual(['102 Main St'])
+        leaving = kept({ favorites: conflict!.favorites, recents: [] }, after.base!.favorites, [], conflict!.spots).favorites
+      } else {
+        const after = await syncAccount(u, server.deps)
+        expect(server.row!.favorites).toEqual([account100]) // the account's copy is unchanged
+        expect(after.base!.favorites).toEqual([account100])
+      }
+      await clearImportable({ favorites: leaving, recents: [], updatedAt: importable()?.updatedAt ?? '' })
+      expect(importable()).toBeNull() // either way it comes off
+    }
   })
 })

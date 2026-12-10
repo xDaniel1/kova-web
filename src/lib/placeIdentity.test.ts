@@ -458,6 +458,25 @@ describe('an address the web saved before isAddress existed', () => {
     }
     expect(distanceMeters(rock, rockAddress)).toBeLessThan(10)
     expect(backfillingAddress([rock], rockAddress, rock.id)).toBeNull()
+
+    // Review L2: a POI the web saves under its street line, whose subtitle is Mapbox's full address
+    // (as an address result's is), within 10 m of the address result. Written as a business
+    // (`isAddress: false`), it is a known kind and never backfilled.
+    const parkPOI: Place = { title: '432 Park Avenue', subtitle: '432 Park Avenue, New York, NY 10022', latitude: 40.76164, longitude: -73.97197, kind: 'building' }
+    const saved = favoriteFrom(parkPOI, 'POI')
+    expect(saved.isAddress).toBe(false)
+    expect(identityOf(saved).kindUnknown).toBeUndefined()
+    expect(distanceMeters(saved, towerAddress)).toBeLessThan(10)
+    expect(backfillingAddress([saved], towerAddress, saved.id)).toBeNull()
+    // The same save from before this change (no kind written) still is: the gap this closes.
+    const { isAddress: _unwritten, ...older } = saved
+    expect(backfillingAddress([older], towerAddress, older.id)?.[0].isAddress).toBe(true)
+    // `false` reads as iOS reads it: not an address, by the strict rule and the star alike.
+    expect(identityOf(saved).isAddress).toBe(identityOf(older).isAddress)
+    expect(favoriteMatching([saved], towerAddress)).toBeUndefined() // a business never lights an address's star
+    expect(favoriteMatching([saved], parkPOI)?.id).toBe('POI')
+    // An address result is still saved as one.
+    expect(favoriteFrom(towerAddress, 'ADDR')).toMatchObject({ isAddress: true, address: towerAddress.address })
     // So the business result still lights its star, and starring it saves no duplicate.
     expect(favoriteMatching([rock], { title: rock.title, subtitle: rock.subtitle, latitude: rock.latitude, longitude: rock.longitude })?.id).toBe(rock.id)
   })
