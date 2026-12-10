@@ -75,15 +75,24 @@ export async function mockGoogle(context: BrowserContext, { sortPhotos = false }
   if (!sortPhotos) await context.addInitScript(() => Object.defineProperty(navigator, 'connection', { configurable: true, value: { saveData: true } }))
 }
 
+/** Backstop: no e2e check-in may reach Tower's real database (it would record a fake install). The app
+ *  skips check-ins in automated browsers; a spec that turns that off must mock the call itself, and its
+ *  page.route() wins over this context route. Covers report_client_hour and its fallback report_client. */
+async function mockCheckIn(context: BrowserContext): Promise<void> {
+  await context.route('**/rest/v1/rpc/report_client*', (route) => route.fulfill({ status: 204, body: '' }))
+}
+
 export const test = base.extend<{ sortPhotos: boolean; googleMock: void }>({
   sortPhotos: [false, { option: true }],
   googleMock: [async ({ context, browser, sortPhotos }, use) => {
     await mockGoogle(context, { sortPhotos })
+    await mockCheckIn(context)
     // Contexts a test opens itself (browser.newContext) are mocked too.
     const newContext = browser.newContext
     browser.newContext = async function (this: typeof browser, ...args: Parameters<typeof newContext>) {
       const created = await newContext.apply(this, args)
       await mockGoogle(created, { sortPhotos })
+      await mockCheckIn(created)
       return created
     } as typeof newContext
     try {

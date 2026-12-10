@@ -93,15 +93,15 @@ test('the web app reports its version to Tower', async ({ page }) => {
   await page.addInitScript(() => Object.defineProperty(Navigator.prototype, 'webdriver', { get: () => false }))
   await page.route('**/rest/v1/app_config*', (r) => r.fulfill({ json: [] }))
   await page.route('**/rest/v1/app_messages*', (r) => r.fulfill({ json: [] }))
-  let endpoint = ''
+  const endpoints: string[] = []
   await page.route('**/rest/v1/rpc/report_client*', (r) => {
-    endpoint = new URL(r.request().url()).pathname.split('/').pop() ?? ''
+    endpoints.push(new URL(r.request().url()).pathname.split('/').pop() ?? '')
     body = r.request().postDataJSON()
     return r.fulfill({ status: 204, body: '' })
   })
   await page.goto('/')
   await expect.poll(() => body?.platform).toBe('web')
-  expect(endpoint).toBe('report_client_hour')
+  expect(endpoints).toEqual(['report_client_hour'])
   expect(Number.isInteger(body!.utc_offset_minutes)).toBe(true)
   expect(body!.app_version).toBe(version)
   expect(body!.install_id).toMatch(/^[0-9a-f-]{36}$/)
