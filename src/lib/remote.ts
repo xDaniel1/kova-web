@@ -292,7 +292,8 @@ export const utcHour = (now: Date) => now.toISOString().slice(0, 13)
 
 /** Minutes east of UTC (New York in winter is -300), or null outside the range Tower accepts (-12:00 to +14:00). */
 export function utcOffsetMinutes(now: Date): number | null {
-  const m = -now.getTimezoneOffset() || 0 // UTC gives -0; send 0
+  const raw = -now.getTimezoneOffset()
+  const m = raw === 0 ? 0 : raw // UTC gives -0; send 0 (NaN stays NaN and is refused below)
   return Number.isInteger(m) && m >= -720 && m <= 840 ? m : null
 }
 
