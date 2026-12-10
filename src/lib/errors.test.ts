@@ -28,6 +28,17 @@ describe('reportError', () => {
     expect(insert).not.toHaveBeenCalled()
   })
 
+  it('a skipped report uses up neither the dedupe nor the budget', async () => {
+    const nav = { webdriver: true, userAgent: 'HeadlessChrome' }
+    Object.defineProperty(globalThis, 'navigator', { value: nav, configurable: true })
+    const { reportError } = await import('./errors')
+    for (let i = 0; i < 12; i++) await reportError(`skipped ${i}`)
+    await reportError('boom')
+    nav.webdriver = false
+    await reportError('boom')
+    expect(insert).toHaveBeenCalledTimes(1)
+  })
+
   it('reports once per message for a person', async () => {
     Object.defineProperty(globalThis, 'navigator', { value: { webdriver: false, userAgent: 'Mozilla/5.0 Chrome/130.0' }, configurable: true })
     const { reportError } = await import('./errors')
