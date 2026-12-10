@@ -7,7 +7,7 @@
   - Until Tower's migration 0028 is applied, the first answer is "function not found" (404 PGRST202), and the page falls back to `report_client` for the rest of the visit.
   - The hour is remembered only after Tower accepts the check-in, so a failed one is retried on the next return. Automated browsers still never check in.
   - A page that opens hidden (a background tab, a prerender) checks in only once it is shown. The schedule lives in `src/hooks/remoteRefresh.ts`, tested without a browser.
-- **CI runs on Node 24.** Node 22 has no `navigator.locks`, so the sync tests fell back to memory-only storage and leaked into each other (#44).
+- **CI runs on Node 24**, as local development does. Node 22 has no `navigator.locks`, so the account-sync tests coming with #43 would fall back to memory-only storage there and leak into each other (#44).
 - **Lower Google cost.**
   - **Place panel:** looks places up with a free id-only search and then one Details call. Before, it used an Atmosphere Text Search.
   - **Lists:** ask for Pro fields only, so results rows no longer show stars or hours. The place panel still does.

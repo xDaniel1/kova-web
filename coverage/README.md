@@ -64,7 +64,7 @@ The initial New Shoreham audit failure was a harness error: `types=place` exclud
 
 ## Reproduce
 
-Use Node 22 and the existing `VITE_MAPBOX_TOKEN` environment variable or local `.env.local`. The script calls paid provider services and runs sequentially with request timeouts. It exits nonzero on gaps; it does not silently skip failures or retry them into passes.
+Use Node 24 and the existing `VITE_MAPBOX_TOKEN` environment variable or local `.env.local`. The script calls paid provider services and runs sequentially with request timeouts. It exits nonzero on gaps; it does not silently skip failures or retry them into passes.
 
 ```sh
 npm run audit:us
