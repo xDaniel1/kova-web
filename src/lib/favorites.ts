@@ -5,6 +5,14 @@ import { newUUID, type FavoritePlace, type Place } from './types'
 export type FavoritePatch = Partial<Pick<FavoritePlace, 'customTitle' | 'emoji' | 'colorHex' | 'role'>>
 export const roleLabel = (role: unknown): string | null => role === 'home' ? 'Home' : role === 'work' ? 'Work' : null
 
+/** The colour the editor saves (iOS `EditFavoriteSheet.savedColorHex`): exactly the one picked, even
+ *  one that is some title's default (Home and Work are drawn blue and the rest by their shown name,
+ *  so stripping it would change what the person sees), else the one the favorite already had,
+ *  unchanged. Only the sync merge reads a title's default as no colour (placeIdentity.customColorHex). */
+export function savedColorHex(picked: string | null, favorite: Pick<FavoritePlace, 'colorHex'>): string | null {
+  return picked ?? favorite.colorHex ?? null
+}
+
 /** Like iOS FavoritesStore.update: assigning a role removes it from its previous holder. */
 export function updateFavorite(favorites: FavoritePlace[], id: string, patch: FavoritePatch): FavoritePlace[] {
   if (!favorites.some((f) => f.id === id)) return favorites

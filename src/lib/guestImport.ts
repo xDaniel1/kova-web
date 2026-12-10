@@ -1,10 +1,10 @@
-import { customColorHex, holdsDetails, identityOf, isSameNamedPlace, kept } from './placeIdentity'
+import { customColorHex, holdsAtSameSpot, holdsDetails, identityOf, isSameAddressSpot, isSameNamedPlace, kept } from './placeIdentity'
 import type { Snapshot } from './sync'
-import type { FavoritePlace } from './types'
+import { displayTitle, type FavoritePlace } from './types'
 
 // What a guest import leaves on this device, and the choice it offers when the account already
 // holds a guest favorite another way (iOS SyncCoordinator `conflicting`, `keepAccountVersion`,
-// `useGuestVersion`, FavoritesStore `takingDetails`; integration/build-85 at c8981061).
+// `useGuestVersion`, FavoritesStore `takingDetails`; integration/build-85 at 0cbad91f).
 
 /** One guest entry exactly as stored: what clearImportable matches, so a key names that entry only
  *  until it changes. */
@@ -34,20 +34,34 @@ export function leftOnDevice(offered: Snapshot, cleared: Pick<Snapshot, 'favorit
 export const entryKeys = (snap: Pick<Snapshot, 'favorites' | 'recents'>): string[] => [...snap.favorites, ...snap.recents].map(keyOf)
 
 const sameNamed = (a: FavoritePlace, b: FavoritePlace) => isSameNamedPlace(identityOf(a), identityOf(b))
+const sameSpot = (a: FavoritePlace, b: FavoritePlace) => isSameAddressSpot(identityOf(a), identityOf(b))
 
 /** Guest favorites the account already holds as the same place (the strict rule) under another
- *  name, emoji or colour, and whether any of them differs by name (for the wording). */
+ *  name, emoji or colour, or as an address renamed at one spot, and whether any of them differs by
+ *  name (for the wording). */
 export interface GuestConflict { favorites: FavoritePlace[]; renamed: boolean }
 
 /** The guest favorites `kept` leaves on the guest list only because the account's copy of that
- *  place has another name, emoji or colour of its own (iOS `SyncCoordinator.conflicting`). A place
- *  the account doesn't hold at all isn't one. Null when there is none. */
+ *  place has another name, emoji or colour of its own (iOS `SyncCoordinator.conflicting`): the same
+ *  place by the strict rule whose details differ (`holdsDetails`), or an address the import skipped
+ *  as renamed at one spot (`isSameAddressSpot`) that the account shows under another name
+ *  (`holdsAtSameSpot`). A place the account doesn't hold at all isn't one. Left out, either would
+ *  stay on the guest list and be offered at every sign-in. Null when there is none. */
 export function conflicting(offered: FavoritePlace[], favorites: FavoritePlace[]): GuestConflict | null {
   const held = new Set(kept({ favorites: offered, recents: [] }, favorites, []).favorites)
-  const conflicts = offered.filter((o) => !held.has(o) && favorites.some((f) => sameNamed(f, o)))
+  const conflicts = offered.filter((o) => !held.has(o) && favorites.some((f) => sameNamed(f, o) || sameSpot(f, o)))
   if (conflicts.length === 0) return null
-  const renamed = conflicts.some((g) => !!g.customTitle && favorites.some((f) => sameNamed(f, g) && f.customTitle !== g.customTitle))
-  return { favorites: conflicts, renamed }
+  return { favorites: conflicts, renamed: conflicts.some((g) => isRenamed(g, favorites)) }
+}
+
+/** Whether the account's copy of `guest` has another custom name than the guest copy's, or (an
+ *  address at one spot the strict rule doesn't match) shows another name (iOS `isRenamed`). */
+function isRenamed(guest: FavoritePlace, favorites: FavoritePlace[]): boolean {
+  if (!favorites.some((f) => sameNamed(f, guest))) {
+    return favorites.some((f) => sameSpot(f, guest) && displayTitle(f) !== displayTitle(guest))
+  }
+  if (!guest.customTitle) return false
+  return favorites.some((f) => sameNamed(f, guest) && f.customTitle !== guest.customTitle)
 }
 
 /** The prompt's message (iOS `ProfileSheet.guestConflictMessage`). */
@@ -69,15 +83,48 @@ export function takingDetails(account: FavoritePlace, guest: FavoritePlace): Fav
   return taken
 }
 
+/** `takingDetails` for `guest`, an address at `account`'s spot under another name
+ *  (`isSameAddressSpot`): also takes the name `guest` is shown under, so afterwards it holds `guest`
+ *  (`holdsAtSameSpot`; iOS `FavoritePlace.takingDetailsAtSameSpot`). Only when the person chose the
+ *  guest copy's version. */
+export function takingDetailsAtSameSpot(account: FavoritePlace, guest: FavoritePlace): FavoritePlace {
+  const taken = takingDetails(account, guest)
+  if (displayTitle(taken) !== displayTitle(guest)) taken.customTitle = displayTitle(guest)
+  return taken
+}
+
 /** "Use this browser's version" (iOS `FavoritesStore.takingDetails`): the first copy of each guest
  *  favorite's place here takes that guest copy's details, unless a copy here already holds them all.
- *  Nothing is added or removed, and roles stay. */
+ *  With no such copy, an address here at the guest copy's spot under another name
+ *  (`isSameAddressSpot`, which the import skipped) takes them and the guest copy's shown name
+ *  (`takingDetailsAtSameSpot`), unless one already holds it (`holdsAtSameSpot`). Nothing is added or
+ *  removed, and roles stay. */
 export function takingGuestDetails(existing: FavoritePlace[], guest: FavoritePlace[]): FavoritePlace[] {
   const result = [...existing]
   for (const item of guest) {
-    if (result.some((f) => sameNamed(f, item) && holdsDetails(f, item))) continue
-    const index = result.findIndex((f) => sameNamed(f, item))
-    if (index >= 0) result[index] = takingDetails(result[index], item)
+    const named = result.findIndex((f) => sameNamed(f, item))
+    if (named >= 0) {
+      if (result.some((f) => sameNamed(f, item) && holdsDetails(f, item))) continue
+      result[named] = takingDetails(result[named], item)
+      continue
+    }
+    const spot = result.findIndex((f) => sameSpot(f, item))
+    if (spot < 0 || result.some((f) => holdsAtSameSpot(f, item))) continue
+    result[spot] = takingDetailsAtSameSpot(result[spot], item)
   }
   return result
+}
+
+/** Guest places imported, or a conflict answered with this browser's version, waiting for the server
+ *  to hold them (iOS `pendingGuestRemoval`): the account, and the sync read count (sync.listReadCount)
+ *  once the change was stored. */
+export interface PendingRemoval { readonly accountID: string; readonly afterRead: number }
+
+/** Whether `pass`, a finished sync of `pending`'s account, answers for it (iOS `finishGuestRemoval`'s
+ *  guard): it is still the removal waiting (`current`; an account change or sign-out clears it), the
+ *  account is still the one shown (`owner`), and the pass read the record after the change was
+ *  stored (`read > afterRead`). A pass already running read it before, so what it agrees on lacks
+ *  the change; taking that as the answer would leave the guest copies and ask again. */
+export function passAnswers(pending: PendingRemoval, current: PendingRemoval | null, owner: string | null, pass: { read: number } | null): boolean {
+  return !!pass && current === pending && owner === pending.accountID && pass.read > pending.afterRead
 }

@@ -1,6 +1,7 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { suggest, type Suggestion } from '../lib/mapbox'
-import type { FavoritePlace, RecentSearch } from '../lib/types'
+import { defaultSymbol, tint, tintVars } from '../lib/categoryTint'
+import { displayTitle, type FavoritePlace, type RecentSearch } from '../lib/types'
 import { Icon } from './Icon'
 
 interface Props {
@@ -144,8 +145,8 @@ export function SearchCard(p: Props) {
                 {p.favorites.slice(0, 4).map((f) => (
                   <li key={f.id}>
                     <button onPointerDown={(e) => e.preventDefault()} onClick={() => { setFocused(false); p.onFavorite(f) }}>
-                      <span className="sug-icon fav" style={{ background: f.colorHex ?? undefined }}>{f.emoji ?? <Icon name="star" fill />}</span>
-                      <span className="sug-text"><strong>{f.customTitle || f.title}</strong><small>{f.subtitle}</small></span>
+                      <span className="sug-icon fav tinted" style={tintVars(tint(f)) as CSSProperties}>{f.emoji ? f.emoji : <Icon name={defaultSymbol(f)} fill />}</span>
+                      <span className="sug-text"><strong>{displayTitle(f)}</strong><small>{f.subtitle}</small></span>
                     </button>
                   </li>
                 ))}

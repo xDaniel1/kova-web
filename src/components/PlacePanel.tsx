@@ -1,6 +1,7 @@
 import { shareViewURL } from '../lib/url'
-import { roleLabel, type FavoritePatch } from '../lib/favorites'
-import { useEffect, useRef, useState, type SyntheticEvent } from 'react'
+import { roleLabel, savedColorHex, type FavoritePatch } from '../lib/favorites'
+import { defaultSymbol, parsedHex, tint, tintVars } from '../lib/categoryTint'
+import { useEffect, useRef, useState, type CSSProperties, type SyntheticEvent } from 'react'
 import { lookupPlace, photoURL, type PlaceDetails } from '../lib/google'
 import { CATEGORY_LABELS, CATEGORY_ORDER, knownCategories, sortLoadedPhoto, type PhotoCategory } from '../lib/photoSorter'
 import type { FavoritePlace, Place } from '../lib/types'
@@ -214,6 +215,11 @@ export function PlacePanel(p: Props) {
               <button className="link-plain" onClick={() => setEditing((e) => !e)}><Icon name="edit" size={16} /> {editing ? 'Done editing' : 'Edit saved place'}</button>
               {editing && (
                 <div className="fav-editor">
+                  {/* Opens on the look the favorite is drawn with everywhere (categoryTint.tint,
+                      defaultSymbol), as iOS's edit sheet does. */}
+                  <span className="fav-preview tinted" style={tintVars(tint(favorite)) as CSSProperties} aria-hidden>
+                    {favorite.emoji ? favorite.emoji : <Icon name={defaultSymbol(favorite)} fill />}
+                  </span>
                   <fieldset className="favorite-role-picker">
                     <legend>Use this place as</legend>
                     <div className="favorite-role-options">
@@ -229,12 +235,14 @@ export function PlacePanel(p: Props) {
                   <label>Name<input value={favorite.customTitle ?? ''} placeholder={place.title} onChange={(e) => p.onEditFavorite({ customTitle: e.target.value || null })} /></label>
                   <div className="swatches" role="radiogroup" aria-label="Colour">
                     {COLORS.map((c) => (
-                      <button key={c} role="radio" aria-checked={(favorite.colorHex ?? '#0e809c') === c} className={(favorite.colorHex ?? '#0e809c') === c ? 'on' : ''} style={{ background: c }} onClick={() => p.onEditFavorite({ colorHex: c })} aria-label={c} />
+                      // Picked: saved exactly (savedColorHex), even a title's default. Untouched, the
+                      // stored colour stays as it is (no other edit sends one).
+                      <button key={c} role="radio" aria-checked={parsedHex(favorite.colorHex) === parsedHex(c)} className={parsedHex(favorite.colorHex) === parsedHex(c) ? 'on' : ''} style={{ background: c }} onClick={() => p.onEditFavorite({ colorHex: savedColorHex(c, favorite) })} aria-label={c} />
                     ))}
                   </div>
                   <div className="swatches" role="radiogroup" aria-label="Icon">
                     {EMOJI.map((e) => (
-                      <button key={e} role="radio" aria-checked={(favorite.emoji ?? '★') === e} className={'glyph ' + ((favorite.emoji ?? '★') === e ? 'on' : '')} onClick={() => p.onEditFavorite({ emoji: e })}>{e}</button>
+                      <button key={e} role="radio" aria-checked={favorite.emoji === e} className={'glyph ' + (favorite.emoji === e ? 'on' : '')} onClick={() => p.onEditFavorite({ emoji: e })}>{e}</button>
                     ))}
                   </div>
                 </div>

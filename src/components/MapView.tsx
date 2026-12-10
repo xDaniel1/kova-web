@@ -8,8 +8,9 @@ import { addBelowLabels, isStandard, placesAt, prefers3D, standardConfig } from 
 import { browserMapBudget } from '../lib/performance'
 import { config } from '../lib/config'
 import { REPORT_KINDS, ageLabel, type Bounds, type TrafficReport } from '../lib/reports'
-import type { FavoritePlace, Place, Route } from '../lib/types'
+import { displayTitle, type FavoritePlace, type Place, type Route } from '../lib/types'
 import { reopenedPlace } from '../lib/favorites'
+import { defaultSymbol, tint, tintVars } from '../lib/categoryTint'
 
 /** The place a favorite's pin opens: the favorite reopened under its saved title, with its address
  *  kind and full address (the custom name is shown from the favorite), so its star finds it and a
@@ -325,10 +326,21 @@ export function MapView(p: Props) {
     markers.current.favorites.forEach((m) => m.remove())
     markers.current.favorites = p.favorites.map((f) => {
       const el = document.createElement('div')
-      el.className = 'fav-marker'
-      el.style.background = f.colorHex ?? '#0e809c'
-      el.textContent = f.emoji ?? '★'
-      el.title = f.customTitle || f.title
+      // Drawn as Saved and the search card draw it (categoryTint.tint, defaultSymbol).
+      el.className = 'fav-marker tinted'
+      for (const [name, value] of Object.entries(tintVars(tint(f)))) el.style.setProperty(name, value)
+      if (f.emoji) {
+        el.textContent = f.emoji
+      } else {
+        const glyph = document.createElement('span')
+        glyph.className = 'msym'
+        glyph.setAttribute('aria-hidden', 'true')
+        glyph.style.fontVariationSettings = "'FILL' 1"
+        glyph.style.fontSize = '16px'
+        glyph.textContent = defaultSymbol(f)
+        el.append(glyph)
+      }
+      el.title = displayTitle(f)
       el.addEventListener('click', (e) => { e.stopPropagation(); props.current.onPoiClick(favoritePinPlace(f)) })
       return new mapboxgl.Marker({ element: el }).setLngLat([f.longitude, f.latitude]).addTo(map)
     })

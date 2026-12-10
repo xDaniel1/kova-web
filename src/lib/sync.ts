@@ -457,6 +457,17 @@ export interface SyncDeps {
   session?: string
 }
 
+/** Counts the times a sync pass (syncAccount) read this browser's record to merge or send it, in
+ *  this tab (iOS `SyncCoordinator.listReads`). A guest removal waiting on the server notes it when
+ *  the person acts (`listReadCount`), and only a pass whose `read` is later answers for it: a pass
+ *  already running read the lists before, so what it agrees on lacks the change. */
+let listReads = 0
+export const listReadCount = (): number => listReads
+
+/** A finished pass's record, with the `listReads` count of its last read of the record: everything
+ *  stored by then is in what it returns. */
+export type SyncPass = SyncRecord & { readonly read: number }
+
 /**
  * Brings the server copy and this browser's record together, inside the account's `kova-sync`
  * lock (one at a time across tabs). `fetchFirst` reads the server copy before anything is sent
@@ -464,25 +475,31 @@ export interface SyncDeps {
  * the base version: on success the base becomes what was sent (newer edits stay unsent and go in
  * the next round); on a conflict the server copy is fetched and the edits applied to it. A clock
  * more than 5 minutes fast is corrected from the database time and retried once (ClockAhead
- * after that). Returns the clean record as stored at the end.
+ * after that). Returns the clean record as stored at the end, with the read it came from (`SyncPass`).
  */
-export function syncAccount(id: string, deps: SyncDeps, { fetchFirst = false } = {}): Promise<SyncRecord> {
+export function syncAccount(id: string, deps: SyncDeps, { fetchFirst = false } = {}): Promise<SyncPass> {
   return locked(`kova-sync:${id}`, async () => {
     let needFetch = fetchFirst
     let clockRetried = false
     let rec = loadRecord(id)
+    let read = 0
     for (let round = 0; round < 8; round++) {
       if (!deps.current()) throw new SyncPaused('Sync paused or account changed')
       if (needFetch || (rec.base && rec.base.version === null)) {
         const remote = await deps.fetch(id)
         if (!deps.current()) throw new SyncPaused('Sync paused or account changed')
-        rec = await updateRecord(id, (r) => reconcileRecord(r, remote), deps.session)
+        // Counted as the record is read, inside its lock (updateRecord), before the merge.
+        rec = await updateRecord(id, (r) => {
+          read = ++listReads
+          return reconcileRecord(r, remote)
+        }, deps.session)
         needFetch = false
         deps.fetched?.(rec)
       } else {
+        read = ++listReads
         rec = loadRecord(id)
       }
-      if (!rec.dirty) return rec
+      if (!rec.dirty) return { ...rec, read }
       const sent = rec.local
       const sentRev = rec.rev
       try {
@@ -495,7 +512,8 @@ export function syncAccount(id: string, deps: SyncDeps, { fetchFirst = false } =
           if (!next.dirty) delete next.addOnly // landed: nothing unsent is add-only any more
           return next
         }, deps.session)
-        if (!rec.dirty) return rec
+        // Clean only when nothing was stored since this round's read (`r.rev === sentRev`).
+        if (!rec.dirty) return { ...rec, read }
       } catch (error) {
         if (error instanceof SyncConflict) {
           needFetch = true

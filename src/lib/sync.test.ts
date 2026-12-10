@@ -2,10 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   LEGACY_KEY, QUARANTINE_KEY, claimLegacy, clearImportable, commitTo, discardQuarantine, forgetUser, importable, loadLocal, loadRecord, editLocal, saveGuest,
   localKey, mergeImport, pushRemote, quarantined, rebasePending, SyncConflict, ClockAhead, SyncPaused, syncAccount, holdPending, heldPending, clearHeld, restoreHeld, sweepHeld, editGuest, importLanded,
-  markUserSignOut, userSignedOut, sessionTag, resetClockSkew, setSessionCheck, endAccount, locked, heldOffer, HeldChanged, discardHeld, StorageFailed, syncNow, HELD_FOR_MS, verifyQuarantine, visibleSnapshot, type ServerCopy, type Snapshot, type SyncDeps,
+  markUserSignOut, userSignedOut, sessionTag, resetClockSkew, listReadCount, setSessionCheck, endAccount, locked, heldOffer, HeldChanged, discardHeld, StorageFailed, syncNow, HELD_FOR_MS, verifyQuarantine, visibleSnapshot, type ServerCopy, type Snapshot, type SyncDeps,
 } from './sync'
 import { supabase, tidiedAuthURL } from './supabase'
 import { kept } from './placeIdentity'
+import { conflicting, passAnswers, takingGuestDetails, type PendingRemoval } from './guestImport'
+import type { FavoritePlace } from './types'
 
 const fav = (id: string, latitude = 40, longitude = -73) => ({ id, title: id, subtitle: '', latitude, longitude })
 const recent = (id: string, date: string, latitude = 41) => ({ id, title: id, subtitle: '', latitude, longitude: -74, date })
@@ -913,5 +915,62 @@ describe('a session that ended without the user asking', () => {
     expect(userSignedOut(sessionTag('user-b', 'session-1'), 30_000)).toBe(false)
     expect(userSignedOut(tag, 80_000)).toBe(false)
     expect([...storage.values()].join()).not.toContain('user-a')
+  })
+})
+
+// iOS AccountIsolationTests.testUsingThePhonesVersionDuringASyncIsNotUndoneByThatSync (Build 85
+// round 15, integration/build-85 at 0cbad91f).
+describe('"Use this browser’s version" during a sync', () => {
+  beforeEach(() => resetClockSkew())
+  it('is not answered by the pass that read the record before it; the read after it takes the guest copy off', async () => {
+    const accountCafe: FavoritePlace = { id: 'A', title: 'Cafe', subtitle: 'Gate St', latitude: 40.75, longitude: -73.98, customTitle: 'Work coffee' }
+    const guestCafe: FavoritePlace = { id: 'G', title: 'Cafe', subtitle: 'Gate St', latitude: 40.75, longitude: -73.98, customTitle: 'Mom’s coffee' }
+    const server = fakeServer({ favorites: [accountCafe], recents: [], updatedAt: '2026-12-01T00:00:00.000Z', version: 1 })
+    await syncAccount('u', server.deps, { fetchFirst: true })
+    const conflict = conflicting([guestCafe], loadRecord('u').local.favorites)
+    expect(conflict).toEqual({ favorites: [guestCafe], renamed: true })
+
+    // A pass with something to send reads the record, then waits on the server; the choice is made
+    // and stored meanwhile.
+    await editLocal('u', addFav('gym', 45))
+    const sent: string[][] = []
+    const readBefore = listReadCount()
+    let pending: PendingRemoval | null = null
+    const deps: SyncDeps = {
+      ...server.deps,
+      push: async (id, snap, expected) => {
+        sent.push(snap.favorites.map((f) => f.customTitle ?? f.title))
+        if (!pending) {
+          await editLocal('u', (s) => ({ favorites: takingGuestDetails(s.favorites, conflict!.favorites) }))
+          pending = { accountID: 'u', afterRead: listReadCount() }
+        }
+        return server.deps.push(id, snap, expected)
+      },
+    }
+    const pass = await syncAccount('u', deps)
+    // The first round read before the choice: it would not have answered for it.
+    expect(sent[0]).toEqual(['Work coffee', 'gym'])
+    expect(pending!.afterRead).toBe(readBefore + 1)
+    expect(passAnswers(pending!, pending, 'u', { read: readBefore + 1 })).toBe(false)
+    // It sent the choice in a round that read the record afterwards, and that read answers.
+    expect(sent.at(-1)).toEqual(['Mom’s coffee', 'gym'])
+    expect(pass.read).toBeGreaterThan(pending!.afterRead)
+    expect(passAnswers(pending!, pending, 'u', pass)).toBe(true)
+    expect(pass.dirty).toBe(false)
+    expect(server.row!.favorites.find((f) => f.id === 'A')?.customTitle).toBe('Mom’s coffee')
+    expect(kept({ favorites: [guestCafe], recents: [] }, pass.base!.favorites, []).favorites).toEqual([guestCafe]) // the guest copy comes off
+    expect(conflicting([guestCafe], pass.base!.favorites)).toBeNull() // and the question doesn't come back
+    // A sign-out or account change meanwhile clears the removal: nothing answers it.
+    expect(passAnswers(pending!, null, 'u', pass)).toBe(false)
+  })
+  it('each read of the record is counted, and a pass reports its last', async () => {
+    const server = fakeServer(copy(['a'], '2026-12-01T00:00:00.000Z', 1))
+    const before = listReadCount()
+    const first = await syncAccount('u', server.deps, { fetchFirst: true })
+    expect(first.read).toBe(before + 1)
+    await editLocal('u', addFav('b', 41))
+    const second = await syncAccount('u', server.deps)
+    expect(second.read).toBe(before + 2)
+    expect(listReadCount()).toBe(before + 2)
   })
 })

@@ -1,5 +1,5 @@
 import { isDefaultColor } from './categoryTint'
-import { newUUID, type FavoritePlace, type RecentSearch } from './types'
+import { displayTitle, newUUID, type FavoritePlace, type RecentSearch } from './types'
 
 // When two saved places are the same place: a port of iOS Waypoint/Models/FavoritePlace.swift
 // (`PlaceIdentity`), SyncBackend.swift (`collapsingFavorites`), RecentSearchesStore.swift
@@ -415,6 +415,14 @@ export function holdsDetails(mine: FavoritePlace, theirs: FavoritePlace): boolea
     && holds(customColorHex(mine), customColorHex(theirs))
 }
 
+/** Whether `mine` is `theirs`, an address at one spot the strict rule doesn't match
+ *  (`isSameAddressSpot`), shown under `theirs`'s name with every detail it has (`holdsDetails`): what
+ *  lets a guest import clear such a copy (`kept`; iOS `FavoritePlace.holdsAtSameSpot`). */
+export function holdsAtSameSpot(mine: FavoritePlace, theirs: FavoritePlace): boolean {
+  return isSameAddressSpot(identityOf(mine), identityOf(theirs)) && displayTitle(mine) === displayTitle(theirs)
+    && holdsDetails(mine, theirs)
+}
+
 /**
  * The part of a guest import an account's lists now hold (iOS `SyncCoordinator.kept`): only these
  * come off the guest list. A guest favorite counts when the account holds it exactly with the same
@@ -424,7 +432,10 @@ export function holdsDetails(mine: FavoritePlace, theirs: FavoritePlace): boolea
  * recent counts when the account holds it exactly, or holds its place: grouped with the account's
  * recents by the recents merge's own rule (`places`), its group also holds one of the account's, so
  * a visit at one end of a chain reaching past 100 m that the merge pushed off the list stays. A
- * matching id alone isn't enough, and an address skipped as renamed at one spot stays.
+ * matching id alone isn't enough. An address the import skipped as renamed at one spot
+ * (`isSameAddressSpot`, whose details aren't given to another name) counts only once the account
+ * shows it under the guest copy's name with all its details (`holdsAtSameSpot`, what "Use this
+ * browser's version" gives it); until then it stays and is offered as a choice (`conflicting`).
  */
 export function kept(
   offered: { favorites: FavoritePlace[]; recents: RecentSearch[] },
@@ -432,7 +443,7 @@ export function kept(
   recents: RecentSearch[],
 ): { favorites: FavoritePlace[]; recents: RecentSearch[] } {
   const keptFavorites = offered.favorites.filter((o) => favorites.some((f) =>
-    isExactlyWithSameDetails(f, o) || (sameFavorite(f, o) && holdsDetails(f, o))))
+    isExactlyWithSameDetails(f, o) || (sameFavorite(f, o) && holdsDetails(f, o)) || holdsAtSameSpot(f, o)))
   const all = [...recents, ...offered.recents]
   const groupOf = new Array<number>(all.length).fill(0)
   places(all, (r) => r.id, sameRecent).forEach((members, group) => {

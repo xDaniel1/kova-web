@@ -1,5 +1,7 @@
+import type { CSSProperties } from 'react'
+import { defaultSymbol, tint, tintVars } from '../lib/categoryTint'
 import { roleLabel, sortedFavorites } from '../lib/favorites'
-import type { FavoritePlace, RecentSearch } from '../lib/types'
+import { displayTitle, type FavoritePlace, type RecentSearch } from '../lib/types'
 import { Icon } from './Icon'
 import { VERSION_LABEL } from '../lib/version'
 
@@ -40,8 +42,8 @@ export function SavedPanel({ favorites, signedIn, importCount = 0, onImport, onD
         {sortedFavorites(favorites).map((f) => (
           <li key={f.id}>
             <button className="result" onClick={() => onPick(f)}>
-              <span className="sug-icon fav" style={{ background: f.colorHex ?? undefined }}>{f.emoji ?? <Icon name={f.role === 'home' ? 'home' : f.role === 'work' ? 'work' : 'star'} fill />}</span>
-              <div className="result-text"><strong>{f.customTitle || f.title}</strong>{roleLabel(f.role) && <span className="favorite-role">{roleLabel(f.role)}</span>}<span className="muted">{f.subtitle}</span></div>
+              <span className="sug-icon fav tinted" style={tintVars(tint(f)) as CSSProperties}>{f.emoji ? f.emoji : <Icon name={defaultSymbol(f)} fill />}</span>
+              <div className="result-text"><strong>{displayTitle(f)}</strong>{roleLabel(f.role) && <span className="favorite-role">{roleLabel(f.role)}</span>}<span className="muted">{f.subtitle}</span></div>
             </button>
             <button className="result-dir" onClick={() => onRemove(f)} aria-label={`Remove ${f.title}`} title="Remove"><Icon name="delete" /></button>
           </li>

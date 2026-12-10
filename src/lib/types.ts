@@ -95,3 +95,9 @@ export interface Route {
 export function newUUID(): string {
   return crypto.randomUUID().toUpperCase()
 }
+
+/** The name a favorite is shown under: its custom name, unless that is empty, else its saved title
+ *  (iOS `FavoritePlace.displayTitle`; not trimmed, as there). */
+export function displayTitle(f: Pick<FavoritePlace, 'title' | 'customTitle'>): string {
+  return f.customTitle ? f.customTitle : f.title
+}

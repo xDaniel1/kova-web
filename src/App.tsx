@@ -1,6 +1,6 @@
 import { favoriteFor, favoriteFrom, removingFavorite, reopenedPlace as reopened, starTap, unsaveQuestion, updateFavorite, type FavoritePatch } from './lib/favorites'
 import { backfillingAddress, identityOf, isSameNamedPlace, kept } from './lib/placeIdentity'
-import { conflictMessage, conflicting, entryKeys, leftOnDevice, takingGuestDetails, withoutSetAside, type GuestConflict } from './lib/guestImport'
+import { conflictMessage, conflicting, entryKeys, leftOnDevice, passAnswers, takingGuestDetails, withoutSetAside, type GuestConflict, type PendingRemoval } from './lib/guestImport'
 import { ConfirmDialog } from './components/ConfirmDialog'
 import type { User } from '@supabase/supabase-js'
 import type { Map as MapboxMap } from 'mapbox-gl'
@@ -41,7 +41,7 @@ import { deleteReport, fetchReports, flagReport, type Bounds, type TrafficReport
 import { fetchRoutes } from './lib/routing'
 import { endedSession, persistedSession, sessionIdOf, signOut, supabase, tidiedAuthURL } from './lib/supabase'
 import {
-  claimLegacy, clearImportable, discardQuarantine, endAccount, fetchRemote, importable, setSessionCheck, loadLocal, loadRecord, mergeImport, editLocal, syncAccount, ClockAhead,
+  claimLegacy, clearImportable, discardQuarantine, endAccount, fetchRemote, importable, listReadCount, setSessionCheck, loadLocal, loadRecord, mergeImport, editLocal, syncAccount, ClockAhead,
   discardHeld, heldOffer, heldPending, StorageFailed, persistAccounts, markUserSignOut, userSignedOut, sessionTag, localKey, locked, pushRemote, quarantined, restoreHeld, editGuest, sweepHeld, importLanded, SyncConflict, verifyQuarantine, visibleSnapshot,
   type OwnedSnapshot, type Owner, type Snapshot,
 } from './lib/sync'
@@ -104,6 +104,12 @@ export default function App() {
   // Guest favorites an import kept because the account holds the place under another name, emoji or
   // colour: one question for all of them (iOS pendingGuestConflict).
   const [conflict, setConflict] = useState<GuestConflict | null>(null)
+  // Guest places imported (or a conflict answered with this browser's version) waiting for the server
+  // to hold them, without Web Locks (iOS pendingGuestRemoval): `afterRead` is the sync read count
+  // (listReadCount) once the change was stored, and only a pass that read the record after that
+  // answers for it. Cleared when the account changes or signs out, as iOS clears it with the device
+  // copy; a removal it no longer names is dropped.
+  const guestRemoval = useRef<PendingRemoval | null>(null)
   // A favorite holding Home, Work or a custom name whose star was tapped: asked before it goes.
   const [pendingUnsave, setPendingUnsave] = useState<FavoritePlace | null>(null)
   const [legacyOffer, setLegacyOffer] = useState<Snapshot | null>(null)
@@ -276,6 +282,7 @@ export default function App() {
           forgetCamera(previous)
         }
         hydrated.current = null
+        guestRemoval.current = null
         privateViews.current.clear()
         void setPhotoTicketUser(null)
         history.replaceState(null, '', window.location.pathname)
@@ -309,6 +316,7 @@ export default function App() {
     setOwned({ owner, snap: loadLocal(owner) })
     if (owner && !persistAccounts()) notify('This browser can’t keep saved-place changes after this tab closes: any not yet synced are lost then.')
     setAside.current = new Set()
+    guestRemoval.current = null
     setConflict(null)
     setPendingUnsave(null)
     const offer = owner ? offerable() : null
@@ -466,8 +474,14 @@ export default function App() {
     // only in this tab's memory) the server copy a clean sync returned holding every imported place.
     let holds: Snapshot = loadRecord(id).local
     if (!persistAccounts()) {
+      // Only a pass that read the record after the import was stored answers for it.
+      const pending: PendingRemoval = { accountID: id, afterRead: listReadCount() }
+      guestRemoval.current = pending
       const rec = syncOn && hydrated.current === id ? await runSync(id).catch(() => null) : null
-      if (!rec || rec.dirty || !rec.base || !importLanded(rec.base, incoming)) {
+      const answers = passAnswers(pending, guestRemoval.current, ownerRef.current, rec)
+      if (guestRemoval.current === pending) guestRemoval.current = null
+      if (!answers || !rec || rec.dirty || !rec.base || !importLanded(rec.base, incoming)) {
+        if (ownerRef.current !== id) return
         // Added, not yet confirmed by the server: not offered again this session.
         for (const key of entryKeys(incoming)) setAside.current.add(key)
         setImportOffer(offerable())
@@ -511,8 +525,14 @@ export default function App() {
       if (!stored || ownerRef.current !== id) return
       let holds = loadRecord(id).local
       if (!persistAccounts()) {
+        // A sync already out with the server read the record before this choice was stored: what
+        // it agrees on lacks the new details, so only a pass that read it afterwards answers.
+        const pending: PendingRemoval = { accountID: id, afterRead: listReadCount() }
+        guestRemoval.current = pending
         const rec = syncOn && hydrated.current === id ? await runSync(id).catch(() => null) : null
-        if (!rec || rec.dirty || !rec.base) return
+        const answers = passAnswers(pending, guestRemoval.current, ownerRef.current, rec)
+        if (guestRemoval.current === pending) guestRemoval.current = null
+        if (!answers || !rec || rec.dirty || !rec.base) return
         holds = rec.base
       }
       leaving = kept({ favorites: answered.favorites, recents: [] }, holds.favorites, []).favorites

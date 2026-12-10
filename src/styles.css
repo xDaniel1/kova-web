@@ -532,3 +532,11 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outlin
 .photo-grid .photo-slot, .menu-shelf .photo-slot { width: 100%; height: 100%; }
 /* Lets a missing photo's fallback (the hero's "Photo unavailable") be watched for visibility. */
 .photo-missing-probe { position: absolute; inset: 0; pointer-events: none; }
+
+/* A favorite's tint (categoryTint.tintVars): light, dark, and each at increased contrast, as iOS
+   resolves a system colour. Later than `.sug-icon.fav` and as specific, so it wins. */
+:is(.sug-icon, .fav-marker, .fav-preview).tinted { background: var(--tint); }
+@media (prefers-color-scheme: dark) { :is(.sug-icon, .fav-marker, .fav-preview).tinted { background: var(--tint-dark); } }
+@media (prefers-contrast: more) { :is(.sug-icon, .fav-marker, .fav-preview).tinted { background: var(--tint-hc); } }
+@media (prefers-color-scheme: dark) and (prefers-contrast: more) { :is(.sug-icon, .fav-marker, .fav-preview).tinted { background: var(--tint-hc-dark); } }
+.fav-preview { width: 44px; height: 44px; border-radius: 50%; display: grid; place-items: center; color: #fff; font-size: 20px; align-self: center; }
