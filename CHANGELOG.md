@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **CI runs on Node 24.** Node 22 has no `navigator.locks`, so the sync tests fell back to memory-only storage and leaked into each other (#44).
 - **Lower Google cost.**
   - **Place panel:** looks places up with a free id-only search and then one Details call. Before, it used an Atmosphere Text Search.
   - **Lists:** ask for Pro fields only, so results rows no longer show stars or hours. The place panel still does.
