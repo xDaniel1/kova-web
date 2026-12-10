@@ -21,25 +21,25 @@ export function useRemoteControls(userID: string | null) {
   // One refresher for the hook's lifetime (its setters are stable; useState keeps it, unlike useMemo, which React
   // may discard). See remoteRefresh.ts for the schedule.
   const [refresh] = useState(() =>
-      createRefresher({
-        checkIn: () => void reportClient(),
-        visible: () => typeof document === 'undefined' || document.visibilityState === 'visible',
-        now: () => Date.now(),
-        load: async () => {
-          setChecking(true)
-          // Independent: one failing never blocks the other.
-          const [cfg, msgs] = await Promise.all([fetchConfig(), fetchMessages()])
-          if (cfg) {
-            setConfig(cfg)
-            cacheConfig(cfg)
-          }
-          if (msgs) {
-            const seen = new Set(seenMessages())
-            setMessages(msgs.filter((m) => !seen.has(m.id)))
-          }
-          setChecking(false)
-        },
-      }),
+    createRefresher({
+      checkIn: () => void reportClient(),
+      visible: () => typeof document === 'undefined' || document.visibilityState === 'visible',
+      now: () => Date.now(),
+      load: async () => {
+        setChecking(true)
+        // Independent: one failing never blocks the other.
+        const [cfg, msgs] = await Promise.all([fetchConfig(), fetchMessages()])
+        if (cfg) {
+          setConfig(cfg)
+          cacheConfig(cfg)
+        }
+        if (msgs) {
+          const seen = new Set(seenMessages())
+          setMessages(msgs.filter((m) => !seen.has(m.id)))
+        }
+        setChecking(false)
+      },
+    }),
   )
 
   useEffect(() => {
