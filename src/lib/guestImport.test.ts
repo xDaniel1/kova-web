@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { categoryIcon, defaultColorHexes, defaultSymbol, defaultTint, isDefaultColor, parsedHex, tint, tintVars } from './categoryTint'
-import { conflictMessage, conflicting, entryKeys, leftOnDevice, passAnswers, takingDetailsAtSameSpot, takingGuestDetails, withoutSetAside, type PendingRemoval } from './guestImport'
-import { customColorHex, fillingDetails, holdsAtSameSpot, holdsDetails, identityOf, isSameAddressSpot, kept, mergingFavorites } from './placeIdentity'
+import { accountCopy, conflictMessage, conflicting, entryKeys, leftOnDevice, passAnswers, takingDetailsAtSameSpot, takingGuestDetails, withoutSetAside, type PendingRemoval } from './guestImport'
+import { customColorHex, fillingDetails, holdsAtSameSpot, holdsDetails, identityOf, isSameAddressSpot, isSameNamedPlace, kept, mergingFavorites, sameSpotMatch } from './placeIdentity'
 import { mergeImport, type Snapshot } from './sync'
 import { savedColorHex } from './favorites'
 import { displayTitle, type FavoritePlace, type RecentSearch } from './types'
@@ -10,7 +10,11 @@ import { displayTitle, type FavoritePlace, type RecentSearch } from './types'
 // testADefaultTintIsNoColourOfItsOwn and testAConflictingGuestCopyCanTakeEitherVersion; and round 15
 // (0cbad91f): testTheEditSheetSavesThePickedColourExactly, testAFavoriteIsDrawnAndEditedInOneTint,
 // testARenamedAddressAtTheSameSpotIsImportedOnce, AccountIsolationTests
-// testARenamedAddressAtOneSpotEndsWithEitherChoice, and the extended testADefaultTintIsNoColourOfItsOwn.
+// testARenamedAddressAtOneSpotEndsWithEitherChoice, and the extended testADefaultTintIsNoColourOfItsOwn;
+// and round 16 (67d132f2): testAnAmbiguousGuestAddressRenamesNoNeighbour,
+// testAColourTakenAtOneSpotIsHeldWhateverTheAccountsDefault, testASkippedGuestAddressGivesItsFullAddress,
+// testTwoGuestNamesAtOneSpotBothEndWithTheChoice, and the prompt's account names. The sync-through
+// test (testAnAmbiguousGuestAddressRenamesNoNeighbourThroughASync) is in sync.test.ts.
 
 const T = '2026-12-01T00:00:00.000Z'
 const snap = (favorites: FavoritePlace[], recents: RecentSearch[] = []): Snapshot => ({ favorites, recents, updatedAt: T })
@@ -54,15 +58,18 @@ describe('a partial guest import', () => {
     // The renamed address stays too, and is asked about with the cafe (iOS round 15), not offered
     // again at every sign-in.
     expect(left.favorites.map((f) => f.id)).toEqual(['G', 'R'])
-    expect(conflict).toEqual({ favorites: [guestCafe, renamedAddress], renamed: true })
-    expect(conflictMessage(conflict!)).toBe('2 favorites are already in your account under another name.')
-    expect(importing([accountAddress], snap([renamedAddress])).conflict).toEqual({ favorites: [renamedAddress], renamed: true })
+    expect(conflict).toEqual({ favorites: [guestCafe, renamedAddress], renamed: true, accountNames: ['Work coffee', '100 Main St'] })
+    expect(conflictMessage(conflict!)).toBe('2 favorites are already in your account under another name: “Mom’s coffee” as “Work coffee”, “100 Main Street” as “100 Main St”.')
+    expect(importing([accountAddress], snap([renamedAddress])).conflict).toEqual({ favorites: [renamedAddress], renamed: true, accountNames: ['100 Main St'] })
     // An emoji the account lacks: the import gave it, no question.
     expect(importing(account, snap([{ ...guestCafe, customTitle: null, emoji: '☕' }])).conflict).toBeNull()
     // A colour someone picked: asked, "with another pin".
     const colour = importing([{ ...account[0], customTitle: null, colorHex: '#00FF00' }], snap([{ ...guestCafe, customTitle: null, colorHex: '#123456' }]))
     expect(colour.conflict?.renamed).toBe(false)
-    expect(conflictMessage({ ...colour.conflict!, favorites: [guestCafe, guestCafe] })).toBe('2 favorites are already in your account with another pin.')
+    expect(colour.conflict?.accountNames).toEqual(['Joe’s Coffee'])
+    expect(conflictMessage(colour.conflict!)).toBe('“Joe’s Coffee” is already in your account with another pin.')
+    const both = { ...colour.conflict!, favorites: [...colour.conflict!.favorites, ...colour.conflict!.favorites], accountNames: ['Joe’s Coffee', 'Joe’s Coffee'] }
+    expect(conflictMessage(both)).toBe('2 favorites are already in your account with another pin: “Joe’s Coffee”, “Joe’s Coffee”.')
   })
 
   it('"Use this browser’s version" gives the account’s copy the guest’s details; then the guest copy leaves', () => {
@@ -273,7 +280,7 @@ describe('iOS round 15: an address renamed at one spot', () => {
     expect(mergingFavorites([a1], [a2]).map((f) => f.id)).toEqual(['A1'])
     expect(kept(snap([a2]), [a1], []).favorites).toEqual([]) // a renamed copy is not this exact place
     // Left on the guest list, it's offered as a choice rather than at every sign-in.
-    expect(conflicting([a2], [a1])).toEqual({ favorites: [a2], renamed: true })
+    expect(conflicting([a2], [a1])).toEqual({ favorites: [a2], renamed: true, accountNames: ['100 Main St'] })
     // "Use this browser's version": the account's copy is shown under the guest copy's name, after
     // which it holds it and the guest copy comes off.
     const taken = takingGuestDetails([a1], [a2])
@@ -310,8 +317,8 @@ describe('iOS round 15: an address renamed at one spot', () => {
       // The import, as App.importGuestPlaces runs it.
       const { merged, left, conflict } = importing([a1], snap([guestHome]))
       expect(merged.favorites.map((f) => f.id)).toEqual(['A1']) // skipped, not added twice
-      expect(conflict).toEqual({ favorites: [guestHome], renamed: true })
-      expect(conflictMessage(conflict!)).toBe('1 favorite is already in your account under another name.')
+      expect(conflict).toEqual({ favorites: [guestHome], renamed: true, accountNames: ['100 Main St'] })
+      expect(conflictMessage(conflict!)).toBe('“100 Main Street” is already in your account as “100 Main St”.')
       // The choice, as App.resolveConflict runs it.
       let account = merged.favorites
       let leaving = conflict!.favorites
@@ -328,8 +335,119 @@ describe('iOS round 15: an address renamed at one spot', () => {
       const guestAfter = leftOnDevice(left, { favorites: leaving, recents: [] })
       expect(guestAfter.favorites).toEqual([])
       expect(withoutSetAside(guestAfter, new Set())).toBeNull()
-      expect(conflicting(left.favorites, account)).toEqual(useGuest ? null : { favorites: [guestHome], renamed: true })
+      expect(conflicting(left.favorites, account)).toEqual(useGuest ? null : { favorites: [guestHome], renamed: true, accountNames: ['100 Main St'] })
     }
+  })
+})
+
+describe('iOS round 16: the same-spot path picks one account address', () => {
+  const FULL = '100 Main St, Springfield, IL 62701'
+  /** A saved address whose full address may be unknown (iOS `SearchResult.addressLine` can be nil). */
+  const spot = (id: string, street: string, full: string | null, metresNorth = 0) =>
+    place(id, street, '', 40.75360 + metresNorth / 111_000, -73.98380, { isAddress: true, address: full })
+
+  it('an ambiguous guest address renames no neighbour, isn’t offered, and is added as its own (testAnAmbiguousGuestAddressRenamesNoNeighbour)', () => {
+    const a102 = spot('A102', '102 Main St', '102 Main St, Springfield, IL 62701', 7)
+    const a100 = spot('A100', '100 Main St', FULL)
+    const guest = spot('G', '100 Main Street', null, 0.5)
+    expect(isSameAddressSpot(identityOf(guest), identityOf(a102)) && isSameAddressSpot(identityOf(guest), identityOf(a100))).toBe(true) // the premise: both agree
+    const account = [a102, a100]
+    expect(sameSpotMatch(guest, account)).toBeNull() // ambiguous
+    expect(accountCopy(guest, account)).toBeNull()
+    expect(conflicting([guest], account)).toBeNull() // no prompt that names neither
+    expect(takingGuestDetails(account, [guest])).toEqual(account) // neither is renamed
+
+    const merged = mergingFavorites(account, [guest])
+    expect(merged.map((f) => f.id)).toEqual(['A102', 'A100', 'G']) // added as its own, as the strict rule says
+    expect(merged.slice(0, 2).map(displayTitle)).toEqual(['102 Main St', '100 Main St'])
+    expect(kept(snap([guest]), merged, []).favorites).toEqual([guest]) // comes off
+    expect(conflicting([guest], merged)).toBeNull() // and isn't offered again
+
+    // Its full address picks one: only "100 Main St" is offered, named, and renamed.
+    const known = spot('K', '100 Main Street', FULL, 0.5)
+    expect(sameSpotMatch(known, account)).toBe(a100)
+    expect(mergingFavorites(account, [known])).toEqual(account) // skipped for 100 Main St
+    expect(conflicting([known], account)?.favorites).toEqual([known])
+    expect(accountCopy(known, account)?.id).toBe('A100')
+    const taken = takingGuestDetails(account, [known])
+    expect(taken.map(displayTitle)).toEqual(['102 Main St', '100 Main Street']) // the neighbour is untouched
+    expect(kept(snap([known]), taken, []).favorites).toEqual([known])
+    expect(conflicting([known], taken)).toBeNull()
+
+    // So does its shown name: a null-address "102 Main St" is the account's "102 Main St", held as is.
+    const named = spot('N', '102 Main St', null, 6)
+    expect(sameSpotMatch(named, account)).toBe(a102)
+    expect(kept(snap([named]), account, []).favorites).toEqual([named])
+
+    // The prompt names the favorite it changes.
+    expect(conflictMessage({ favorites: [known], renamed: true, accountNames: ['100 Main St'] }))
+      .toBe('“100 Main Street” is already in your account as “100 Main St”.')
+    const gym = place('Y', 'Gym', 'Oak St', 40.75, -73.90, { emoji: '🏋️' })
+    expect(conflictMessage({ favorites: [known, gym], renamed: true, accountNames: ['100 Main St', 'Gym'] }))
+      .toBe('2 favorites are already in your account under another name: “100 Main Street” as “100 Main St”, “Gym”.')
+  })
+
+  it('a colour taken at one spot is held, though it is the account copy’s own default (testAColourTakenAtOneSpotIsHeldWhateverTheAccountsDefault)', () => {
+    const parkway = defaultColorHexes('10 Parkway Dr')
+    const pink = [...defaultColorHexes('10 Pkwy Dr')].filter((h) => !parkway.has(h)).sort()[0]
+    expect(pink).toBeDefined()
+    const full = '10 Parkway Dr, Springfield, IL 62701'
+    const account = spot('A', '10 Pkwy Dr', full)
+    const guest = { ...spot('G', '10 Parkway Dr', full, 0.5), colorHex: pink }
+    expect(customColorHex(guest)).toBe(pink) // picked for the guest copy
+    expect(conflicting([guest], [account])?.favorites).toEqual([guest])
+    const taken = takingGuestDetails([account], [guest])
+    expect(taken.map((f) => f.colorHex)).toEqual([pink])
+    expect(taken.map(displayTitle)).toEqual(['10 Parkway Dr'])
+    expect(customColorHex(taken[0])).toBeNull() // the premise: the account copy's own default
+    expect(kept(snap([guest]), taken, []).favorites).toEqual([guest]) // held
+    expect(conflicting([guest], taken)).toBeNull() // not offered again
+    expect(takingGuestDetails(taken, [guest])).toEqual(taken) // a second time changes nothing
+
+    // The guest copy's own default isn't a colour anyone picked: not taken.
+    const untouched = { ...spot('U', '10 Parkway Dr', full, 0.5), colorHex: [...parkway].sort()[0] }
+    expect(takingGuestDetails([account], [untouched])[0].colorHex ?? null).toBeNull()
+  })
+
+  it('a skipped guest address gives the account’s copy its full address (testASkippedGuestAddressGivesItsFullAddress)', () => {
+    const account = spot('A', '100 Main St', null)
+    const guest = spot('G', '100 Main St', FULL, 0.5)
+    expect(isSameNamedPlace(identityOf(guest), identityOf(account))).toBe(false) // the premise: the strict rule fails
+    expect(kept(snap([guest]), [account], []).favorites).toEqual([]) // the account lacks its full address: not held
+
+    const merged = mergingFavorites([account], [guest])
+    expect(merged.map((f) => f.id)).toEqual(['A']) // skipped
+    expect(merged.map((f) => f.address)).toEqual([FULL]) // its full address filled
+    expect(kept(snap([guest]), merged, []).favorites).toEqual([guest])
+    expect(conflicting([guest], merged)).toBeNull()
+    expect(takingGuestDetails([account], [guest]).map((f) => f.address)).toEqual([FULL]) // and by the choice
+
+    // A second guest copy whose full address disagrees with the one filled is another building.
+    const other = spot('O', '100 Main Street', '100A Main St, Springfield, IL 62701', 0.3)
+    expect(mergingFavorites([account], [guest, other]).map((f) => f.id)).toEqual(['A', 'O'])
+  })
+
+  it('two guest names at one spot both end with the choice (testTwoGuestNamesAtOneSpotBothEndWithTheChoice)', () => {
+    const account = spot('A', '100 Main St', FULL)
+    const first = spot('F', '100 Main Street', FULL, 0.5)
+    const second = spot('S', '100 Main Str.', FULL, 0.8)
+    const guest = [first, second]
+    expect(conflicting(guest, [account])?.favorites).toEqual(guest)
+    const taken = takingGuestDetails([account], guest)
+    expect(taken.map((f) => f.id)).toEqual(['A', 'S'])
+    expect(taken.map(displayTitle)).toEqual(['100 Main Street', '100 Main Str.'])
+    expect(kept(snap(guest), taken, []).favorites).toEqual(guest)
+    expect(conflicting(guest, taken)).toBeNull()
+    expect(takingGuestDetails(taken, guest)).toEqual(taken) // a second time changes nothing
+
+    // The one added takes a new id when its id is here, and no role this list already holds.
+    const home = { ...account, role: 'home' as const }
+    const clash = { ...second, id: 'A', role: 'home' as const }
+    const added = takingGuestDetails([home], [first, clash])
+    expect(added).toHaveLength(2)
+    expect(added[1].id).not.toBe('A')
+    expect(added[1].role ?? null).toBeNull()
+    expect(added[0].role).toBe('home')
   })
 })
 

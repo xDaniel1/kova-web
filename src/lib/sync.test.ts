@@ -7,7 +7,7 @@ import {
 import { supabase, tidiedAuthURL } from './supabase'
 import { kept } from './placeIdentity'
 import { conflicting, passAnswers, takingGuestDetails, type PendingRemoval } from './guestImport'
-import type { FavoritePlace } from './types'
+import { displayTitle, type FavoritePlace } from './types'
 
 const fav = (id: string, latitude = 40, longitude = -73) => ({ id, title: id, subtitle: '', latitude, longitude })
 const recent = (id: string, date: string, latitude = 41) => ({ id, title: id, subtitle: '', latitude, longitude: -74, date })
@@ -928,7 +928,7 @@ describe('"Use this browser’s version" during a sync', () => {
     const server = fakeServer({ favorites: [accountCafe], recents: [], updatedAt: '2026-12-01T00:00:00.000Z', version: 1 })
     await syncAccount('u', server.deps, { fetchFirst: true })
     const conflict = conflicting([guestCafe], loadRecord('u').local.favorites)
-    expect(conflict).toEqual({ favorites: [guestCafe], renamed: true })
+    expect(conflict).toEqual({ favorites: [guestCafe], renamed: true, accountNames: ['Work coffee'] })
 
     // A pass with something to send reads the record, then waits on the server; the choice is made
     // and stored meanwhile.
@@ -972,5 +972,34 @@ describe('"Use this browser’s version" during a sync', () => {
     const second = await syncAccount('u', server.deps)
     expect(second.read).toBe(before + 2)
     expect(listReadCount()).toBe(before + 2)
+  })
+})
+
+describe('iOS round 16: an ambiguous guest address through an import and a sync', () => {
+  beforeEach(() => resetClockSkew())
+  it('renames neither neighbour, offers nothing, and leaves the guest list (testAnAmbiguousGuestAddressRenamesNoNeighbourThroughASync)', async () => {
+    const a102: FavoritePlace = { id: 'A102', title: '102 Main St', subtitle: '', latitude: 40.75360 + 7 / 111_000, longitude: -73.98380, isAddress: true, address: '102 Main St, Springfield, IL 62701' }
+    const a100: FavoritePlace = { id: 'A100', title: '100 Main St', subtitle: '', latitude: 40.75360, longitude: -73.98380, isAddress: true, address: '100 Main St, Springfield, IL 62701' }
+    const guestCopy: FavoritePlace = { id: 'G', title: '100 Main Street', subtitle: '', latitude: 40.75362, longitude: -73.98380, isAddress: true, address: null }
+    await saveGuest({ favorites: [guestCopy], recents: [], updatedAt: '2026-11-01T00:00:00.000Z' })
+    const server = fakeServer({ favorites: [a102, a100], recents: [], updatedAt: '2026-12-01T00:00:00.000Z', version: 1 })
+    await syncAccount('u', server.deps, { fetchFirst: true })
+    // The import, as App.importGuestPlaces runs it: merged and stored, synced, then only what the
+    // account holds leaves the guest copy.
+    const incoming = importable()!
+    expect(incoming.favorites).toEqual([guestCopy])
+    await editLocal('u', (s) => {
+      const merged = mergeImport(s, incoming)
+      return { favorites: merged.favorites, recents: merged.recents }
+    })
+    const pass = await syncAccount('u', server.deps)
+    expect(pass.dirty).toBe(false)
+    expect(server.row!.favorites.map((f) => f.id)).toEqual(['A102', 'A100', 'G']) // added as its own
+    expect(server.row!.favorites.slice(0, 2).map(displayTitle)).toEqual(['102 Main St', '100 Main St']) // neither renamed
+    expect(conflicting(incoming.favorites, pass.base!.favorites)).toBeNull() // no choice that names neither
+    const held = kept(incoming, pass.base!.favorites, pass.base!.recents)
+    expect(held.favorites).toEqual([guestCopy])
+    await clearImportable({ ...incoming, favorites: held.favorites, recents: held.recents })
+    expect(importable()).toBeNull() // the guest copy comes off, and nothing is offered at the next sign-in
   })
 })

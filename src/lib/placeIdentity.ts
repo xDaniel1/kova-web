@@ -335,7 +335,10 @@ export function newestPerPlace(items: RecentSearch[], max: number): RecentSearch
  * Guest favorites added to an account's list (iOS `FavoritesStore.merging`, a guest import). An
  * incoming favorite is skipped only when the list holds its id or the same place by the strict
  * rule, applied to both lists as one (`places`), so neither list's order changes what is kept. An
- * address the list holds renamed at one spot is skipped too, never a business under another name.
+ * address the list holds renamed at one spot is skipped too (`sameSpotMatchIndex`: the one address
+ * here it can be; an ambiguous one is added), never a business under another name. That copy's
+ * name, emoji and colour aren't given to another name, only a full address the copy here lacks
+ * (`fillingAddress`).
  * The account's version wins, but a copy skipped by id or by the strict rule gives the copy here any
  * custom name, emoji or colour it lacks (`fillingDetails`). A Home or Work nothing here holds moves from a skipped copy to the
  * copy here only when that has no role; a copy holding a role that would otherwise be lost is
@@ -372,9 +375,19 @@ export function mergingFavorites(existing: FavoritePlace[], incoming: FavoritePl
       result[same] = fillingDetails(role ? { ...result[same], role } : result[same], item)
       return
     }
-    // An address renamed at one spot, with no role to carry; only this list's own entries count.
-    // Its details are never given to another name: its guest copy stays on the guest list (`kept`).
-    if (role === null && existing.some((f) => isSameAddressSpot(identityOf(f), identityOf(item)))) return
+    // An address renamed at one spot, with no role to carry, and only for the one entry here it can
+    // be (`sameSpotMatchIndex`: an ambiguous copy is added as its own, by the strict rule). Its name,
+    // emoji and colour stay on its guest copy (`kept`), never given to another name; a full address
+    // the entry here lacks is filled (`fillingAddress`), so taking the guest copy off loses nothing.
+    // Only this list's own entries pick the match. A second guest copy whose full address no longer
+    // agrees with the one filled is another building: it is added.
+    if (role === null) {
+      const spot = sameSpotMatchIndex(item, existing)
+      if (spot !== null && isSameAddressSpot(identityOf(result[spot]), identityOf(item))) {
+        result[spot] = fillingAddress(result[spot], item)
+        return
+      }
+    }
     result.push(item)
     resultPlace.push(place)
   })
@@ -416,11 +429,53 @@ export function holdsDetails(mine: FavoritePlace, theirs: FavoritePlace): boolea
 }
 
 /** Whether `mine` is `theirs`, an address at one spot the strict rule doesn't match
- *  (`isSameAddressSpot`), shown under `theirs`'s name with every detail it has (`holdsDetails`): what
- *  lets a guest import clear such a copy (`kept`; iOS `FavoritePlace.holdsAtSameSpot`). */
+ *  (`isSameAddressSpot`), shown under `theirs`'s name with every detail it has: what lets a guest
+ *  import clear such a copy (`kept`; iOS `FavoritePlace.holdsAtSameSpot`). Callers ask it only of
+ *  `theirs`'s `sameSpotMatch`. The full address `theirs` has must be `mine`'s, so a copy whose address
+ *  the account lacks isn't cleared before the account has it (`fillingAddress`). The colour is
+ *  compared as stored: the two copies' titles differ, so each one's default tint does too ("10
+ *  Parkway Dr" green, "10 Pkwy Dr" pink), and judging the colour taken from `theirs` by `mine`'s
+ *  title (`customColorHex`) would count it as none and never hold it. */
 export function holdsAtSameSpot(mine: FavoritePlace, theirs: FavoritePlace): boolean {
+  const holds = (m: string | null | undefined, t: string | null | undefined) => missing(t) || detail(m) === detail(t)
   return isSameAddressSpot(identityOf(mine), identityOf(theirs)) && displayTitle(mine) === displayTitle(theirs)
-    && holdsDetails(mine, theirs)
+    && holds(mine.address, theirs.address) && holds(mine.customTitle, theirs.customTitle) && holds(mine.emoji, theirs.emoji)
+    && holds(mine.colorHex, customColorHex(theirs))
+}
+
+/** The index of the one entry of `favorites` `guest` is at the same spot as (`isSameAddressSpot`),
+ *  or null when there is none or more than one could be meant (iOS
+ *  `FavoritePlace.sameSpotMatchIndex`). The only way the guest import's same-spot path (its skip,
+ *  `kept`, `conflicting` and "Use this browser's version") picks a favorite, so all of them pick the
+ *  same one. Among the entries at the spot: the one whose full address equals `guest`'s (when it has
+ *  one), then the one shown under `guest`'s name, then the only one. Anything else is ambiguous: an
+ *  unknown full address agrees with "100 Main St" and "102 Main St" seven metres apart, and renaming
+ *  the wrong one would change a favorite nobody picked. An ambiguous copy falls back to the strict
+ *  rule: the import adds it as its own favorite. */
+export function sameSpotMatchIndex(guest: FavoritePlace, favorites: FavoritePlace[]): number | null {
+  const at = identityOf(guest)
+  let candidates = favorites.flatMap((f, i) => (isSameAddressSpot(identityOf(f), at) ? [i] : []))
+  if (guest.address) {
+    const sameAddress = candidates.filter((i) => favorites[i].address === guest.address)
+    if (sameAddress.length) candidates = sameAddress
+  }
+  const sameName = candidates.filter((i) => displayTitle(favorites[i]) === displayTitle(guest))
+  if (sameName.length) candidates = sameName
+  return candidates.length === 1 ? candidates[0] : null
+}
+
+/** The favorite `sameSpotMatchIndex` picks (iOS `FavoritePlace.sameSpotMatch`). */
+export function sameSpotMatch(guest: FavoritePlace, favorites: FavoritePlace[]): FavoritePlace | null {
+  const index = sameSpotMatchIndex(guest, favorites)
+  return index === null ? null : favorites[index]
+}
+
+/** `account` with the full address `guest` has when its own is unknown (iOS
+ *  `FavoritePlace.fillingAddress`): what a guest import gives the account's copy of a guest address
+ *  it skipped at one spot (`mergingFavorites`), so taking the guest copy off loses nothing. Only an
+ *  address whose full address is unknown takes one: two that differ aren't one spot. */
+export function fillingAddress(account: FavoritePlace, guest: FavoritePlace): FavoritePlace {
+  return missing(account.address) && !missing(guest.address) ? { ...account, address: guest.address } : account
 }
 
 /**
@@ -432,18 +487,22 @@ export function holdsAtSameSpot(mine: FavoritePlace, theirs: FavoritePlace): boo
  * recent counts when the account holds it exactly, or holds its place: grouped with the account's
  * recents by the recents merge's own rule (`places`), its group also holds one of the account's, so
  * a visit at one end of a chain reaching past 100 m that the merge pushed off the list stays. A
- * matching id alone isn't enough. An address the import skipped as renamed at one spot
- * (`isSameAddressSpot`, whose details aren't given to another name) counts only once the account
- * shows it under the guest copy's name with all its details (`holdsAtSameSpot`, what "Use this
- * browser's version" gives it); until then it stays and is offered as a choice (`conflicting`).
+ * matching id alone isn't enough. An address the import skipped as renamed at one spot (whose
+ * details aren't given to another name) counts only once the one account address it can be
+ * (`sameSpotMatch`) shows it under the guest copy's name with its full address and all its details
+ * (`holdsAtSameSpot`, what "Use this browser's version" gives it); until then it stays and is
+ * offered as a choice (`conflicting`). An ambiguous copy has no such match.
  */
 export function kept(
   offered: { favorites: FavoritePlace[]; recents: RecentSearch[] },
   favorites: FavoritePlace[],
   recents: RecentSearch[],
 ): { favorites: FavoritePlace[]; recents: RecentSearch[] } {
-  const keptFavorites = offered.favorites.filter((o) => favorites.some((f) =>
-    isExactlyWithSameDetails(f, o) || (sameFavorite(f, o) && holdsDetails(f, o)) || holdsAtSameSpot(f, o)))
+  const keptFavorites = offered.favorites.filter((o) => {
+    if (favorites.some((f) => isExactlyWithSameDetails(f, o) || (sameFavorite(f, o) && holdsDetails(f, o)))) return true
+    const match = sameSpotMatch(o, favorites)
+    return match !== null && holdsAtSameSpot(match, o)
+  })
   const all = [...recents, ...offered.recents]
   const groupOf = new Array<number>(all.length).fill(0)
   places(all, (r) => r.id, sameRecent).forEach((members, group) => {

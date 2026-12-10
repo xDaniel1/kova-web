@@ -94,10 +94,20 @@ export function categoryIcon(text: string): { icon: string; tint: Tint } {
 }
 
 /** `title`'s default tint as `#RRGGBB`, in light and dark mode, each with normal and high contrast
- *  (iOS `defaultColorHexes`). */
-export function defaultColorHexes(title: string): Set<string> {
-  return new Set(categoryIcon(title).tint)
+ *  (iOS `defaultColorHexes`). Cached per title; the set is shared, so never change it. */
+export function defaultColorHexes(title: string): ReadonlySet<string> {
+  const cached = defaultColorHexCache.get(title)
+  if (cached) return cached
+  const hexes: ReadonlySet<string> = new Set(categoryIcon(title).tint)
+  // A favorite list's titles: small, but never let it grow without bound.
+  if (defaultColorHexCache.size >= 512) defaultColorHexCache.clear()
+  defaultColorHexCache.set(title, hexes)
+  return hexes
 }
+
+/** `defaultColorHexes` answers by title (iOS round 16 `defaultColorHexCache`): the guest import's
+ *  `kept` and `conflicting` ask it for every pair of favorites. */
+const defaultColorHexCache = new Map<string, ReadonlySet<string>>()
 
 /** Whether `hex` is only `title`'s default tint in any appearance (iOS `isDefaultColor`): a
  *  leading or trailing "#" and the letter case don't matter. */
