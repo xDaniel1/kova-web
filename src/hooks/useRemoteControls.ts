@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
   announcementKey, announcementLive, effectiveAnnouncement, cacheConfig, cachedConfig, dismissAnnouncement, dismissUpdate, dismissedAnnouncement,
   dismissedUpdate, fetchConfig, fetchMessages, markSeen, recordRead, reportClient, requiresUpdate, seenMessages, updateAvailable,
@@ -18,9 +18,9 @@ export function useRemoteControls(userID: string | null) {
   const [annDismissed, setAnnDismissed] = useState<string | null>(dismissedAnnouncement)
   const [updDismissed, setUpdDismissed] = useState<string | null>(dismissedUpdate)
   const [checking, setChecking] = useState(false)
-  // One refresher for the hook's lifetime (its setters are stable). See remoteRefresh.ts for the schedule.
-  const refresh = useMemo(
-    () =>
+  // One refresher for the hook's lifetime (its setters are stable; useState keeps it, unlike useMemo, which React
+  // may discard). See remoteRefresh.ts for the schedule.
+  const [refresh] = useState(() =>
       createRefresher({
         checkIn: () => void reportClient(),
         visible: () => typeof document === 'undefined' || document.visibilityState === 'visible',
@@ -40,7 +40,6 @@ export function useRemoteControls(userID: string | null) {
           setChecking(false)
         },
       }),
-    [],
   )
 
   useEffect(() => {
