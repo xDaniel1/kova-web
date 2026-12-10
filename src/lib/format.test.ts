@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { formatDistance, formatDuration, websiteLink } from './format'
+import { formatDistance, formatDuration, swiftTrim, websiteLink } from './format'
 
 describe('formatDistance', () => {
   it('rounds short imperial distances to tens of feet', () => {
@@ -40,5 +40,18 @@ describe('websiteLink', () => {
     for (const raw of [undefined, '', 'not a url', 'javascript:alert(1)', 'data:text/html,<b>x</b>', 'ftp://example.com', 'https://user:pw@example.com', 'mailto:a@b.c']) {
       expect(websiteLink(raw)).toBeNull()
     }
+  })
+})
+
+describe('swiftTrim (Swift trimmingCharacters(in: .whitespacesAndNewlines))', () => {
+  it('strips NEL, line and paragraph separators and every space separator, and keeps the BOM', () => {
+    expect(swiftTrim('home\u0085')).toBe('home')
+    expect(swiftTrim('\uFEFFhome')).toBe('\uFEFFhome')
+    expect(swiftTrim('\u2028\u2029\u00A0\u3000\t\n\v\f\r home \u202F\u205F')).toBe('home')
+    expect(swiftTrim('my  home')).toBe('my  home')
+    expect(swiftTrim(' \u0085 ')).toBe('')
+    // JS .trim() disagrees on exactly these two.
+    expect('home\u0085'.trim()).toBe('home\u0085')
+    expect('\uFEFFhome'.trim()).toBe('home')
   })
 })

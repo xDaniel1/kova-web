@@ -691,21 +691,14 @@ export default function App() {
   }
   const cancelUnsave = useCallback(() => setPendingUnsave(null), [])
   const cancelConflict = useCallback(() => { if (conflict) void resolveConflict(conflict, 'later') }, [conflict, resolveConflict])
-  // An address shown that a favorite saved before `isAddress` existed is exactly (the same title
-  // within 10 m): that favorite is written as the address it is (placeIdentity.backfillingAddress),
-  // so the next sync's strict collapse merges it with any copy saved since as an address.
-  const shownPlace = view.kind === 'place' ? view.place : null
-  useEffect(() => {
-    if (!shownPlace?.isAddress || !backfillingAddress(snapshot.favorites, shownPlace)) return
-    void commit((s) => {
-      const next = backfillingAddress(s.favorites, shownPlace)
-      return next ? { favorites: next } : {}
-    })
-  }, [shownPlace, snapshot.favorites, commit])
   const editFavorite = (place: Place, patch: FavoritePatch) => {
     const existing = favoriteOf(place)
     if (!existing) return
-    commit((s) => ({ favorites: updateFavorite(s.favorites, existing.id, patch) }))
+    // Edited from an address result it was saved from before `isAddress` existed (the same title and
+    // subtitle within 10 m): it is written as the address it is (placeIdentity.backfillingAddress),
+    // so the next sync's strict collapse merges it with any copy saved since as an address. Only on
+    // this explicit edit, never on a passive view, and never for a business under another subtitle.
+    commit((s) => ({ favorites: updateFavorite(backfillingAddress(s.favorites, place, existing.id) ?? s.favorites, existing.id, patch) }))
   }
 
   // ---- directions
@@ -792,10 +785,10 @@ export default function App() {
     } else closePanel()
   }
 
-  // Esc closes like Google Maps.
+  // Esc closes like Google Maps; while a confirmation is open, Esc answers that instead (ConfirmDialog).
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && view.kind !== 'home' && document.activeElement?.tagName !== 'INPUT') goBack()
+      if (e.key === 'Escape' && view.kind !== 'home' && !pendingUnsave && !conflict && document.activeElement?.tagName !== 'INPUT') goBack()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)

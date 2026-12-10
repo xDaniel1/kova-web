@@ -8,6 +8,26 @@ export interface ConfirmAction {
 }
 
 /**
+ * The dialog's keydown, listened for on `window` in the capture phase so it runs before any other
+ * key listener: Escape picks `onCancel` and goes no further (the place card's own Escape, App's
+ * `goBack`, must not close the card behind the dialog), and Tab cycles through `card`'s buttons.
+ */
+export function dialogKeydown(e: KeyboardEvent, card: HTMLElement | null, onCancel: () => void): void {
+  if (e.key === 'Escape') {
+    e.preventDefault()
+    e.stopImmediatePropagation()
+    onCancel()
+    return
+  }
+  if (e.key !== 'Tab' || !card) return
+  const focusable = [...card.querySelectorAll<HTMLElement>('button')]
+  if (!focusable.length) return
+  const first = focusable[0], last = focusable[focusable.length - 1]
+  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus() }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus() }
+}
+
+/**
  * A question with a few answers, in the app's message card (RemoteGates `MessageCard`): a modal
  * dialog, focus moves to the first primary or destructive answer, Tab stays inside, and Escape or a
  * tap outside picks `onCancel`. Used where iOS shows a confirmation dialog.
@@ -16,17 +36,9 @@ export function ConfirmDialog({ title, message, actions, onCancel }: { title: st
   const cardRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
     const opener = document.activeElement as HTMLElement | null
-    const key = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') { onCancel(); return }
-      if (e.key !== 'Tab' || !cardRef.current) return
-      const focusable = [...cardRef.current.querySelectorAll<HTMLElement>('button')]
-      if (!focusable.length) return
-      const first = focusable[0], last = focusable[focusable.length - 1]
-      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus() }
-      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus() }
-    }
-    window.addEventListener('keydown', key)
-    return () => { window.removeEventListener('keydown', key); opener?.focus?.() }
+    const key = (e: KeyboardEvent) => dialogKeydown(e, cardRef.current, onCancel)
+    window.addEventListener('keydown', key, true)
+    return () => { window.removeEventListener('keydown', key, true); opener?.focus?.() }
   }, [onCancel])
   const focused = actions.findIndex((a) => a.kind === 'primary' || a.kind === 'destructive')
   return (

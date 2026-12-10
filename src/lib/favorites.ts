@@ -1,3 +1,4 @@
+import { swiftTrim } from './format'
 import { favoriteMatching } from './placeIdentity'
 import { newUUID, type FavoritePlace, type Place } from './types'
 
@@ -35,10 +36,10 @@ export function favoriteFor(favorites: FavoritePlace[], place: Place): FavoriteP
 }
 
 /** Whether a star's unsave must be confirmed first (iOS `FavoritesStore.unsavingNeedsConfirmation`):
- *  the favorite holds Home or Work, or a name the person gave it, which the unsave would lose. A
- *  plain favorite unsaves at once. */
+ *  the favorite holds Home or Work, or a name the person gave it (not only whitespace, as Swift trims
+ *  it), which the unsave would lose. A plain favorite unsaves at once. */
 export function unsavingNeedsConfirmation(f: FavoritePlace): boolean {
-  return roleLabel(f.role) !== null || (f.customTitle ?? '').trim() !== ''
+  return roleLabel(f.role) !== null || swiftTrim(f.customTitle ?? '') !== ''
 }
 
 /** What a tap on a star does (iOS `FavoritesStore.toggleUnlessConfirming`): saves the place when no

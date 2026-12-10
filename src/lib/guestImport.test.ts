@@ -85,21 +85,43 @@ describe('a partial guest import', () => {
 })
 
 describe('a default tint is no colour of its own (iOS customColorHex)', () => {
-  it('knows each title’s light and dark default, as UIKit resolves them', () => {
-    expect(defaultColorHexes('Joe’s Coffee')).toEqual(new Set(['#AC7F5E', '#B78A66'])) // .brown
+  it('knows each title’s light and dark default, each with normal and high contrast, as UIKit resolves them', () => {
+    expect(defaultColorHexes('Joe’s Coffee')).toEqual(new Set(['#AC7F5E', '#B78A66', '#956D51', '#DBA679'])) // .brown
     expect(defaultColorHexes('Home')).toEqual(new Set(['#52BDED']))
-    expect(defaultColorHexes('  Office ')).toEqual(new Set(['#0088FF', '#0091FF'])) // whole title: .blue
+    expect(defaultColorHexes('  Office ')).toEqual(new Set(['#0088FF', '#0091FF', '#1E6EF4', '#5CB8FF'])) // whole title: .blue
     expect(defaultColorHexes('Home Depot')).toEqual(new Set(['#E84769'])) // no rule: Apple's pink pin
-    expect(defaultColorHexes('Planet Fitness')).toEqual(new Set(['#FF2D55', '#FF375F']))
-    expect(defaultColorHexes('BP Station')).toEqual(new Set(['#0088FF', '#0091FF'])) // "bp " with its space
-    expect(defaultColorHexes('Chase Bank')).toEqual(new Set(['#34C759', '#30D158']))
+    expect(defaultColorHexes('Planet Fitness')).toEqual(new Set(['#FF2D55', '#FF375F', '#E7124D', '#FF8AC4']))
+    expect(defaultColorHexes('BP Station')).toEqual(new Set(['#0088FF', '#0091FF', '#1E6EF4', '#5CB8FF'])) // "bp " with its space
+    expect(defaultColorHexes('Chase Bank')).toEqual(new Set(['#34C759', '#30D158', '#008932', '#4AD968']))
     expect(isDefaultColor('b78a66', 'Joe’s Coffee')).toBe(true)
     expect(isDefaultColor('#B78A66#', 'Joe’s Coffee')).toBe(true)
     expect(isDefaultColor('#B78A66', 'Gym')).toBe(false)
   })
 
+  it('knows every tint’s Increase Contrast hexes; Home and the pin don’t change', () => {
+    const tints: [title: string, highContrastLight: string, highContrastDark: string][] = [
+      ['Gym', '#E7124D', '#FF8AC4'], ['Pizza Place', '#C55300', '#FFA056'], ['Joe’s Coffee', '#956D51', '#DBA679'],
+      ['Work', '#1E6EF4', '#5CB8FF'], ['Grand Hotel', '#B02FC2', '#EA8DFF'], ['City Hospital', '#E9152D', '#FF6165'],
+      ['Central Park', '#008932', '#4AD968'], ['Trader Joe’s', '#A16A00', '#FEDF43'], ['JFK Airport', '#007EAE', '#6DD9FF'],
+      ['Movie Theater', '#564ADE', '#A7AAFF'],
+    ]
+    for (const [title, light, dark] of tints) {
+      expect(defaultColorHexes(title).size).toBe(4)
+      expect(isDefaultColor(light, title)).toBe(true)
+      expect(isDefaultColor(dark.toLowerCase(), title)).toBe(true)
+    }
+    expect(defaultColorHexes('Home')).toEqual(new Set(['#52BDED']))
+    expect(defaultColorHexes('Somewhere')).toEqual(new Set(['#E84769']))
+  })
+
+  it('reads whole titles trimmed as Swift trims them', () => {
+    expect(defaultColorHexes('home\u0085')).toEqual(new Set(['#52BDED'])) // NEL is whitespace to Swift
+    expect(defaultColorHexes('\uFEFFhome')).toEqual(new Set(['#E84769'])) // the BOM isn't: no rule
+    expect(defaultColorHexes('\u2028Work\u3000')).toEqual(new Set(['#0088FF', '#0091FF', '#1E6EF4', '#5CB8FF']))
+  })
+
   it('stops a light and a dark default from conflicting, and is never filled in', () => {
-    const [light, dark] = [...defaultColorHexes('Joe’s Coffee')].sort()
+    const [light, dark] = [...defaultColorHexes('Joe’s Coffee')].slice(0, 2)
     const guestCopy = place('G', 'Joe’s Coffee', 'Coffee shop', 40.7, -73.9, { colorHex: light })
     const account = place('A', 'Joe’s Coffee', 'Coffee shop', 40.7002, -73.9, { colorHex: dark })
     expect(customColorHex(guestCopy)).toBeNull()
@@ -118,5 +140,33 @@ describe('a default tint is no colour of its own (iOS customColorHex)', () => {
     expect(fillingDetails(noColour, picked).colorHex).toBe('#00FF00')
     // Another title's default is a real colour: brown is no default for a gym.
     expect(customColorHex(place('Y', 'Gym', 'Oak St', 40.7, -73.9, { colorHex: light }))).toBe(light)
+  })
+
+  it('a high-contrast default saved on an iPhone with Increase Contrast is no colour either', () => {
+    const highContrast = '#956D51' // .brown, light with high contrast
+    const guestCopy = place('G', 'Joe’s Coffee', 'Coffee shop', 40.7, -73.9, { colorHex: highContrast })
+    const account = place('A', 'Joe’s Coffee', 'Coffee shop', 40.7002, -73.9, { colorHex: '#B78A66' })
+    const noColour = { ...account, colorHex: null }
+    expect(isDefaultColor(highContrast, 'Joe’s Coffee')).toBe(true)
+    expect(customColorHex(guestCopy)).toBeNull()
+    expect(customColorHex({ ...account, colorHex: '#dba679' })).toBeNull()
+    // holdsDetails, kept and conflicting: a default on either side is no colour to hold or lose.
+    expect(holdsDetails(account, guestCopy)).toBe(true)
+    expect(holdsDetails(noColour, guestCopy)).toBe(true)
+    expect(holdsDetails(guestCopy, account)).toBe(true)
+    expect(kept(snap([guestCopy]), [account], []).favorites).toEqual([guestCopy])
+    expect(kept(snap([guestCopy]), [noColour], []).favorites).toEqual([guestCopy])
+    expect(conflicting([guestCopy], [account])).toBeNull()
+    expect(conflicting([guestCopy], [{ ...account, colorHex: '#FF0000' }])).toBeNull()
+    // fillingDetails, the import and "Use this browser’s version" never give it as a colour.
+    expect(fillingDetails(noColour, guestCopy).colorHex).toBeNull()
+    expect(takingGuestDetails([noColour], [guestCopy])[0].colorHex).toBeNull()
+    expect(takingGuestDetails([{ ...account, colorHex: '#FF0000' }], [guestCopy])[0].colorHex).toBe('#FF0000')
+    const { merged, cleared, conflict } = importing([noColour], snap([guestCopy]))
+    expect(merged.favorites.map((f) => f.colorHex ?? null)).toEqual([null])
+    expect(cleared.favorites).toEqual([guestCopy])
+    expect(conflict).toBeNull()
+    // On a gym it is a colour someone picked.
+    expect(customColorHex(place('Y', 'Gym', 'Oak St', 40.7, -73.9, { colorHex: highContrast }))).toBe(highContrast)
   })
 })

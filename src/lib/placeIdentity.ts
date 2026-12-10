@@ -190,25 +190,31 @@ export function favoriteMatching(favorites: FavoritePlace[], shown: Placed): Fav
 }
 
 /**
- * `favorites` with `shown`'s address kind and full address written on each favorite of unknown kind
- * (`kindUnknown`, no address) that is exactly that address: the same title within 10 m. An address
- * the web saved before `isAddress` existed then lights its star by the usual rule, and the strict
- * rule (here and iOS's `PlaceIdentity.isSameNamedPlace`, which reads `isAddress` and `address` as
- * written) sees it as the address it is, so the next sync's collapse merges it with a copy saved
- * since as an address. Null when nothing changes (`shown` isn't an address, or no favorite matches).
+ * `favorites` with `shown`'s address kind and full address written on the favorite `favoriteId`,
+ * the one the person just acted on from `shown`'s card (an edit to its name, emoji, colour or role),
+ * when it is an address the web saved from that very result before `isAddress` existed: of unknown
+ * kind, with no address, the same title and the same subtitle (the web saved Mapbox's own
+ * `place_formatted` as the subtitle), within 10 m. It then lights its star by the usual rule, and the
+ * strict rule (here and iOS's `PlaceIdentity.isSameNamedPlace`, which reads `isAddress` and
+ * `address` as written) sees it as the address it is, so the next sync's collapse merges it with a
+ * copy saved since as an address.
+ *
+ * Never on a passive view, and never under another subtitle: neither app writes `isAddress` for a
+ * business, so "unknown kind" covers every business too, and an iPhone business named after its
+ * street line ("30 Rockefeller Plaza", "Office building · Midtown") must not turn into Mapbox's
+ * address result 6 m away. Null when nothing changes.
  */
-export function backfillingAddress(favorites: FavoritePlace[], shown: Placed): FavoritePlace[] | null {
+export function backfillingAddress(favorites: FavoritePlace[], shown: Placed, favoriteId: string): FavoritePlace[] | null {
   const target = identityOf(shown)
   if (shown.isAddress !== true || !hasCoordinate(target)) return null
-  let changed = false
-  const result = favorites.map((f) => {
-    const saved = identityOf(f)
-    if (!saved.kindUnknown || saved.address !== null || saved.title !== target.title || !hasCoordinate(saved)) return f
-    if (distanceMeters(saved, target) > SAME_SPOT_WITHIN) return f
-    changed = true
-    return { ...f, isAddress: true, address: shown.address ?? null }
-  })
-  return changed ? result : null
+  const index = favorites.findIndex((f) => f.id === favoriteId)
+  if (index < 0) return null
+  const saved = identityOf(favorites[index])
+  if (!saved.kindUnknown || saved.address !== null || saved.title !== target.title || saved.subtitle !== target.subtitle) return null
+  if (!hasCoordinate(saved) || distanceMeters(saved, target) > SAME_SPOT_WITHIN) return null
+  const result = [...favorites]
+  result[index] = { ...favorites[index], isAddress: true, address: shown.address ?? null }
+  return result
 }
 
 /**

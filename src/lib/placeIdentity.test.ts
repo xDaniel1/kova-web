@@ -419,20 +419,47 @@ describe('an address the web saved before isAddress existed', () => {
     expect(favoriteMatching([{ ...old, isAddress: true }], { ...fifth })).toBeUndefined()
   })
 
-  it('is written as the address it is when that result is shown: the same title within 10 m', () => {
+  it('is written as the address it is when edited from that result: the same title and subtitle within 10 m', () => {
     const old = legacy()
     const other = fav('Joe’s Coffee', '9 Main St', 40.7, -73.9)
-    const filled = backfillingAddress([other, old], result)!
+    const filled = backfillingAddress([other, old], result, old.id)!
     expect(filled[0]).toBe(other)
     expect(filled[1]).toEqual({ ...old, isAddress: true, address: result.address })
-    // Nothing to do: already filled, not an address result, another title, or 15 m away.
-    expect(backfillingAddress(filled, result)).toBeNull()
-    expect(backfillingAddress([old], { ...fifth })).toBeNull()
-    expect(backfillingAddress([old], { ...result, title: '352 5th Ave' })).toBeNull()
-    expect(backfillingAddress([old], { ...result, latitude: 40.74858 })).toBeNull()
-    expect(backfillingAddress([fav(fifth.title, fifth.subtitle, 0, 0)], { ...result, latitude: 0, longitude: 0 })).toBeNull()
+    // Only the favorite acted on: an edit to another favorite leaves this one alone.
+    expect(backfillingAddress([other, old], result, other.id)).toBeNull()
+    expect(backfillingAddress([other, old], result, 'gone')).toBeNull()
+    // Nothing to do: already filled, not an address result, another title or subtitle, or 15 m away.
+    expect(backfillingAddress(filled, result, old.id)).toBeNull()
+    expect(backfillingAddress([old], { ...fifth }, old.id)).toBeNull()
+    expect(backfillingAddress([old], { ...result, title: '352 5th Ave' }, old.id)).toBeNull()
+    expect(backfillingAddress([old], { ...result, subtitle: 'New York, NY 10118' }, old.id)).toBeNull()
+    expect(backfillingAddress([old], { ...result, latitude: 40.74858 }, old.id)).toBeNull()
+    const nowhere = fav(fifth.title, fifth.subtitle, 0, 0)
+    expect(backfillingAddress([nowhere], { ...result, latitude: 0, longitude: 0 }, nowhere.id)).toBeNull()
     // An address saved as one (or carrying its own address) is never rewritten.
-    expect(backfillingAddress([{ ...old, isAddress: true, address: 'Elsewhere' }], result)).toBeNull()
+    const saved = { ...old, isAddress: true, address: 'Elsewhere' }
+    expect(backfillingAddress([saved], result, saved.id)).toBeNull()
+  })
+
+  it('never turns a business named after its street line into an address', () => {
+    // iOS saves every business without isAddress, as the web does: of unknown kind like an old web
+    // address, but with the business's own subtitle, never Mapbox's place_formatted.
+    const tower = fav('432 Park Avenue', 'Residential tower · Midtown', 40.76164, -73.97197, { customTitle: 'Aunt’s' })
+    const towerAddress: Place = {
+      title: '432 Park Avenue', subtitle: '432 Park Avenue, New York, NY 10022', latitude: 40.76169, longitude: -73.97197,
+      isAddress: true, address: '432 Park Avenue, New York, NY 10022, United States',
+    }
+    expect(backfillingAddress([tower], towerAddress, tower.id)).toBeNull()
+    // The review's repro: an iPhone Work favorite and Mapbox's address result 6 m away.
+    const rock = fav('30 Rockefeller Plaza', 'Office building · Midtown', 40.75874, -73.97870, { role: 'work' })
+    const rockAddress: Place = {
+      title: '30 Rockefeller Plaza', subtitle: '30 Rockefeller Plaza, New York, NY 10112', latitude: 40.75879, longitude: -73.97872,
+      isAddress: true, address: '30 Rockefeller Plaza, New York, NY 10112, United States',
+    }
+    expect(distanceMeters(rock, rockAddress)).toBeLessThan(10)
+    expect(backfillingAddress([rock], rockAddress, rock.id)).toBeNull()
+    // So the business result still lights its star, and starring it saves no duplicate.
+    expect(favoriteMatching([rock], { title: rock.title, subtitle: rock.subtitle, latitude: rock.latitude, longitude: rock.longitude })?.id).toBe(rock.id)
   })
 
   it('then merges with a duplicate saved since by the strict rule, here and on iOS', () => {
@@ -441,7 +468,7 @@ describe('an address the web saved before isAddress existed', () => {
     // Before: two kinds, two places (iOS reads a missing isAddress as false too).
     expect(same(old, duplicate)).toBe(false)
     expect(collapsingFavorites([old, duplicate])).toHaveLength(2)
-    const [filled] = backfillingAddress([old], result)!
+    const [filled] = backfillingAddress([old], result, old.id)!
     // iOS's PlaceIdentity.isSameNamedPlace compares isAddress == true, title, subtitle, address and
     // 100 m: all now equal, as written to the snapshot.
     expect(JSON.parse(JSON.stringify(filled))).toMatchObject({ isAddress: true, address: duplicate.address, title: duplicate.title, subtitle: duplicate.subtitle })

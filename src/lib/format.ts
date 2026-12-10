@@ -37,3 +37,11 @@ export function websiteLink(raw: string | undefined | null): { href: string; lab
   if ((u.protocol !== 'https:' && u.protocol !== 'http:') || !u.hostname || u.username || u.password) return null
   return { href: u.href, label: u.hostname.replace(/^www\./, '') }
 }
+
+/** `s` without leading and trailing whitespace as Swift's `trimmingCharacters(in:
+ *  .whitespacesAndNewlines)` reads it: space separators (Zs), tab, line feed through carriage return,
+ *  U+0085 and the line and paragraph separators. Unlike JS `.trim()`, it strips U+0085 and keeps
+ *  U+FEFF, so a title the two apps compare trims the same way on both. */
+export function swiftTrim(s: string): string {
+  return s.replace(/^[\p{Zs}\t\n\v\f\r\u0085\u2028\u2029]+|[\p{Zs}\t\n\v\f\r\u0085\u2028\u2029]+$/gu, '')
+}
