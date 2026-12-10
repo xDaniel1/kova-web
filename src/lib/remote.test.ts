@@ -139,6 +139,7 @@ describe('reportClient', () => {
     expect(utcOffsetMinutes(withOffset(-345))).toBe(345) // Nepal
     expect(utcOffsetMinutes(withOffset(-840))).toBe(840) // Kiribati
     expect(utcOffsetMinutes(withOffset(720))).toBe(-720)
+    expect(Object.is(utcOffsetMinutes(withOffset(0)), 0)).toBe(true) // UTC: 0, not -0
     expect(utcOffsetMinutes(withOffset(-900))).toBeNull()
     expect(utcOffsetMinutes(withOffset(NaN))).toBeNull()
   })
