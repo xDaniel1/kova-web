@@ -4,12 +4,14 @@ import { readFileSync } from 'node:fs'
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }
 
 // Kova Tower controls, per kova-admin docs/app-controls-contract.md. The real endpoints are
-// mocked so each control can be exercised without touching production config.
+// mocked so each control can be exercised without touching production config. The check-in route
+// pattern `report_client*` covers both report_client_hour and its fallback report_client: an unmocked
+// check-in would reach production and record a fake install there.
 
 async function mockTower(page: Page, rows: unknown[] | 'fail', messages: unknown[] = []) {
   await page.route('**/rest/v1/app_config*', (r) => (rows === 'fail' ? r.fulfill({ status: 500, body: 'boom' }) : r.fulfill({ json: rows })))
   await page.route('**/rest/v1/app_messages*', (r) => r.fulfill({ json: messages }))
-  await page.route('**/rest/v1/rpc/report_client', (r) => r.fulfill({ status: 204, body: '' }))
+  await page.route('**/rest/v1/rpc/report_client*', (r) => r.fulfill({ status: 204, body: '' }))
   await page.route('**/rest/v1/app_message_reads', (r) => r.fulfill({ status: 201, body: '' }))
 }
 
@@ -27,7 +29,7 @@ test('maintenance mode shows the screen and Try again refetches', async ({ page 
     return r.fulfill({ json: [{ key: 'maintenance', value: { enabled: calls < 3, message: 'Upgrading servers' } }] })
   })
   await page.route('**/rest/v1/app_messages*', (r) => r.fulfill({ json: [] }))
-  await page.route('**/rest/v1/rpc/report_client', (r) => r.fulfill({ status: 204, body: '' }))
+  await page.route('**/rest/v1/rpc/report_client*', (r) => r.fulfill({ status: 204, body: '' }))
   await page.goto('/')
   await expect(page.getByRole('alertdialog')).toContainText('Upgrading servers')
   await page.getByRole('button', { name: 'Try again' }).click()
@@ -86,17 +88,21 @@ test('messages show one at a time and are remembered once read', async ({ page }
 })
 
 test('the web app reports its version to Tower', async ({ page }) => {
-  let body: Record<string, string> | null = null
+  let body: Record<string, unknown> | null = null
   // The app skips the report in automated browsers; present as a normal one so the request is sent (and mocked).
   await page.addInitScript(() => Object.defineProperty(Navigator.prototype, 'webdriver', { get: () => false }))
   await page.route('**/rest/v1/app_config*', (r) => r.fulfill({ json: [] }))
   await page.route('**/rest/v1/app_messages*', (r) => r.fulfill({ json: [] }))
-  await page.route('**/rest/v1/rpc/report_client', (r) => {
+  let endpoint = ''
+  await page.route('**/rest/v1/rpc/report_client*', (r) => {
+    endpoint = new URL(r.request().url()).pathname.split('/').pop() ?? ''
     body = r.request().postDataJSON()
     return r.fulfill({ status: 204, body: '' })
   })
   await page.goto('/')
   await expect.poll(() => body?.platform).toBe('web')
+  expect(endpoint).toBe('report_client_hour')
+  expect(Number.isInteger(body!.utc_offset_minutes)).toBe(true)
   expect(body!.app_version).toBe(version)
   expect(body!.install_id).toMatch(/^[0-9a-f-]{36}$/)
 })
