@@ -37,6 +37,7 @@ describe('reportError', () => {
     nav.webdriver = false
     await reportError('boom')
     expect(insert).toHaveBeenCalledTimes(1)
+    expect(insert).toHaveBeenCalledWith(expect.objectContaining({ message: 'boom' }))
   })
 
   it('reports once per message for a person', async () => {
