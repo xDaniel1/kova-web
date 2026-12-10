@@ -86,3 +86,8 @@ export function decodeView(search: string): ViewState {
   }
   return {}
 }
+
+/** Make an explicit share link even when the current signed-in view has no public URL. */
+export function shareViewURL(view: ViewState): string {
+  return new URL(window.location.pathname + encodeView(view), window.location.origin).href
+}

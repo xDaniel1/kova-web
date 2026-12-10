@@ -1,8 +1,11 @@
-import { roleLabel, type FavoritePatch } from '../lib/favorites'
-import { useEffect, useRef, useState, type SyntheticEvent } from 'react'
+import { shareViewURL } from '../lib/url'
+import { roleLabel, savedColorHex, type FavoritePatch } from '../lib/favorites'
+import { defaultSymbol, parsedHex, tint, tintVars } from '../lib/categoryTint'
+import { useEffect, useRef, useState, type CSSProperties, type SyntheticEvent } from 'react'
 import { lookupPlace, photoURL, type PlaceDetails } from '../lib/google'
 import { CATEGORY_LABELS, CATEGORY_ORDER, knownCategories, sortLoadedPhoto, type PhotoCategory } from '../lib/photoSorter'
 import type { FavoritePlace, Place } from '../lib/types'
+import { websiteLink } from '../lib/format'
 import { Icon } from './Icon'
 import { PRICE, Stars, openLine } from './Stars'
 import { VisiblePhoto } from './VisiblePhoto'
@@ -93,6 +96,7 @@ export function PlacePanel(p: Props) {
   }
 
   const d = details === 'loading' ? null : details
+  const website = websiteLink(d?.websiteUri)
   const photos = d?.photos ?? []
   const name = favorite?.customTitle || d?.displayName?.text || place.title
   const address = d?.formattedAddress || place.subtitle
@@ -122,7 +126,7 @@ export function PlacePanel(p: Props) {
   const today = (new Date().getDay() + 6) % 7
 
   const share = async () => {
-    const url = window.location.href
+    const url = shareViewURL({ place: p.place })
     try {
       if (navigator.share) await navigator.share({ title: name, url })
       else {
@@ -135,7 +139,7 @@ export function PlacePanel(p: Props) {
   }
   const sendToPhone = async () => {
     // Opens in the iPhone app when installed (universal link), otherwise in Safari.
-    const url = window.location.href
+    const url = shareViewURL({ place: p.place })
     try {
       await navigator.clipboard.writeText(url)
       p.onToast('Link copied. Open it on your phone, or AirDrop it.')
@@ -211,6 +215,11 @@ export function PlacePanel(p: Props) {
               <button className="link-plain" onClick={() => setEditing((e) => !e)}><Icon name="edit" size={16} /> {editing ? 'Done editing' : 'Edit saved place'}</button>
               {editing && (
                 <div className="fav-editor">
+                  {/* Opens on the look the favorite is drawn with everywhere (categoryTint.tint,
+                      defaultSymbol), as iOS's edit sheet does. */}
+                  <span className="fav-preview tinted" style={tintVars(tint(favorite)) as CSSProperties} aria-hidden>
+                    {favorite.emoji ? favorite.emoji : <Icon name={defaultSymbol(favorite)} fill />}
+                  </span>
                   <fieldset className="favorite-role-picker">
                     <legend>Use this place as</legend>
                     <div className="favorite-role-options">
@@ -226,12 +235,14 @@ export function PlacePanel(p: Props) {
                   <label>Name<input value={favorite.customTitle ?? ''} placeholder={place.title} onChange={(e) => p.onEditFavorite({ customTitle: e.target.value || null })} /></label>
                   <div className="swatches" role="radiogroup" aria-label="Colour">
                     {COLORS.map((c) => (
-                      <button key={c} role="radio" aria-checked={(favorite.colorHex ?? '#0e809c') === c} className={(favorite.colorHex ?? '#0e809c') === c ? 'on' : ''} style={{ background: c }} onClick={() => p.onEditFavorite({ colorHex: c })} aria-label={c} />
+                      // Picked: saved exactly (savedColorHex), even a title's default. Untouched, the
+                      // stored colour stays as it is (no other edit sends one).
+                      <button key={c} role="radio" aria-checked={parsedHex(favorite.colorHex) === parsedHex(c)} className={parsedHex(favorite.colorHex) === parsedHex(c) ? 'on' : ''} style={{ background: c }} onClick={() => p.onEditFavorite({ colorHex: savedColorHex(c, favorite) })} aria-label={c} />
                     ))}
                   </div>
                   <div className="swatches" role="radiogroup" aria-label="Icon">
                     {EMOJI.map((e) => (
-                      <button key={e} role="radio" aria-checked={(favorite.emoji ?? '★') === e} className={'glyph ' + ((favorite.emoji ?? '★') === e ? 'on' : '')} onClick={() => p.onEditFavorite({ emoji: e })}>{e}</button>
+                      <button key={e} role="radio" aria-checked={favorite.emoji === e} className={'glyph ' + (favorite.emoji === e ? 'on' : '')} onClick={() => p.onEditFavorite({ emoji: e })}>{e}</button>
                     ))}
                   </div>
                 </div>
@@ -264,8 +275,8 @@ export function PlacePanel(p: Props) {
                 )}
               </li>
             )}
-            {d?.websiteUri && (
-              <li><a href={d.websiteUri} target="_blank" rel="noreferrer"><Icon name="public" /><span>{new URL(d.websiteUri).hostname.replace(/^www\./, '')}</span></a></li>
+            {website && (
+              <li><a href={website.href} target="_blank" rel="noopener noreferrer"><Icon name="public" /><span>{website.label}</span></a></li>
             )}
             {d?.internationalPhoneNumber && (
               <li><a href={`tel:${d.internationalPhoneNumber.replace(/\s/g, '')}`}><Icon name="call" /><span>{d.internationalPhoneNumber}</span></a></li>

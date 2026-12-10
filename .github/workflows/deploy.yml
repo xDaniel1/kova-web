@@ -6,17 +6,32 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Read-only by default; only the deploy job can write to Pages (and mint its OIDC token).
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: pages
   cancel-in-progress: false
 
 jobs:
+  # The database checks the proxy and sync depend on (spend buckets, the legacy spend carry,
+  # client_errors, sync_snapshots newest-wins) on a throwaway Postgres. No network, no secrets.
+  # The build (and so the deploy) waits for them.
+  sql:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Put Postgres on PATH
+        run: |
+          bin="$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -V | tail -1)"
+          if [ -z "$bin" ]; then sudo apt-get update && sudo apt-get install -y postgresql; bin="$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -1)"; fi
+          echo "$bin" >> "$GITHUB_PATH"
+      - run: bash scripts/test-google-limits-sql.sh
+      - run: bash scripts/test-google-buckets-sql.sh
+
   build:
+    needs: sql
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -30,7 +45,8 @@ jobs:
       - run: npm run build
         env:
           VITE_MAPBOX_TOKEN: ${{ secrets.MAPBOX_TOKEN }}
-          VITE_CHANNEL: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'production' || 'test' }}
+          # Production exactly when the deploy job below runs (main, not a pull request).
+          VITE_CHANNEL: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && 'production' || 'test' }}
       - run: npx playwright install --with-deps chromium
       # Google is mocked (e2e/fixtures.ts); only live-google below calls it for real.
       - run: npm run e2e
@@ -41,10 +57,14 @@ jobs:
           path: dist
 
   deploy:
-    # Pull requests only build; pushes to main deploy.
-    if: github.event_name != 'pull_request'
+    # Pull requests only build. Pushes to main, and manual runs on main, deploy; a manual run on
+    # any other branch only builds.
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

@@ -3,12 +3,19 @@ import 'mapbox-gl/dist/mapbox-gl.css'
 import { useEffect, useRef, useState } from 'react'
 import { applyMapDetail } from '../lib/mapDetail'
 import { syncStreetPlaceLabels } from '../lib/venuePlaces'
-import { initialCamera, rememberCamera } from '../lib/camera'
+import { initialCamera } from '../lib/camera'
 import { addBelowLabels, isStandard, placesAt, prefers3D, standardConfig } from '../lib/mapStyle'
 import { browserMapBudget } from '../lib/performance'
 import { config } from '../lib/config'
 import { REPORT_KINDS, ageLabel, type Bounds, type TrafficReport } from '../lib/reports'
-import type { FavoritePlace, Place, Route } from '../lib/types'
+import { displayTitle, type FavoritePlace, type Place, type Route } from '../lib/types'
+import { reopenedPlace } from '../lib/favorites'
+import { defaultSymbol, tint, tintVars } from '../lib/categoryTint'
+
+/** The place a favorite's pin opens: the favorite reopened under its saved title, with its address
+ *  kind and full address (the custom name is shown from the favorite), so its star finds it and a
+ *  tap on the star unsaves it rather than saving a second copy. */
+export const favoritePinPlace = (f: FavoritePlace): Place => reopenedPlace(f)
 
 mapboxgl.accessToken = config.mapbox.token
 
@@ -37,7 +44,7 @@ interface Props {
   stops: Place[]
   user: { latitude: number; longitude: number; accuracy?: number } | null
   reports: TrafficReport[]
-  currentUserID: string | null
+  cameraOwner: string | null
   flyTo: { latitude: number; longitude: number; zoom?: number } | null
   fitTo: { south: number; west: number; north: number; east: number } | null
   leftInset: number
@@ -159,7 +166,7 @@ export function MapView(p: Props) {
   useEffect(() => {
     if (!container.current || mapRef.current) return
     const budget = browserMapBudget()
-    const camera = initialCamera()
+    const camera = initialCamera(p.cameraOwner)
     const map = new mapboxgl.Map({
       container: container.current,
       style: styleKey(p.base, p.dark),
@@ -182,7 +189,6 @@ export function MapView(p: Props) {
     const emit = () => {
       const b = map.getBounds()!
       const c = map.getCenter()
-      rememberCamera({ longitude: c.lng, latitude: c.lat, zoom: map.getZoom() })
       props.current.onMoveEnd?.({ south: b.getSouth(), west: b.getWest(), north: b.getNorth(), east: b.getEast() }, { latitude: c.lat, longitude: c.lng }, map.getZoom())
     }
     map.on('moveend', emit)
@@ -320,11 +326,22 @@ export function MapView(p: Props) {
     markers.current.favorites.forEach((m) => m.remove())
     markers.current.favorites = p.favorites.map((f) => {
       const el = document.createElement('div')
-      el.className = 'fav-marker'
-      el.style.background = f.colorHex ?? '#0e809c'
-      el.textContent = f.emoji ?? '★'
-      el.title = f.customTitle || f.title
-      el.addEventListener('click', (e) => { e.stopPropagation(); props.current.onPoiClick({ title: f.customTitle || f.title, subtitle: f.subtitle, latitude: f.latitude, longitude: f.longitude }) })
+      // Drawn as Saved and the search card draw it (categoryTint.tint, defaultSymbol).
+      el.className = 'fav-marker tinted'
+      for (const [name, value] of Object.entries(tintVars(tint(f)))) el.style.setProperty(name, value)
+      if (f.emoji) {
+        el.textContent = f.emoji
+      } else {
+        const glyph = document.createElement('span')
+        glyph.className = 'msym'
+        glyph.setAttribute('aria-hidden', 'true')
+        glyph.style.fontVariationSettings = "'FILL' 1"
+        glyph.style.fontSize = '16px'
+        glyph.textContent = defaultSymbol(f)
+        el.append(glyph)
+      }
+      el.title = displayTitle(f)
+      el.addEventListener('click', (e) => { e.stopPropagation(); props.current.onPoiClick(favoritePinPlace(f)) })
       return new mapboxgl.Marker({ element: el }).setLngLat([f.longitude, f.latitude]).addTo(map)
     })
   }, [p.favorites, ready])
@@ -365,7 +382,7 @@ export function MapView(p: Props) {
       el.className = 'report-marker'
       el.style.background = meta.color
       el.textContent = meta.icon
-      const mine = p.currentUserID === r.userID
+      const mine = r.mine
       const content = document.createElement('div')
       const title = document.createElement('strong')
       title.textContent = r.kind
@@ -388,7 +405,7 @@ export function MapView(p: Props) {
       })
       return new mapboxgl.Marker({ element: el }).setLngLat([r.longitude, r.latitude]).setPopup(popup).addTo(map)
     })
-  }, [p.reports, p.currentUserID, ready])
+  }, [p.reports, ready])
 
   return <div ref={container} className="map" />
 }

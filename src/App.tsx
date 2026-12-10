@@ -1,8 +1,11 @@
-import { updateFavorite, type FavoritePatch } from './lib/favorites'
+import { favoriteFor, favoriteFrom, removingFavorite, reopenedPlace as reopened, starTap, unsaveQuestion, updateFavorite, type FavoritePatch } from './lib/favorites'
+import { backfillingAddress, identityOf, isSameNamedPlace, kept, type SpotMatches } from './lib/placeIdentity'
+import { conflictMessage, conflicting, entryKeys, leftOnDevice, passAnswers, takingGuestDetails, withoutSetAside, type GuestConflict, type PendingRemoval } from './lib/guestImport'
+import { ConfirmDialog } from './components/ConfirmDialog'
 import type { User } from '@supabase/supabase-js'
 import type { Map as MapboxMap } from 'mapbox-gl'
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { AccountButton } from './components/AccountButton'
+import { AccountButton, type SyncState } from './components/AccountButton'
 import { CATEGORIES, CategoryChips } from './components/CategoryChips'
 import { DirectionsPanel, type When } from './components/DirectionsPanel'
 import { Icon } from './components/Icon'
@@ -32,14 +35,19 @@ import { allows } from './lib/remote'
 import { prefers3D, setPrefers3D } from './lib/mapStyle'
 import { VERSION_LABEL } from './lib/version'
 import { config } from './lib/config'
-import { listPlaces, toPlace, type NearbyPlace } from './lib/google'
+import { listPlaces, photoTicketMsLeft, setPhotoTicketUser, toPlace, type NearbyPlace } from './lib/google'
 import { retrieve, reverseGeocode } from './lib/mapbox'
 import { deleteReport, fetchReports, flagReport, type Bounds, type TrafficReport } from './lib/reports'
 import { fetchRoutes } from './lib/routing'
-import { supabase } from './lib/supabase'
-import { fetchRemote, loadLocal, pushRemote, reconcile, saveLocal, type Snapshot } from './lib/sync'
-import { newUUID, type Place, type RecentSearch, type Route, type TravelMode } from './lib/types'
+import { endedSession, persistedSession, sessionIdOf, signOut, supabase, tidiedAuthURL } from './lib/supabase'
+import {
+  claimLegacy, clearImportable, discardQuarantine, endAccount, fetchRemote, importable, listReadCount, setSessionCheck, loadLocal, loadRecord, mergeImportRecordingSpots, editLocal, syncAccount, ClockAhead,
+  discardHeld, heldOffer, heldPending, StorageFailed, persistAccounts, markUserSignOut, userSignedOut, sessionTag, localKey, locked, pushRemote, quarantined, restoreHeld, editGuest, sweepHeld, importLanded, SyncConflict, verifyQuarantine, visibleSnapshot,
+  type OwnedSnapshot, type Owner, type Snapshot,
+} from './lib/sync'
+import { newUUID, type FavoritePlace, type Place, type RecentSearch, type Route, type TravelMode } from './lib/types'
 import { decodeView, encodeView, type Stop } from './lib/url'
+import { forgetCamera, rememberCamera } from './lib/camera'
 
 type View =
   | { kind: 'home' }
@@ -51,8 +59,17 @@ type View =
 
 const PANEL_WIDTH = 408
 const EDGE = 16
-const samePoint = (a: { latitude: number; longitude: number }, b: { latitude: number; longitude: number }) =>
-  Math.abs(a.latitude - b.latitude) < 1e-5 && Math.abs(a.longitude - b.longitude) < 1e-5
+
+function privateHistoryKey(): string | null {
+  const state = history.state as { kovaView?: unknown; owner?: unknown } | null
+  if (typeof state?.kovaView === 'string') return state.kovaView
+  // Scrub URLs stored by the earlier per-account history format when opened.
+  return typeof state?.owner === 'string' ? '' : null
+}
+
+function initialView(): View {
+  return privateHistoryKey() === null ? viewFromURL() : { kind: 'home' }
+}
 
 function viewFromURL(): View {
   const v = decodeView(window.location.search)
@@ -75,12 +92,34 @@ function usePrefersDark() {
 
 export default function App() {
   const [user, setUser] = useState<User | null>(null)
-  const [snapshot, setSnapshot] = useState<Snapshot>(() => loadLocal())
-  const [syncState, setSyncState] = useState<'idle' | 'syncing' | 'error'>('idle')
-  const [view, setView] = useState<View>(viewFromURL)
+  // The saved places shown, and whose they are; they change together. Starts as the signed-out
+  // copy and switches to the account's own copy once the session is known.
+  const [owned, setOwned] = useState<OwnedSnapshot>(() => ({ owner: null, snap: loadLocal(null) }))
+  const [importOffer, setImportOffer] = useState<Snapshot | null>(null)
+  // Guest entries an import this session kept on this device (guestImport.withoutSetAside): not
+  // offered again until the next session, or until they change. Cleared for another account.
+  const setAside = useRef(new Set<string>())
+  /** What the Saved banner offers to import: the guest copy without what was set aside. */
+  const offerable = useCallback(() => withoutSetAside(importable(), setAside.current), [])
+  // Guest favorites an import kept because the account holds the place under another name, emoji or
+  // colour: one question for all of them (iOS pendingGuestConflict).
+  const [conflict, setConflict] = useState<GuestConflict | null>(null)
+  // Guest places imported (or a conflict answered with this browser's version) waiting for the server
+  // to hold them, without Web Locks (iOS pendingGuestRemoval): `afterRead` is the sync read count
+  // (listReadCount) once the change was stored, and only a pass that read the record after that
+  // answers for it. Cleared when the account changes or signs out, as iOS clears it with the device
+  // copy; a removal it no longer names is dropped.
+  const guestRemoval = useRef<PendingRemoval | null>(null)
+  // A favorite holding Home, Work or a custom name whose star was tapped: asked before it goes.
+  const [pendingUnsave, setPendingUnsave] = useState<FavoritePlace | null>(null)
+  const [legacyOffer, setLegacyOffer] = useState<Snapshot | null>(null)
+  const [syncState, setSyncState] = useState<SyncState>('idle')
+  const [view, setView] = useState<View>(initialView)
+  const privateViews = useRef(new Map<string, { search: string; view: View }>())
+  const poppedView = useRef<View | null>(null)
   const [collapsed, setCollapsed] = useState(false)
   const [query, setQuery] = useState(() => {
-    const v = viewFromURL()
+    const v = initialView()
     return v.kind === 'results' ? v.query : v.kind === 'place' ? v.place.title : ''
   })
   const [results, setResults] = useState<NearbyPlace[] | 'loading' | 'error'>([])
@@ -100,7 +139,7 @@ export default function App() {
   const [reports, setReports] = useState<TrafficReport[]>([])
   const [camera, setCamera] = useState<{ bounds: Bounds; center: { latitude: number; longitude: number }; zoom: number } | null>(null)
   const [flyTo, setFlyTo] = useState<{ latitude: number; longitude: number; zoom?: number } | null>(() => {
-    const v = viewFromURL()
+    const v = initialView()
     return v.kind === 'place' ? { latitude: v.place.latitude, longitude: v.place.longitude, zoom: 16 } : null
   })
   const [fitTo, setFitTo] = useState<Bounds | null>(null)
@@ -128,6 +167,25 @@ export default function App() {
   const pushTimer = useRef<number | null>(null)
   const syncIdentity = useRef<string | null>(null)
   syncIdentity.current = syncOn ? user?.id ?? null : null
+  // Whose places should show. Until the owner's copy is loaded, nothing shows (never the previous one's).
+  const owner: Owner = user?.id ?? null
+  const snapshot = visibleSnapshot(owned, owner)
+  const ownerRef = useRef<Owner>(null)
+  const lastUserId = useRef<string | null>(null)
+  const legacyClaimed = useRef(false)
+  /** sessionTag of the current session, to recognise the user's own sign-out of it. */
+  const sessionTagRef = useRef<string | null>(null)
+  // Record writes check, inside the account lock, that the session they were made in is still the
+  // one stored for this browser (a sign-out in any tab removes it first).
+  useEffect(() => setSessionCheck((tag) => {
+    const now = persistedSession()
+    return !!now && sessionTag(now.userId, now.sessionId) === tag
+  }), [])
+  const reportsGen = useRef(0)
+  /** The account whose server copy has been fetched and merged this session. Until then nothing is
+   *  pushed for it (changes wait as unsent), so a copy that hasn't seen the server can't replace it. */
+  const hydrated = useRef<string | null>(null)
+  const [syncRevision, retrySync] = useState(0)
   useEffect(() => () => {
     if (pushTimer.current !== null) window.clearTimeout(pushTimer.current)
     pushTimer.current = null
@@ -145,7 +203,12 @@ export default function App() {
   }, [])
 
   // ---- URL <-> view
+  const userId = user?.id ?? null
   useEffect(() => {
+    // Auth or popstate already owns this entry. Do not push a copy or leave a PKCE code behind.
+    if (poppedView.current === view || tidiedAuthURL(window.location.href) !== null) return
+    const key = privateHistoryKey()
+    const previous = key === null ? undefined : privateViews.current.get(key)
     const search = encodeView(
       view.kind === 'directions'
         ? { directions: { stops: view.stops.filter((s) => s.kind === 'me' || Number.isFinite(s.place.latitude)), mode: view.travel } }
@@ -153,13 +216,33 @@ export default function App() {
         : view.kind === 'results' ? { search: view.query }
         : {},
     )
-    if (search !== window.location.search) history.pushState(null, '', window.location.pathname + search)
-  }, [view])
+    const path = window.location.pathname
+    if (userId && search) {
+      if (previous?.search === search) return
+      const entry = newUUID()
+      // Browser history only gets a handle. Place names and coordinates stay in this tab's memory
+      // so history, reloads and other accounts cannot retain a signed-in view.
+      const entries = privateViews.current
+      if (entries.size >= 100) entries.delete(entries.keys().next().value!)
+      entries.set(entry, { search, view })
+      if (search === window.location.search) history.replaceState({ kovaView: entry }, '', path)
+      else history.pushState({ kovaView: entry }, '', path)
+    } else if (key !== null && !previous) {
+      history.replaceState(null, '', path + search)
+    } else if (key !== null || search !== window.location.search) {
+      history.pushState(null, '', path + search)
+    }
+  }, [view, userId])
   useEffect(() => {
     const onPop = () => {
       setRoutes([])
-      const v = viewFromURL()
+      const key = privateHistoryKey()
+      const entry = key === null ? undefined : privateViews.current.get(key)
+      const v: View = key === null ? viewFromURL() : entry?.view ?? { kind: 'home' }
+      if (key !== null && !entry) history.replaceState(null, '', window.location.pathname)
+      poppedView.current = v
       setView(v)
+      setQuery(v.kind === 'results' ? v.query : v.kind === 'place' ? v.place.title : '')
       if (v.kind === 'place') setFlyTo({ latitude: v.place.latitude, longitude: v.place.longitude })
     }
     window.addEventListener('popstate', onPop)
@@ -168,60 +251,397 @@ export default function App() {
 
   // ---- auth + sync (same sync_snapshots row as the iPhone app)
   useEffect(() => {
-    supabase.auth.getSession().then(({ data }) => setUser(data.session?.user ?? null))
-    const { data: sub } = supabase.auth.onAuthStateChange((_e, session) => {
-      setUser(session?.user ?? null)
-      // The OAuth redirect leaves "#" (or the token fragment) in the address bar; tidy it.
-      if (window.location.href.endsWith('#') || window.location.hash.includes('access_token')) {
-        history.replaceState(null, '', window.location.pathname + window.location.search)
+    // The old shared key is resolved once (claimLegacy): always quarantined, whoever is signed in.
+    const claim = () => {
+      if (legacyClaimed.current) return
+      legacyClaimed.current = true
+      claimLegacy()
+      setLegacyOffer(quarantined())
+    }
+    const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
+      const next = session?.user ?? null
+      if (event === 'INITIAL_SESSION') claim()
+      // Signing out leaves nothing of that account's places on this device (signOutClean has
+      // already tried to send any unsynced change, and asked before dropping it).
+      // The account signed in before: the one this page showed or, when a refresh refused the
+      // stored session as the page started (before any account was shown), that session's.
+      const ended = endedSession()
+      const previous = lastUserId.current ?? (ended && ended.userId !== next?.id ? ended.userId : null)
+      if (previous && previous !== next?.id) {
+        if (pushTimer.current) window.clearTimeout(pushTimer.current)
+        pushTimer.current = null
+        if (event === 'SIGNED_OUT' || lastUserId.current === null) {
+          // A session that expired on its own keeps the account's unsent edits aside (only those,
+          // for 48 hours), to offer when this account signs in again. A sign-out the user asked for
+          // (here or in another tab; it has already sent them or asked before dropping them), or a
+          // session revoked by "sign out everywhere", leaves nothing of the account behind.
+          const asked = userSignedOut(sessionTagRef.current) || (ended?.userId === previous && ended.revoked)
+          void endAccount(previous, { hold: !asked }).then(({ lost }) => {
+            if (lost) notify('Your session ended and this browser’s storage is full: changes to your saved places that hadn’t synced couldn’t be kept.')
+          })
+          forgetCamera(previous)
+        }
+        hydrated.current = null
+        guestRemoval.current = null
+        privateViews.current.clear()
+        void setPhotoTicketUser(null)
+        history.replaceState(null, '', window.location.pathname)
+        // The lists can stay open because their data comes from the current owner.
+        setView((v) => (v.kind === 'saved' || v.kind === 'recents' ? v : { kind: 'home' }))
+        setRoutes([])
+        setRouteError(null)
+        setRouteBusy(false)
+        setQuery('')
+        setResults([])
+        setFlyTo(null)
+        setFitTo(null)
+        setCamera(null)
+        setMapInstance(null)
+        setWebcam(null)
+        setSyncState('idle')
       }
+      lastUserId.current = next?.id ?? null
+      ownerRef.current = lastUserId.current
+      const sid = sessionIdOf(session?.access_token)
+      sessionTagRef.current = next ? sessionTag(next.id, sid ?? '') : null
+      setUser(next)
+      // The sign-in redirect leaves the PKCE code (or "#") in the address bar; tidy it.
+      const tidy = tidiedAuthURL(window.location.href)
+      if (tidy !== null) history.replaceState(null, '', tidy)
     })
     return () => sub.subscription.unsubscribe()
   }, [])
+  // A different account (or signing out) shows that owner's own copy, never the previous one.
   useEffect(() => {
-    if (!user || !syncOn) return
-    let cancelled = false
+    setOwned({ owner, snap: loadLocal(owner) })
+    if (owner && !persistAccounts()) notify('This browser can’t keep saved-place changes after this tab closes: any not yet synced are lost then.')
+    setAside.current = new Set()
+    guestRemoval.current = null
+    setConflict(null)
+    setPendingUnsave(null)
+    const offer = owner ? offerable() : null
+    setImportOffer(offer)
+    if (offer) notify('Places saved on this device while signed out can be added to your account from Saved.')
+  }, [owner, notify, offerable])
+  // Held edits past their 48 hours leave this browser at startup, whether or not that account
+  // signs in again.
+  useEffect(() => { void sweepHeld() }, [])
+  // Another tab of this account (or, signed out, another signed-out tab) changed its places: show
+  // (and edit from) that copy, so a change made here never starts from a stale one.
+  useEffect(() => {
+    const key = localKey(owner)
+    const onStorage = (e: StorageEvent) => {
+      if (e.storageArea !== localStorage || (e.key !== key && e.key !== null)) return
+      if (ownerRef.current !== owner) return
+      setOwned((prev) => (prev.owner === owner ? { owner, snap: loadLocal(owner) } : prev))
+    }
+    window.addEventListener('storage', onStorage)
+    return () => window.removeEventListener('storage', onStorage)
+  }, [owner])
+  /** One sync round for `id` (syncAccount): fetches first when asked, then sends unsent edits
+   *  until the record is clean. Shows what landed. Throws when it couldn't finish. */
+  const runSync = useCallback(async (id: string, fetchFirst = false) => {
     setSyncState('syncing')
-    fetchRemote(user.id)
-      .then(async (remote) => {
-        if (cancelled) return
-        const local = loadLocal()
-        const merged = reconcile(local, remote)
-        setSnapshot(merged)
-        saveLocal(merged)
-        if (merged === local && (!remote || local.updatedAt !== remote.updatedAt)) await pushRemote(user.id, local)
-        setSyncState('idle')
-      })
-      .catch(() => !cancelled && setSyncState('error'))
-    return () => { cancelled = true }
-  }, [user, syncOn])
-  const commit = useCallback((update: (s: Snapshot) => Partial<Snapshot>) => {
-    setSnapshot((prev) => {
-      const next: Snapshot = { ...prev, ...update(prev), updatedAt: new Date().toISOString() }
-      saveLocal(next)
-      if (user && syncOn) {
-        if (pushTimer.current) window.clearTimeout(pushTimer.current)
-        pushTimer.current = window.setTimeout(() => {
-          pushTimer.current = null
-          if (syncIdentity.current !== user.id) return
-          setSyncState('syncing')
-          pushRemote(user.id, next).then(() => setSyncState('idle')).catch(() => setSyncState('error'))
-        }, 800)
+    const session = sessionTagRef.current ?? ''
+    // Show what is stored afterwards even when a push failed: a fetched server copy, merged with
+    // this browser's unsent edits, is already in the record.
+    const show = () => {
+      if (ownerRef.current === id) setOwned((prev) => (prev.owner === id ? { owner: id, snap: loadRecord(id).local } : prev))
+    }
+    const rec = await syncAccount(id, {
+      fetch: fetchRemote,
+      push: pushRemote,
+      current: () => syncIdentity.current === id && ownerRef.current === id,
+      session,
+      // Merged with the server copy: from now on edits may be pushed (and sign-out sends them).
+      fetched: () => { if (ownerRef.current === id) hydrated.current = id },
+    }, { fetchFirst }).finally(show)
+    if (ownerRef.current !== id) return rec
+    if (rec.base && verifyQuarantine(rec.base)) setLegacyOffer(null)
+    setSyncState(rec.dirty ? 'error' : 'idle')
+    return rec
+  }, [])
+  const syncFailed = useCallback((id: string, error: unknown) => {
+    if (ownerRef.current !== id) return
+    setSyncState(error instanceof ClockAhead ? 'clock' : 'error')
+    if (error instanceof ClockAhead) notify('Your saved places can’t sync: this device’s clock is ahead. Check its date and time.')
+  }, [notify])
+  /** Unsent edits kept from a session that expired: offered once, in one tab only, after the first
+   *  sync, and added to the current copy (with anything else unsent) before the held copy goes. */
+  const offerHeld = useCallback(async (id: string) => {
+    if (!heldPending(id)) return // nothing held: no lock needed
+    await locked(`kova-held:${id}`, async () => {
+      // A read-only snapshot of what is held, read once under the account lock (released before
+      // asking); the answer is checked against it under that lock again (restoreHeld /
+      // discardHeld), so a change meanwhile (another tab, an expiry) wins.
+      const offer = await heldOffer(id)
+      if (!offer || ownerRef.current !== id) return
+      const session = sessionTagRef.current ?? ''
+      if (window.confirm('Some changes to your saved places weren’t sent before your session ended. Add them to your account now?')) {
+        const rec = await restoreHeld(id, offer, session).catch((error: unknown) => {
+          // Storage full: nothing was changed and the held changes stay, offered again next time.
+          if (error instanceof StorageFailed && ownerRef.current === id) notify('This browser’s storage is full, so those changes couldn’t be added. They’re kept, and offered again the next time this page opens.')
+          return null
+        })
+        if (!rec) return
+        if (ownerRef.current === id) setOwned((prev) => (prev.owner === id ? { owner: id, snap: rec.local } : prev))
+        if (syncIdentity.current === id) await runSync(id).catch((error: unknown) => syncFailed(id, error))
+      } else if (window.confirm('Discard those changes? Cancel keeps them to offer next time (for up to 48 hours).')) {
+        await discardHeld(id, offer)
       }
-      return next
+    }, { ifAvailable: true })
+  }, [runSync, syncFailed, notify])
+  useEffect(() => {
+    if (!owner || !syncOn) return
+    const id = owner
+    let cancelled = false
+    let retry: number | null = null
+    let attempt = 0
+    const run = () => {
+      runSync(id, true)
+        .then(() => {
+          if (cancelled || ownerRef.current !== id) return
+          hydrated.current = id
+          void offerHeld(id)
+        })
+        .catch((error: unknown) => {
+          if (cancelled) return
+          syncFailed(id, error)
+          // Keep trying (2 s, 5 s, 15 s, 30 s, then every minute); edits wait as unsent meanwhile.
+          retry = window.setTimeout(run, [2_000, 5_000, 15_000, 30_000][attempt++] ?? 60_000)
+        })
+    }
+    run()
+    return () => {
+      cancelled = true
+      if (retry) window.clearTimeout(retry)
+    }
+  }, [owner, syncOn, syncRevision, runSync, offerHeld, syncFailed])
+  const commit = useCallback((update: (s: Snapshot) => Partial<Snapshot>, expectedOwner?: string) => {
+    // The owner of this render: a change made for an account that is no longer signed in is dropped.
+    const who = owner
+    // A caller that read `ownerRef` (import, the conflict choice) names the account it means: in the
+    // moment after another tab's sign-in moves `ownerRef` but before this render catches up, the
+    // change would land in the render's account while what follows reads the new one. Dropped.
+    if (expectedOwner !== undefined && who !== expectedOwner) return Promise.resolve(false)
+    if (!who) {
+      // Applied to the stored signed-out copy under the guest lock (editGuest), never this tab's
+      // in-memory one, so another signed-out tab's places are kept.
+      return editGuest(update).then((snap) => {
+        if (ownerRef.current === null) setOwned((prev) => (prev.owner === null ? { owner: null, snap } : prev))
+        return true
+      })
+    }
+    // An account's copy changes from the stored copy, inside its lock (editLocal), so another
+    // tab's edit is never undone by this tab's older state.
+    // Resolves true once the change is stored (false: storage full, or the session ended first).
+    return editLocal(who, update, undefined, sessionTagRef.current ?? '').then((rec) => {
+      if (ownerRef.current !== who) return true
+      setOwned((prev) => (prev.owner === who ? { owner: who, snap: rec.local } : prev))
+      if (!syncOn) return true
+      if (pushTimer.current) window.clearTimeout(pushTimer.current)
+      pushTimer.current = window.setTimeout(() => {
+        pushTimer.current = null
+        if (syncIdentity.current !== who) return
+        // Not merged with the server copy yet: the edit waits, and the first sync applies it to the
+        // server copy instead of replacing it.
+        if (hydrated.current !== who) return
+        runSync(who).catch((error: unknown) => {
+          if (ownerRef.current !== who) return
+          syncFailed(who, error)
+          if (error instanceof SyncConflict) retrySync((n) => n + 1)
+        })
+      }, 800)
+      return true
+    }, (error: unknown) => {
+      // Storage full: the edit wasn't kept, and the earlier copy is untouched. A session that ended
+      // first drops the edit with the account's copy, silently.
+      if (error instanceof StorageFailed && ownerRef.current === who) notify('This browser’s storage is full, so that change wasn’t saved.')
+      return false
     })
-  }, [user, syncOn])
+  }, [owner, syncOn, runSync, syncFailed])
+  // Places saved while signed out join an account only when the user asks.
+  const importGuestPlaces = useCallback(async () => {
+    // Exactly what the offer showed (ids and content), never places saved since: those stay in the
+    // signed-out copy and are offered again afterwards.
+    const incoming = importOffer
+    if (!incoming || !ownerRef.current) return
+    // The guest copy goes only once the account's copy holding them is stored. `spots`: which
+    // account favorite each guest copy it skipped at one spot was matched to (iOS importFavorites'
+    // return), resolved against the account's copy the import was applied to: what `kept`,
+    // `conflicting` and the choice resolve those copies to. Only this call holds it (and the
+    // question it asks), so it never reaches another account.
+    const importedInto = ownerRef.current
+    let spots: SpotMatches = {}
+    const stored = await commit((s) => {
+      const merged = mergeImportRecordingSpots(s, incoming)
+      spots = merged.spots
+      return { favorites: merged.snapshot.favorites, recents: merged.snapshot.recents }
+    }, importedInto)
+    if (!stored) return
+    const id = ownerRef.current
+    if (!id || id !== importedInto) return
+    // What the account now holds: its stored copy, or without Web Locks (the account's copy lives
+    // only in this tab's memory) the server copy a clean sync returned holding every imported place.
+    let holds: Snapshot = loadRecord(id).local
+    if (!persistAccounts()) {
+      // Only a pass that read the record after the import was stored answers for it.
+      const pending: PendingRemoval = { accountID: id, afterRead: listReadCount() }
+      guestRemoval.current = pending
+      const rec = syncOn && hydrated.current === id ? await runSync(id).catch(() => null) : null
+      const answers = passAnswers(pending, guestRemoval.current, ownerRef.current, rec)
+      if (guestRemoval.current === pending) guestRemoval.current = null
+      if (!answers || !rec || rec.dirty || !rec.base || !importLanded(rec.base, incoming)) {
+        if (ownerRef.current !== id) return
+        // Added, not yet confirmed by the server: not offered again this session.
+        for (const key of entryKeys(incoming)) setAside.current.add(key)
+        setImportOffer(offerable())
+        notify('Added. This browser keeps its signed-out copy of these places until they reach your account.')
+        return
+      }
+      holds = rec.base
+    }
+    // Only what was imported and the account really holds leaves the guest copy (iOS
+    // SyncCoordinator.kept): a place another signed-out tab saved meanwhile, a guest copy whose own
+    // name, emoji or colour differs from the account's, an address skipped as renamed at one spot,
+    // and a recent pushed past the newest 30 stay.
+    const held = kept(incoming, holds.favorites, holds.recents, spots)
+    await clearImportable({ ...incoming, favorites: held.favorites, recents: held.recents })
+    // Signed out or another account meanwhile: its question (and the matches) aren't asked there.
+    if (ownerRef.current !== id) return
+    // What stayed is kept on this device and not offered again this session (only a place saved
+    // since is). A details conflict gets iOS's choice instead.
+    const left = leftOnDevice(incoming, held)
+    for (const key of entryKeys(left)) setAside.current.add(key)
+    setImportOffer(offerable())
+    const count = left.favorites.length + left.recents.length
+    if (count > 0) notify(`Added. ${count} kept on this device.`)
+    setConflict(conflicting(incoming.favorites, holds.favorites, spots))
+  }, [importOffer, commit, syncOn, runSync, notify, offerable])
+  const discardGuestPlaces = useCallback(async () => {
+    const shown = importOffer ?? offerable()
+    if (shown) await clearImportable(shown)
+    setImportOffer(offerable())
+  }, [importOffer, offerable])
+  /** The conflict question answered (iOS keepAccountVersion / useGuestVersion /
+   *  declineGuestConflict). "Keep account version" takes those guest copies off; "Use this
+   *  browser's version" gives the account's copies their details (takingGuestDetails), then takes
+   *  off the guest copies the account now holds (kept), once stored (and, without Web Locks, once
+   *  the server holds them). "Not now" leaves both as they are, offered again next session. */
+  const resolveConflict = useCallback(async (answered: GuestConflict, choice: 'account' | 'guest' | 'later') => {
+    setConflict((c) => (c === answered ? null : c))
+    const id = ownerRef.current
+    if (choice === 'later' || !id) return
+    let leaving = answered.favorites
+    if (choice === 'guest') {
+      const stored = await commit((s) => ({ favorites: takingGuestDetails(s.favorites, answered.favorites, answered.spots) }), id)
+      if (!stored || ownerRef.current !== id) return
+      let holds = loadRecord(id).local
+      if (!persistAccounts()) {
+        // A sync already out with the server read the record before this choice was stored: what
+        // it agrees on lacks the new details, so only a pass that read it afterwards answers.
+        const pending: PendingRemoval = { accountID: id, afterRead: listReadCount() }
+        guestRemoval.current = pending
+        const rec = syncOn && hydrated.current === id ? await runSync(id).catch(() => null) : null
+        const answers = passAnswers(pending, guestRemoval.current, ownerRef.current, rec)
+        if (guestRemoval.current === pending) guestRemoval.current = null
+        if (!answers || !rec || rec.dirty || !rec.base) return
+        holds = rec.base
+      }
+      leaving = kept({ favorites: answered.favorites, recents: [] }, holds.favorites, [], answered.spots).favorites
+    }
+    // Only these guest copies go, and only while unchanged (clearImportable).
+    if (leaving.length) await clearImportable({ favorites: leaving, recents: [], updatedAt: importable()?.updatedAt ?? '' })
+    setImportOffer(offerable())
+  }, [commit, syncOn, runSync, offerable])
+  /** Sign-out: any change of this account's that hasn't reached the server is sent first; if that
+   *  fails the user is asked before it is dropped. Then the account's copy leaves this device. */
+  const signOutClean = useCallback(async () => {
+    const id = user?.id
+    if (!id || ownerRef.current !== id) return
+    const stopPushTimer = () => {
+      if (pushTimer.current !== null) window.clearTimeout(pushTimer.current)
+      pushTimer.current = null
+    }
+    stopPushTimer()
+    // Send what is unsent (from any tab) first, for up to 5 seconds.
+    let unsent = loadRecord(id).dirty
+    if (unsent && syncOn && hydrated.current === id) {
+      let timer: number | undefined
+      unsent = await Promise.race([
+        runSync(id).then((rec) => rec.dirty, () => true),
+        new Promise<boolean>((done) => { timer = window.setTimeout(() => done(true), 5_000) }),
+      ])
+      window.clearTimeout(timer)
+    }
+    if (ownerRef.current !== id) return
+    if (unsent && !window.confirm('Some changes to your saved places haven’t synced yet. Sign out anyway? They will be removed from this browser.')) return
+    if (ownerRef.current === id) {
+      stopPushTimer()
+      markUserSignOut(sessionTagRef.current ?? sessionTag(id, ''))
+      await signOut()
+    }
+  }, [user, syncOn, runSync])
+  // A signed-in user's photos spend from their own budget (a photo ticket for a 4-hour window),
+  // renewed just after each window ends while the page stays open. A fetch that fails (offline, the proxy busy)
+  // is retried after 5 s, 15 s, 1 min, then every 5 min, and at once when the browser comes back
+  // online, so photos don't stay on the anonymous allowance until the next day.
+  useEffect(() => {
+    const id = user?.id ?? null
+    if (!id) {
+      void setPhotoTicketUser(null)
+      return
+    }
+    let t = 0
+    let attempt = 0
+    let stopped = false
+    const renew = async () => {
+      window.clearTimeout(t)
+      const done = await setPhotoTicketUser(id)
+      if (stopped) return
+      window.clearTimeout(t)
+      if (done) {
+        attempt = 0
+        // Every window while the page stays open, not just the first (the proxy accepts the
+        // previous window's ticket for 15 minutes, so the renewal 30 s after it ends is in time).
+        // From the proxy's secondsLeft on this page's monotonic clock, not the device's date.
+        t = window.setTimeout(renew, Math.max(30_000, (photoTicketMsLeft() ?? 3_600_000) + 30_000))
+      } else {
+        t = window.setTimeout(renew, [5_000, 15_000, 60_000][attempt++] ?? 300_000)
+      }
+    }
+    const online = () => void renew()
+    // A tab left in the background (or a laptop asleep) may have slept through its renewal timer:
+    // check again when it is shown. renew() only asks the proxy when the ticket has run out.
+    const visible = () => { if (document.visibilityState === 'visible') void renew() }
+    window.addEventListener('online', online)
+    document.addEventListener('visibilitychange', visible)
+    void renew()
+    return () => {
+      stopped = true
+      window.clearTimeout(t)
+      window.removeEventListener('online', online)
+      document.removeEventListener('visibilitychange', visible)
+    }
+  }, [user?.id])
+  const discardLegacyPlaces = useCallback(() => {
+    discardQuarantine()
+    setLegacyOffer(null)
+  }, [])
   const addRecent = useCallback((place: Place) => {
     commit((s) => {
       const entry: RecentSearch = { id: newUUID(), title: place.title, subtitle: place.subtitle, latitude: place.latitude, longitude: place.longitude, date: new Date().toISOString() }
-      return { recents: [entry, ...s.recents.filter((r) => !samePoint(r, place))].slice(0, 30) }
+      // The strict place rule, as a sync merge uses: another name at the spot is another place.
+      return { recents: [entry, ...s.recents.filter((r) => !isSameNamedPlace(identityOf(r), identityOf(entry)))].slice(0, 30) }
     })
   }, [commit])
 
   // ---- traffic reports (signed in only, per RLS)
   const reloadReports = useCallback(() => {
+    // A reply for an earlier account or view is dropped: only the latest request may set reports.
+    const gen = ++reportsGen.current
     if (!user || !camera || !showReports || !reportsOn || camera.zoom < 10) return setReports([])
-    fetchReports(camera.bounds).then(setReports).catch(() => {})
+    fetchReports(camera.bounds, user.id).then((r) => { if (gen === reportsGen.current) setReports(r) }).catch(() => {})
   }, [user, camera, showReports, reportsOn])
   useEffect(() => {
     reloadReports()
@@ -285,20 +705,33 @@ export default function App() {
   }, [view])
 
   // ---- favorites
-  const favoriteOf = useCallback((p: Place | null) => (p ? snapshot.favorites.find((f) => samePoint(f, p)) : undefined), [snapshot.favorites])
-  const toggleFavorite = (place: Place) => {
-    const existing = favoriteOf(place)
-    commit((s) => ({
-      favorites: existing
-        ? s.favorites.filter((f) => f.id !== existing.id)
-        : [...s.favorites, { id: newUUID(), title: place.title, subtitle: place.subtitle, latitude: place.latitude, longitude: place.longitude }],
-    }))
-    notify(existing ? 'Removed from Saved' : user ? 'Saved. It will appear on your iPhone too.' : 'Saved on this device. Sign in to sync it.')
+  // The nearest saved place by the star's rule (placeIdentity.starMatch): a bank at a saved
+  // dentist's spot isn't the dentist, nor a map tap on another branch 60 m away.
+  // A place opened from a favorite (its pin, Saved, the search card) acts on that favorite while it
+  // exists (favorites.favoriteFor), so two copies holding different roles each open their own.
+  const favoriteOf = useCallback((p: Place | null) => (p ? favoriteFor(snapshot.favorites, p) : undefined), [snapshot.favorites])
+  const unsave = (favorite: FavoritePlace) => {
+    commit((s) => ({ favorites: removingFavorite(s.favorites, favorite.id) }))
+    notify('Removed from Saved')
   }
+  const toggleFavorite = (place: Place) => {
+    // Home, Work or a custom name is asked about first (iOS toggleUnlessConfirming).
+    const tap = starTap(favoriteOf(place))
+    if (tap.kind === 'confirm') return setPendingUnsave(tap.favorite)
+    if (tap.kind === 'unsave') return unsave(tap.favorite)
+    commit((s) => ({ favorites: [...s.favorites, favoriteFrom(place)] }))
+    notify(user ? 'Saved. It will appear on your iPhone too.' : 'Saved on this device. Sign in to sync it.')
+  }
+  const cancelUnsave = useCallback(() => setPendingUnsave(null), [])
+  const cancelConflict = useCallback(() => { if (conflict) void resolveConflict(conflict, 'later') }, [conflict, resolveConflict])
   const editFavorite = (place: Place, patch: FavoritePatch) => {
     const existing = favoriteOf(place)
     if (!existing) return
-    commit((s) => ({ favorites: updateFavorite(s.favorites, existing.id, patch) }))
+    // Edited from an address result it was saved from before `isAddress` existed (the same title and
+    // subtitle within 10 m): it is written as the address it is (placeIdentity.backfillingAddress),
+    // so the next sync's strict collapse merges it with any copy saved since as an address. Only on
+    // this explicit edit, never on a passive view, and never for a business under another subtitle.
+    commit((s) => ({ favorites: updateFavorite(backfillingAddress(s.favorites, place, existing.id) ?? s.favorites, existing.id, patch) }))
   }
 
   // ---- directions
@@ -385,10 +818,10 @@ export default function App() {
     } else closePanel()
   }
 
-  // Esc closes like Google Maps.
+  // Esc closes like Google Maps; while a confirmation is open, Esc answers that instead (ConfirmDialog).
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && view.kind !== 'home' && document.activeElement?.tagName !== 'INPUT') goBack()
+      if (e.key === 'Escape' && view.kind !== 'home' && !pendingUnsave && !conflict && document.activeElement?.tagName !== 'INPUT') goBack()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
@@ -416,6 +849,8 @@ export default function App() {
       >
       <Suspense fallback={<div className="map map-loading" aria-hidden />}>
       <MapView
+        key={owner ?? 'guest'}
+        cameraOwner={owner}
         base={base}
         dark={dark}
         traffic={traffic && trafficOn} trafficColoring={trafficOn}
@@ -429,14 +864,17 @@ export default function App() {
         stops={view.kind === 'directions' ? resolvedStops ?? [] : []}
         user={geo.fix}
         reports={showReports ? reports : []}
-        currentUserID={user?.id ?? null}
         flyTo={flyTo}
         fitTo={fitTo}
         leftInset={leftInset}
         onSelectRoute={setSelectedRoute}
         onReportDelete={(id) => deleteReport(id).then(reloadReports).catch(() => notify('Could not remove the report.'))}
         onReportFlag={(id) => user && flagReport(id, user.id).then(() => { notify('Thanks, flagged.'); reloadReports() }).catch(() => notify('Already flagged, or not allowed.'))}
-        onMoveEnd={(bounds, center, zoom) => setCamera({ bounds, center, zoom })}
+        onMoveEnd={(bounds, center, zoom) => {
+          if (lastUserId.current !== owner) return
+          rememberCamera({ ...center, zoom }, owner)
+          setCamera({ bounds, center, zoom })
+        }}
         onMapClick={onMapClick}
         onPoiClick={(p) => openPlace(p, { back: view.kind === 'results' ? view : undefined, fly: false })}
         onResultClick={(id) => {
@@ -468,12 +906,12 @@ export default function App() {
               try { openPlace(await retrieve(s)) } catch { notify('Could not open that place.') }
             }}
             onSubmit={(q) => runSearch(q)}
-            onFavorite={(f) => openPlace({ title: f.customTitle || f.title, subtitle: f.subtitle, latitude: f.latitude, longitude: f.longitude })}
+            onFavorite={(f) => openPlace(reopened(f))}
             onRecent={(r) => openPlace(r)}
             onDirections={() => startDirections()}
             onClose={closePanel}
             onCategory={(label, q) => runSearch(q, label)}
-            accessory={isNarrow ? <span className="search-account"><AccountButton user={user} syncState={syncState} syncOn={syncOn} /></span> : undefined}
+            accessory={isNarrow ? <span className="search-account"><AccountButton user={user} syncState={syncState} syncOn={syncOn} onSignOut={signOutClean} /></span> : undefined}
           />
           {!panelOpen && (
             <div className="dock">
@@ -547,7 +985,12 @@ export default function App() {
             <SavedPanel
               favorites={snapshot.favorites}
               signedIn={!!user}
-              onPick={(f) => openPlace({ title: f.customTitle || f.title, subtitle: f.subtitle, latitude: f.latitude, longitude: f.longitude }, { back: { kind: 'saved' } as View })}
+              importCount={importOffer ? importOffer.favorites.length + importOffer.recents.length : 0}
+              onImport={importGuestPlaces}
+              onDiscardImport={discardGuestPlaces}
+              legacyCount={legacyOffer ? legacyOffer.favorites.length + legacyOffer.recents.length : 0}
+              onDiscardLegacy={discardLegacyPlaces}
+              onPick={(f) => openPlace(reopened(f), { back: { kind: 'saved' } as View })}
               onRemove={(f) => commit((s) => ({ favorites: s.favorites.filter((x) => x.id !== f.id) }))}
             />
           )}
@@ -564,7 +1007,7 @@ export default function App() {
 
       <div className="top-right">
         <a className="get-app-pill" href={config.testFlightURL} target="_blank" rel="noreferrer"><Icon name="smartphone" size={18} /> Get the iPhone app</a>
-        <AccountButton user={user} syncState={syncState} syncOn={syncOn} />
+        <AccountButton user={user} syncState={syncState} syncOn={syncOn} onSignOut={signOutClean} />
       </div>
 
       <div className="map-controls">
@@ -592,6 +1035,22 @@ export default function App() {
       </div>
 
       {toast && <div className="toast" role="status">{toast}</div>}
+      {pendingUnsave && (() => {
+        const q = unsaveQuestion(pendingUnsave)
+        return (
+          <ConfirmDialog title={q.title} message={q.message} onCancel={cancelUnsave} actions={[
+            { label: 'Cancel', onClick: cancelUnsave },
+            { label: 'Remove', kind: 'destructive', onClick: () => { setPendingUnsave(null); unsave(pendingUnsave) } },
+          ]} />
+        )
+      })()}
+      {!pendingUnsave && conflict && (
+        <ConfirmDialog title="Already in your account" message={conflictMessage(conflict)} onCancel={cancelConflict} actions={[
+          { label: 'Not now', onClick: cancelConflict },
+          { label: 'Use this browser’s version', onClick: () => void resolveConflict(conflict, 'guest') },
+          { label: 'Keep account version', kind: 'primary', onClick: () => void resolveConflict(conflict, 'account') },
+        ]} />
+      )}
       {webcam && <TrafficCameraView camera={webcam} onClose={closeWebcam} />}
 
       {/* Tower gates. Update-required wins over maintenance; messages never sit on top of either. */}

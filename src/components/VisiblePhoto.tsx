@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode, type SyntheticEvent } from 'react'
-import { newRetryToken, photoRetryURL, rememberWorkingRetry, workingRetryToken } from '../lib/google'
+import { newRetryToken, photoFirstLoadURL, photoRetryURL, rememberWorkingRetry, workingRetryToken } from '../lib/google'
 import { corsPhotoFailed, corsPhotoLoaded, photoCrossOrigin, plainRetryLoaded, retryPhotoWithoutCors } from '../lib/photoMode'
 
 interface Props {
@@ -28,25 +28,35 @@ interface Props {
 export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad, eager = false, whenMissing, onGiveUp }: Props) {
   const slot = useRef<HTMLSpanElement>(null)
   const [visible, setVisible] = useState(() => eager || typeof IntersectionObserver === 'undefined')
+  /** The first load's URL is settled once the photo is shown, with the photo ticket of that moment
+   *  (lib/google photoFirstLoadURL); a timed retry makes its own. */
+  const loadURL = (show: boolean, token: string) => token ? photoRetryURL(src, token) : show ? photoFirstLoadURL(src) : src
   // The load mode is decided when the photo first shows, from the session's photo mode
   // (lib/photoMode): plain straight away once the photo host is known to refuse CORS.
   const [cors, setCors] = useState<'anonymous' | undefined>(() => (crossOrigin ? photoCrossOrigin() : undefined))
   const [retried, setRetried] = useState(false)
+  /** Some attempt of this photo has fallen back to a load without CORS (a second proxy call). */
+  const [usedFallback, setUsedFallback] = useState(false)
   const [missing, setMissing] = useState(false)
   const [attempt, setAttempt] = useState(0)
   const [retryDue, setRetryDue] = useState(false)
   const [onScreen, setOnScreen] = useState(eager)
   // Starts from the retry URL that last worked for this photo, if one did (lib/google).
-  const [retryToken, setRetryToken] = useState(() => workingRetryToken(src))
+  const [retry, setRetry] = useState(() => {
+    const token = workingRetryToken(src)
+    return { token, url: loadURL(visible, token) }
+  })
   // A new URL (a refreshed result for the same place) gets a fresh try, even after a failure.
   const [shownSrc, setShownSrc] = useState(src)
   if (shownSrc !== src) {
     setShownSrc(src)
     setMissing(false)
     setRetried(false)
+    setUsedFallback(false)
     setAttempt(0)
     setRetryDue(false)
-    setRetryToken(workingRetryToken(src))
+    const token = workingRetryToken(src)
+    setRetry({ token, url: loadURL(visible, token) })
     setCors(crossOrigin ? photoCrossOrigin() : undefined)
   }
 
@@ -55,24 +65,30 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad, ea
     const observer = new IntersectionObserver((entries) => {
       if (entries.some((e) => e.isIntersecting)) {
         setCors(crossOrigin ? photoCrossOrigin() : undefined)
+        setRetry((r) => (r.token ? r : { token: '', url: photoFirstLoadURL(src) }))
         setVisible(true)
         observer.disconnect()
       }
     }, { rootMargin: '64px' })
     observer.observe(slot.current)
     return () => observer.disconnect()
-  }, [visible, crossOrigin])
+  }, [visible, crossOrigin, src])
 
   // A failure may be temporary (a 429 or 503 while limits reset or during rollout): try again
-  // after 30–40 s, at most twice, each time with a fresh redirect (newRetryToken) and the
-  // session's photo mode at that moment. A retry that comes due while the photo is off screen
-  // waits until it's back on screen: a photo nobody is looking at isn't fetched (each retry
-  // that works is a billed call). Failed photo calls aren't billed.
+  // after 30–40 s, each time with a fresh redirect (newRetryToken) and the session's photo mode at
+  // that moment. A retry that comes due while the photo is off screen waits until it's back on
+  // screen: a photo nobody is looking at isn't fetched.
+  // Billing: the proxy pays for a photo when Google answers its media call with the image's
+  // address, before the browser fetches the image itself. So a load that the proxy refused
+  // (429/503) costs nothing, but one that failed afterwards (the image host refused CORS, or the
+  // image didn't load) was billed. A photo that has needed the no-CORS fallback (two proxy calls in
+  // one attempt) gets one timed retry; otherwise two.
+  const maxRetries = usedFallback ? 1 : 2
   useEffect(() => {
-    if (!missing || attempt >= 2) return
+    if (!missing || attempt >= maxRetries) return
     const t = setTimeout(() => setRetryDue(true), 30_000 + Math.random() * 10_000) // spread out
     return () => clearTimeout(t)
-  }, [missing, attempt])
+  }, [missing, attempt, maxRetries])
   useEffect(() => {
     // Also for the eager hero: its first load doesn't wait, but a retry does wait until it's seen.
     if (!missing || !slot.current) return
@@ -84,20 +100,21 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad, ea
     if (!missing || !retryDue || !onScreen) return
     setRetryDue(false)
     setAttempt((n) => n + 1)
-    setRetryToken(newRetryToken())
+    const token = newRetryToken()
+    setRetry({ token, url: photoRetryURL(src, token) })
     setRetried(false)
     setCors(crossOrigin ? photoCrossOrigin() : undefined)
     setMissing(false)
-  }, [missing, retryDue, onScreen, crossOrigin])
+  }, [missing, retryDue, onScreen, crossOrigin, src])
   // Out of retries: let the owner react (the place panel may refresh expired photo names).
-  const gaveUp = missing && attempt >= 2
+  const gaveUp = missing && attempt >= maxRetries
   useEffect(() => {
     if (gaveUp) onGiveUp?.()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [gaveUp])
 
   const loaded = (e: SyntheticEvent<HTMLImageElement>) => {
-    if (retryToken) rememberWorkingRetry(src, retryToken)
+    if (retry.token) rememberWorkingRetry(src, retry.token)
     if (cors) corsPhotoLoaded()
     else if (retried) plainRetryLoaded()
     onLoad?.(e)
@@ -107,6 +124,7 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad, ea
     if (cors) corsPhotoFailed()
     if (cors && retryPhotoWithoutCors()) {
       setRetried(true)
+      setUsedFallback(true)
       setCors(undefined)
     } else {
       setMissing(true) // a quiet empty tile instead of the browser's broken-image icon
@@ -116,5 +134,5 @@ export function VisiblePhoto({ src, alt = '', className, crossOrigin, onLoad, ea
   // The probe covers the fallback's box, so the observer can tell whether it's on screen.
   if (missing && whenMissing) return <><span ref={slot} className="photo-missing-probe" aria-hidden="true" />{whenMissing}</>
   if (!visible || missing) return <span ref={slot} className={`${className ?? ''} photo-slot`} aria-hidden="true" />
-  return <img key={`${attempt}:${cors ?? 'plain'}`} className={className} src={photoRetryURL(src, retryToken)} alt={alt} crossOrigin={cors} onLoad={loaded} onError={failed} />
+  return <img key={`${attempt}:${cors ?? 'plain'}`} className={className} src={retry.url} alt={alt} crossOrigin={cors} onLoad={loaded} onError={failed} />
 }

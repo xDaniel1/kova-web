@@ -12,6 +12,14 @@ export interface FavoritePlace {
   emoji?: string | null
   role?: 'home' | 'work' | null
   colorHex?: string | null
+  /** Saved from an address: iOS's address card, or a Mapbox result or map tap whose feature_type is
+   *  `address` on the web. Reopens as one. iOS writes only `true` (a business has none); the web
+   *  writes `false` for everything else it saves (favorites.favoriteFrom), and both apps read `false`
+   *  as none. Missing on the web's own older saves: an address saved before this existed (until
+   *  `backfillingAddress` fills it in), or a business. */
+  isAddress?: boolean | null
+  /** That address's full address, what tells "100 Main St" in one city from another. */
+  address?: string | null
 }
 
 export interface RecentSearch {
@@ -29,6 +37,13 @@ export interface Place {
   latitude: number
   longitude: number
   kind?: string
+  /** A saved address reopened from Favorites (iOS's address card): what its star is matched as. */
+  isAddress?: boolean
+  address?: string | null
+  /** The favorite this place was opened from (its pin, Saved, or the search card): what its star
+   *  and edits act on while it exists, so two copies of one place holding different roles each open
+   *  their own. Never saved: a new favorite or a recent takes only the place. */
+  favoriteId?: string
 }
 
 export type TravelMode = 'driving' | 'walking' | 'cycling' | 'transit'
@@ -81,4 +96,10 @@ export interface Route {
 
 export function newUUID(): string {
   return crypto.randomUUID().toUpperCase()
+}
+
+/** The name a favorite is shown under: its custom name, unless that is empty, else its saved title
+ *  (iOS `FavoritePlace.displayTitle`; not trimmed, as there). */
+export function displayTitle(f: Pick<FavoritePlace, 'title' | 'customTitle'>): string {
+  return f.customTitle ? f.customTitle : f.title
 }

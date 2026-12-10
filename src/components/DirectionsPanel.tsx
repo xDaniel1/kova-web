@@ -1,3 +1,4 @@
+import { shareViewURL } from '../lib/url'
 import { useState } from 'react'
 import { formatArrival, formatDistance, formatDuration } from '../lib/format'
 import type { Lane, Route, RouteStep, TravelMode } from '../lib/types'
@@ -97,7 +98,8 @@ export function DirectionsPanel(p: Props) {
 
   const share = async () => {
     try {
-      await navigator.clipboard.writeText(window.location.href)
+      const complete = stops.filter((s) => s.kind === 'me' || Number.isFinite(s.place.latitude))
+      await navigator.clipboard.writeText(shareViewURL({ directions: { stops: complete, mode } }))
       p.onToast('Link to these directions copied')
     } catch { /* ignore */ }
   }

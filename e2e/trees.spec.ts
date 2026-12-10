@@ -2,7 +2,7 @@ import { expect, test } from './fixtures'
 
 // iPhone builds 19-20 parity: Kova's own 3D trees from tree_cover_tiles, from zoom 15.
 test('Central Park plants Kova trees from our tree tiles', async ({ page }) => {
-  await page.addInitScript(() => localStorage.setItem('kova.camera.v1', JSON.stringify({ longitude: -73.9665, latitude: 40.7812, zoom: 16 })))
+  await page.addInitScript(() => localStorage.setItem('kova.camera.v2.guest', JSON.stringify({ longitude: -73.9665, latitude: 40.7812, zoom: 16 })))
   await page.goto('/')
   const map = page.locator('.map.mapboxgl-map, .map.map-failed')
   await expect(map).toBeVisible()

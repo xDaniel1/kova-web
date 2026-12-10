@@ -60,6 +60,14 @@ async function fulfill(route: Route) {
   if (path === '/places/photo') return route.fulfill({ body: PIXEL, contentType: 'image/png', headers: CORS })
   if (path === '/transit') return route.fulfill({ json: { routes: [] }, headers: CORS })
   if (path === '/nyc/cameras') return route.fulfill({ json: [], headers: CORS })
+  if (path === '/photo-ticket') {
+    // Like the proxy: signed-in callers only.
+    const bearer = req.headers()['authorization'] ?? ''
+    const signedIn = /^Bearer\s+\S+\.\S+\.\S+$/.test(bearer)
+    return signedIn
+      ? route.fulfill({ json: { ticket: `2026120508.${'a'.repeat(64)}.${'b'.repeat(32)}`, window: '2026120508', secondsLeft: 3600 }, headers: CORS })
+      : route.fulfill({ status: 403, json: { error: 'sign in required' }, headers: CORS })
+  }
   // Anything new must get a mock here rather than reach Google.
   return route.fulfill({ status: 404, json: { error: `no e2e mock for ${path}` }, headers: CORS })
 }
@@ -84,8 +92,21 @@ async function mockTowerWrites(context: BrowserContext): Promise<void> {
   await context.route('**/rest/v1/client_errors*', (route) => route.fulfill({ status: 201, body: '' }))
 }
 
-export const test = base.extend<{ sortPhotos: boolean; googleMock: void }>({
+export const test = base.extend<{ sortPhotos: boolean; googleMock: void; cspGuard: void }>({
   sortPhotos: [false, { option: true }],
+  // The built page carries a Content-Security-Policy (scripts/csp.ts). Anything it blocks is
+  // reported by the browser and fails the test, so a new host or inline script is caught here.
+  cspGuard: [async ({ page }, use) => {
+    const violations: string[] = []
+    await page.addInitScript(() => {
+      document.addEventListener('securitypolicyviolation', (e) => console.error(`CSP violation: ${e.violatedDirective} ${e.blockedURI}`))
+    })
+    page.on('console', (m) => {
+      if (/CSP violation|Content Security Policy/.test(m.text())) violations.push(m.text())
+    })
+    await use()
+    expect(violations, 'Content-Security-Policy violations').toEqual([])
+  }, { auto: true }],
   googleMock: [async ({ context, browser, sortPhotos }, use) => {
     await mockGoogle(context, { sortPhotos })
     await mockTowerWrites(context)

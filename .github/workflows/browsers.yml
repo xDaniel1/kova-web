@@ -23,6 +23,7 @@ jobs:
           if [ -z "$bin" ]; then sudo apt-get update && sudo apt-get install -y postgresql; bin="$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -1)"; fi
           echo "$bin" >> "$GITHUB_PATH"
       - run: bash scripts/test-google-limits-sql.sh
+      - run: bash scripts/test-google-buckets-sql.sh
 
   e2e-all:
     runs-on: ubuntu-latest
