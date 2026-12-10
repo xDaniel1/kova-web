@@ -417,9 +417,13 @@ export default function App() {
       if (retry) window.clearTimeout(retry)
     }
   }, [owner, syncOn, syncRevision, runSync, offerHeld, syncFailed])
-  const commit = useCallback((update: (s: Snapshot) => Partial<Snapshot>) => {
+  const commit = useCallback((update: (s: Snapshot) => Partial<Snapshot>, expectedOwner?: string) => {
     // The owner of this render: a change made for an account that is no longer signed in is dropped.
     const who = owner
+    // A caller that read `ownerRef` (import, the conflict choice) names the account it means: in the
+    // moment after another tab's sign-in moves `ownerRef` but before this render catches up, the
+    // change would land in the render's account while what follows reads the new one. Dropped.
+    if (expectedOwner !== undefined && who !== expectedOwner) return Promise.resolve(false)
     if (!who) {
       // Applied to the stored signed-out copy under the guest lock (editGuest), never this tab's
       // in-memory one, so another signed-out tab's places are kept.
@@ -473,7 +477,7 @@ export default function App() {
       const merged = mergeImportRecordingSpots(s, incoming)
       spots = merged.spots
       return { favorites: merged.snapshot.favorites, recents: merged.snapshot.recents }
-    })
+    }, importedInto)
     if (!stored) return
     const id = ownerRef.current
     if (!id || id !== importedInto) return
@@ -530,7 +534,7 @@ export default function App() {
     if (choice === 'later' || !id) return
     let leaving = answered.favorites
     if (choice === 'guest') {
-      const stored = await commit((s) => ({ favorites: takingGuestDetails(s.favorites, answered.favorites, answered.spots) }))
+      const stored = await commit((s) => ({ favorites: takingGuestDetails(s.favorites, answered.favorites, answered.spots) }), id)
       if (!stored || ownerRef.current !== id) return
       let holds = loadRecord(id).local
       if (!persistAccounts()) {

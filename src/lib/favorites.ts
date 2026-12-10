@@ -72,8 +72,10 @@ export function unsaveQuestion(f: FavoritePlace): { title: string; message: stri
 export const removingFavorite = (favorites: FavoritePlace[], id: string) => favorites.filter((f) => f.id !== id)
 
 /** `place` saved as a new favorite (iOS FavoritesStore.toggle). Its kind is always written: an
- *  address with its full address, anything else `isAddress: false`. iOS reads `false` exactly as it
- *  reads none (`isAddress == true` everywhere it decides), but here a missing kind is an address
+ *  address with its full address, anything else `isAddress: false`. iOS decides with
+ *  `isAddress == true` everywhere; its one `== nil` check (`SyncBackend.keepingAddress`, restoring an
+ *  older build's dropped address fields) skips a `false`, which is harmless because this always makes
+ *  a new id, so a `false` never lands on a favorite iOS holds as an address. Here a missing kind is an address
  *  saved before `isAddress` existed (`identityOf`'s `kindUnknown`), which an edit from that
  *  address's card can backfill (`backfillingAddress`). A business saved here under its street line
  *  ("432 Park Avenue", whose subtitle is Mapbox's full address) must never become that address. */
