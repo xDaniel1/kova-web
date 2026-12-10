@@ -8,7 +8,8 @@ import {
 /**
  * Kova Tower's controls for the web app. Renders immediately from the cached config (or the
  * all-on defaults) and applies fresh values when they arrive. Refetches when the tab becomes
- * visible, at most every 30 seconds.
+ * visible, at most every 30 seconds. Checks in with Tower when the app opens and on every return to the
+ * tab (reportClient sends at most once per UTC hour), outside that 30-second limit, so each hour counts.
  */
 export function useRemoteControls(userID: string | null) {
   const [config, setConfig] = useState<RemoteConfig>(cachedConfig)
@@ -17,9 +18,9 @@ export function useRemoteControls(userID: string | null) {
   const [updDismissed, setUpdDismissed] = useState<string | null>(dismissedUpdate)
   const [checking, setChecking] = useState(false)
   const last = useRef(0)
-  const reported = useRef(false)
 
   const refresh = useCallback(async (force = false) => {
+    void reportClient()
     if (!force && Date.now() - last.current < 30_000) return
     last.current = Date.now()
     setChecking(true)
@@ -34,10 +35,6 @@ export function useRemoteControls(userID: string | null) {
       setMessages(msgs.filter((m) => !seen.has(m.id)))
     }
     setChecking(false)
-    if (!reported.current) {
-      reported.current = true
-      void reportClient()
-    }
   }, [])
 
   useEffect(() => {
