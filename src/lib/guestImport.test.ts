@@ -512,6 +512,18 @@ describe('iOS round 17: the import’s recorded same-spot match', () => {
     }
   })
 
+  it('a shared custom name gives no neighbour its full address (testASharedCustomNameGivesNoNeighbourItsFullAddress)', () => {
+    const a100 = { ...spot('A100', '100 Main St', null), customTitle: 'Mom’s' }
+    const g102 = { ...spot('G102', '102 Main St', FULL102, 7), customTitle: 'Mom’s' }
+    const { favorites: merged, spots } = mergingFavoritesRecordingSpots([a100], [g102])
+    expect(merged).toEqual([a100]) // skipped, and the account's copy keeps no full address
+    expect(spots).toEqual({ G102: 'A100' })
+    expect(conflicting([g102], merged, spots)?.favorites).toEqual([g102]) // offered as a choice
+    const taken = takingGuestDetails(merged, [g102], spots)
+    expect(taken.map((f) => f.address)).toEqual([FULL102]) // "Use this browser's version" fills it
+    expect(kept(snap([g102]), taken, [], spots).favorites).toEqual([g102]) // and the guest copy comes off
+  })
+
   it('survives what the import adds beside it (testTheImportsSpotMatchSurvivesWhatTheImportAdds)', () => {
     const a100 = spot('A100', '100 Main St', null)
     const street = spot('ST', '100 Main Street', null, 0.5)

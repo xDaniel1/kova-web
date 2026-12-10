@@ -352,7 +352,7 @@ export function newestPerPlace(items: RecentSearch[], max: number): RecentSearch
  * address the list holds renamed at one spot is skipped too (`sameSpotMatchIndex`: the one address
  * here it can be; an ambiguous one is added), never a business under another name. That copy's
  * name, emoji, colour and full address aren't given to another name: only a copy here shown under
- * the same name takes a full address it lacks (`fillingAddress`). Under another name it waits for
+ * the same name, with the same underlying title, takes a full address it lacks (`fillingAddress`). Under another name it waits for
  * the person's choice (`conflicting`, "Use this browser's version").
  * The account's version wins, but a copy skipped by id or by the strict rule gives the copy here any
  * custom name, emoji or colour it lacks (`fillingDetails`). A Home or Work nothing here holds moves from a skipped copy to the
@@ -402,8 +402,9 @@ export function mergingFavoritesRecordingSpots(existing: FavoritePlace[], incomi
     // An address renamed at one spot, with no role to carry, and only for the one entry here it can
     // be (`sameSpotMatchIndex`: an ambiguous copy is added as its own, by the strict rule). Its name,
     // emoji and colour stay on its guest copy (`kept`), never given to another name, and so does its
-    // full address: only an entry here shown under the same name takes one it lacks
-    // (`fillingAddress`), so taking that guest copy off loses nothing. Under another name it may be
+    // full address: only an entry here shown under the same name, with the same underlying title,
+    // takes one it lacks (`fillingAddress`), so taking that guest copy off loses nothing. Otherwise
+    // (a shared custom name over two streets, say, iOS 8223f07d) it may be
     // the next house ("102 Main St" seven metres from "100 Main St"), and the entry here changes only
     // by the person's choice. Only this list's own entries pick the match, recorded for what follows
     // the import. A second guest copy whose full address no longer agrees with one filled is another
@@ -411,7 +412,9 @@ export function mergingFavoritesRecordingSpots(existing: FavoritePlace[], incomi
     if (role === null) {
       const spot = sameSpotMatchIndex(item, existing)
       if (spot !== null && isSameAddressSpot(identityOf(result[spot]), identityOf(item))) {
-        if (sameText(displayTitle(result[spot]), displayTitle(item))) result[spot] = fillingAddress(result[spot], item)
+        if (sameText(displayTitle(result[spot]), displayTitle(item)) && sameText(result[spot].title, item.title)) {
+          result[spot] = fillingAddress(result[spot], item)
+        }
         spots.push([item.id, result[spot].id])
         return
       }
