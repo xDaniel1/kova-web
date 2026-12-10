@@ -16,6 +16,7 @@
 - **Edge function limits:** a per-IP rate limit, a daily cap and a kill switch; see `docs/google-cost.md`.
 - **CI:** e2e mocks Google; one live check runs after each deploy of main.
 - **CI:** e2e fakes both check-in calls (`report_client*`), so no test check-in reaches production now that `report_client_hour` exists there. The version test also asserts that only the hourly call is made, with a UTC offset. A shared fixture fakes the check-in in every browser context as a backstop.
+- **Error reports:** automated browsers that identify themselves (`navigator.webdriver`, as Playwright does) no longer send error reports, the same rule as the check-in, so neither CI's e2e runs nor the live check after each deploy can add rows to production's `client_errors`. In the mocked e2e suite, the shared fixture also fakes `client_errors` inserts in every browser context. Fixes #49.
 
 ## 1.0.11 — 2026-11-24
 

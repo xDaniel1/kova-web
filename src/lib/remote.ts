@@ -310,7 +310,8 @@ let checkedInHour: string | null = null
  * return. Concurrent calls share one request. Fire and forget: it never throws.
  */
 export function reportClient(now: Date = new Date()): Promise<void> {
-  // Automated browsers (Playwright end-to-end runs, Lighthouse, crawlers) are not installs.
+  // Automated browsers that identify themselves (navigator.webdriver: Playwright end-to-end runs, WebDriver
+  // tools) are not installs. Error reports use the same gate (reportError in errors.ts).
   if (typeof navigator !== 'undefined' && navigator.webdriver) return Promise.resolve()
   const hour = utcHour(now)
   if (checkedInHour === hour || get(K.checkIn) === hour) return Promise.resolve()
