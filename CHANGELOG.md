@@ -14,6 +14,12 @@
 - **Edge function limits:** a per-IP rate limit, a daily cap and a kill switch; see `docs/google-cost.md`.
 - **CI:** e2e mocks Google; one live check runs after each deploy of main.
 - **CI:** e2e fakes both check-in calls (`report_client*`), so no test check-in reaches production now that `report_client_hour` exists there. The version test also asserts that only the hourly call is made, with a UTC offset. A shared fixture fakes the check-in in every browser context as a backstop.
+- **Photo sorter follow-ups** (from the review of the 1.0.10 photo tabs):
+  - **No sorting without a GPU.** When the browser falls back to the CPU backend, photos stay unsorted (in All) instead of freezing the page for seconds per photo.
+  - **A brief network drop no longer turns sorting off until reload.** A failed model download is tried again on a later place, waiting 30 s, then 1, 2, 4, up to 10 minutes.
+  - **The service worker keeps only whole model files.** A download cut short, a page served in a model file's place or a partial (206) answer is no longer cached for good, and a cache write the browser refuses, or Cache Storage failing altogether, no longer fails the download. The cache moves to `kova-v2`, which drops anything a 1.0.10 worker kept, and a failed model load clears the model cache.
+  - The model ships the full Apache License 2.0 text (`public/models/photo-sorter-v1/LICENSE.txt`), as the licence requires.
+- **Indoor:** a terminal or station's name no longer lands inside an atrium or courtyard in its middle.
 
 ## 1.0.11 — 2026-11-24
 
