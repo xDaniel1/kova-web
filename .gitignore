@@ -4,3 +4,6 @@ dist
 *.local
 test-results
 playwright-report
+
+/coverage/
+*.tsbuildinfo

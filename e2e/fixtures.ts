@@ -83,6 +83,15 @@ export async function mockGoogle(context: BrowserContext, { sortPhotos = false }
   if (!sortPhotos) await context.addInitScript(() => Object.defineProperty(navigator, 'connection', { configurable: true, value: { saveData: true } }))
 }
 
+/** Backstop: no e2e write may reach Tower's real database. Check-ins would record a fake install and error
+ *  reports would land in client_errors. The app skips both in automated browsers; a spec that turns that off
+ *  must mock what it expects, and its page.route() wins over these context routes. Covers report_client_hour,
+ *  its fallback report_client, and inserts into client_errors. */
+async function mockTowerWrites(context: BrowserContext): Promise<void> {
+  await context.route('**/rest/v1/rpc/report_client*', (route) => route.fulfill({ status: 204, body: '' }))
+  await context.route('**/rest/v1/client_errors*', (route) => route.fulfill({ status: 201, body: '' }))
+}
+
 export const test = base.extend<{ sortPhotos: boolean; googleMock: void; cspGuard: void }>({
   sortPhotos: [false, { option: true }],
   // The built page carries a Content-Security-Policy (scripts/csp.ts). Anything it blocks is
@@ -100,11 +109,13 @@ export const test = base.extend<{ sortPhotos: boolean; googleMock: void; cspGuar
   }, { auto: true }],
   googleMock: [async ({ context, browser, sortPhotos }, use) => {
     await mockGoogle(context, { sortPhotos })
+    await mockTowerWrites(context)
     // Contexts a test opens itself (browser.newContext) are mocked too.
     const newContext = browser.newContext
     browser.newContext = async function (this: typeof browser, ...args: Parameters<typeof newContext>) {
       const created = await newContext.apply(this, args)
       await mockGoogle(created, { sortPhotos })
+      await mockTowerWrites(created)
       return created
     } as typeof newContext
     try {

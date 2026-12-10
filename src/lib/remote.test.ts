@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { NORMAL, allows, announcementLive, isVersionBelow, parseConfig, parseMessages, requiresUpdate, updateAvailable, webURL } from './remote'
 
 describe('version rules', () => {
@@ -89,28 +89,135 @@ describe('messages', () => {
 })
 
 describe('reportClient', () => {
+  type Call = { fn: string; body: Record<string, unknown> }
+  const realFetch = globalThis.fetch
+  let calls: Call[] = []
+  let store: Map<string, string>
+  const human = { webdriver: false, userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/130.0' }
+  // Answers by function name; the default is 204, as PostgREST returns for a void function.
+  const serve = (answer: (fn: string) => Response | Promise<Response> = () => new Response(null, { status: 204 })) => {
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      const fn = String(url).split('/rpc/')[1] ?? ''
+      calls.push({ fn, body: JSON.parse(String(init?.body ?? '{}')) })
+      return answer(fn)
+    }) as typeof fetch
+  }
+  const missing = () => new Response(JSON.stringify({ code: 'PGRST202', message: 'Could not find the function' }), { status: 404 })
+  const at = (iso: string) => new Date(iso)
+
+  beforeEach(async () => {
+    const { resetCheckInForTests } = await import('./remote')
+    resetCheckInForTests()
+    calls = []
+    store = new Map()
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+      getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) } })
+    Object.defineProperty(globalThis, 'navigator', { value: human, configurable: true })
+  })
+  afterEach(() => { globalThis.fetch = realFetch })
+
   it('does not report from automated browsers', async () => {
     const { reportClient } = await import('./remote')
-    const calls: unknown[] = []
-    const realFetch = globalThis.fetch
-    globalThis.fetch = (async (...a: unknown[]) => { calls.push(a); return new Response('{}') }) as typeof fetch
+    serve()
     Object.defineProperty(globalThis, 'navigator', { value: { webdriver: true, userAgent: 'HeadlessChrome' }, configurable: true })
-    try { await reportClient() } finally { globalThis.fetch = realFetch }
+    await reportClient()
     expect(calls).toHaveLength(0)
   })
 
-  it('sends channel and the config keys this build honours', async () => {
-    const { reportClient, CONFIG_KEYS } = await import('./remote')
-    const bodies: Record<string, unknown>[] = []
-    const realFetch = globalThis.fetch
-    globalThis.fetch = (async (url: string, init?: RequestInit) => { if (String(url).includes('report_client')) bodies.push(JSON.parse(String(init?.body))); return new Response('{}') }) as typeof fetch
-    Object.defineProperty(globalThis, 'navigator', { value: { webdriver: false, userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/130.0' }, configurable: true })
-    try { await reportClient() } finally { globalThis.fetch = realFetch }
-    expect(bodies).toHaveLength(1)
-    expect(['production', 'beta', 'test', 'dev']).toContain(bodies[0].channel)
-    expect(bodies[0].config_keys).toEqual(CONFIG_KEYS)
+  it('sends the report_client body plus the UTC offset, and nothing else', async () => {
+    const { reportClient, CONFIG_KEYS, utcOffsetMinutes } = await import('./remote')
+    serve()
+    const now = at('2026-12-10T14:05:00Z')
+    await reportClient(now)
+    expect(calls).toHaveLength(1)
+    expect(calls[0].fn).toBe('report_client_hour')
+    expect(Object.keys(calls[0].body).sort()).toEqual(['app_version', 'build', 'channel', 'config_keys', 'install_id', 'os_version', 'platform', 'utc_offset_minutes'])
+    expect(calls[0].body.platform).toBe('web')
+    expect(['production', 'beta', 'test', 'dev']).toContain(calls[0].body.channel)
+    expect(calls[0].body.config_keys).toEqual(CONFIG_KEYS)
+    expect(calls[0].body.utc_offset_minutes).toBe(utcOffsetMinutes(now))
     for (const k of CONFIG_KEYS) expect(k).toMatch(/^[a-z0-9_.]+$/)
     expect(CONFIG_KEYS.length).toBeLessThanOrEqual(64)
+  })
+
+  it('gives the offset in minutes east of UTC, and null outside -12:00..+14:00', async () => {
+    const { utcOffsetMinutes } = await import('./remote')
+    const withOffset = (tzo: number) => { const d = new Date(); d.getTimezoneOffset = () => tzo; return d }
+    expect(utcOffsetMinutes(withOffset(300))).toBe(-300) // New York in winter
+    expect(utcOffsetMinutes(withOffset(-345))).toBe(345) // Nepal
+    expect(utcOffsetMinutes(withOffset(-840))).toBe(840) // Kiribati
+    expect(utcOffsetMinutes(withOffset(720))).toBe(-720)
+    expect(Object.is(utcOffsetMinutes(withOffset(0)), 0)).toBe(true) // UTC: 0, not -0
+    expect(utcOffsetMinutes(withOffset(-900))).toBeNull()
+    expect(utcOffsetMinutes(withOffset(NaN))).toBeNull()
+  })
+
+  it('checks in once per UTC hour, across tabs through localStorage', async () => {
+    const { reportClient, resetCheckInForTests } = await import('./remote')
+    serve()
+    await reportClient(at('2026-12-10T14:05:00Z'))
+    await reportClient(at('2026-12-10T14:59:59Z'))
+    expect(calls).toHaveLength(1)
+    resetCheckInForTests() // another tab, or a reload: only localStorage remains
+    await reportClient(at('2026-12-10T14:30:00Z'))
+    expect(calls).toHaveLength(1)
+    await reportClient(at('2026-12-10T15:00:00Z'))
+    expect(calls).toHaveLength(2)
+  })
+
+  it('remembers the hour only after a 2xx, so a failure is tried again on the next return', async () => {
+    const { reportClient } = await import('./remote')
+    serve(() => new Response('{}', { status: 503 }))
+    await reportClient(at('2026-12-10T14:05:00Z'))
+    globalThis.fetch = (async () => { calls.push({ fn: 'offline', body: {} }); throw new TypeError('offline') }) as typeof fetch
+    await expect(reportClient(at('2026-12-10T14:06:00Z'))).resolves.toBeUndefined()
+    expect(store.size === 0 || ![...store.keys()].includes('kova.checkInHour')).toBe(true)
+    serve()
+    await reportClient(at('2026-12-10T14:07:00Z'))
+    await reportClient(at('2026-12-10T14:08:00Z'))
+    expect(calls.map((c) => c.fn)).toEqual(['report_client_hour', 'offline', 'report_client_hour'])
+    expect(store.get('kova.checkInHour')).toBe('2026-12-10T14')
+  })
+
+  it('sends one request when the app opens and the tab returns at the same moment', async () => {
+    const { reportClient } = await import('./remote')
+    let release!: () => void
+    const gate = new Promise<void>((r) => { release = r })
+    serve(async () => { await gate; return new Response(null, { status: 204 }) })
+    const now = at('2026-12-10T14:05:00Z')
+    const all = Promise.all([reportClient(now), reportClient(now), reportClient(now)])
+    release()
+    await all
+    expect(calls).toHaveLength(1)
+  })
+
+  it('falls back to report_client for the rest of the page when report_client_hour does not exist', async () => {
+    const { reportClient } = await import('./remote')
+    serve((fn) => (fn === 'report_client_hour' ? missing() : new Response(null, { status: 204 })))
+    await reportClient(at('2026-12-10T14:05:00Z'))
+    expect(calls.map((c) => c.fn)).toEqual(['report_client_hour', 'report_client'])
+    expect(calls[1].body).not.toHaveProperty('utc_offset_minutes')
+    expect(store.get('kova.checkInHour')).toBe('2026-12-10T14')
+    await reportClient(at('2026-12-10T15:05:00Z'))
+    expect(calls.map((c) => c.fn)).toEqual(['report_client_hour', 'report_client', 'report_client'])
+  })
+
+  it('treats any other 404 as a failure (no fallback, hour not remembered)', async () => {
+    const { reportClient } = await import('./remote')
+    serve(() => new Response(JSON.stringify({ code: 'PGRST116' }), { status: 404 }))
+    await reportClient(at('2026-12-10T14:05:00Z'))
+    serve()
+    await reportClient(at('2026-12-10T14:06:00Z'))
+    expect(calls.map((c) => c.fn)).toEqual(['report_client_hour', 'report_client_hour'])
+  })
+
+  it('keeps working when localStorage is blocked (once per hour per page)', async () => {
+    const { reportClient } = await import('./remote')
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, get() { throw new DOMException('blocked', 'SecurityError') } })
+    serve()
+    await reportClient(at('2026-12-10T14:05:00Z'))
+    await reportClient(at('2026-12-10T14:06:00Z'))
+    expect(calls).toHaveLength(1)
   })
 })
 

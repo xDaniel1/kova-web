@@ -184,7 +184,7 @@ export function announcementLive(a: Announcement, now = Date.now()): boolean {
 export const announcementKey = (a: Announcement) => `${a.title}|${a.body}|${a.startsAt ?? ''}`
 
 // ---- storage (every access guarded; a blocked localStorage must not break the app)
-const K = { config: 'kova.remoteConfig.v1', seen: 'kova.remoteConfig.seenMessages', ann: 'kova.remoteConfig.dismissedAnnouncement', upd: 'kova.remoteConfig.dismissedUpdate', install: 'kova.installID' }
+const K = { config: 'kova.remoteConfig.v1', seen: 'kova.remoteConfig.seenMessages', ann: 'kova.remoteConfig.dismissedAnnouncement', upd: 'kova.remoteConfig.dismissedUpdate', install: 'kova.installID', checkIn: 'kova.checkInHour' }
 function get(key: string): string | null {
   try {
     return localStorage.getItem(key)
@@ -292,19 +292,78 @@ export async function recordRead(messageID: string, userID: string): Promise<voi
 export const CONFIG_KEYS = ['maintenance', 'min_version', 'latest_version', 'announcement', 'platform_overrides',
   'features.indoor_maps', 'features.traffic_reports', 'features.sync', 'features.speed_limits', 'features.traffic_coloring', 'features.transit', 'features.voice_guidance', 'features.place_labels', 'features.rural_detail', 'features.map_trees']
 
-export async function reportClient(): Promise<void> {
-  // Automated browsers (Playwright end-to-end runs, Lighthouse, crawlers) are not installs.
-  if (typeof navigator !== 'undefined' && navigator.webdriver) return
+/** The UTC hour a check-in counts for, e.g. "2026-12-10T14". */
+export const utcHour = (now: Date) => now.toISOString().slice(0, 13)
+
+/** Minutes east of UTC (New York in winter is -300), or null outside the range Tower accepts (-12:00 to +14:00). */
+export function utcOffsetMinutes(now: Date): number | null {
+  const raw = -now.getTimezoneOffset()
+  const m = raw === 0 ? 0 : raw // UTC gives -0; send 0 (NaN stays NaN and is refused below)
+  return Number.isInteger(m) && m >= -720 && m <= 840 ? m : null
+}
+
+// Once Tower answers that report_client_hour does not exist (0028 not applied), use report_client for the rest of the page.
+let legacyCheckIn = false
+let checkInFlight: Promise<void> | null = null
+let checkedInHour: string | null = null
+
+/**
+ * Checks in with Tower (install id, browser, version, channel, the config keys this build honours, and the
+ * UTC offset) at most once per UTC hour, shared by every tab through localStorage. Called when the app opens
+ * and whenever the tab comes back into view, so Tower's usage chart counts the hours the app is used.
+ * The hour is remembered only after Tower answers 2xx, so a failed check-in is tried again on the next
+ * return. Concurrent calls share one request. Fire and forget: it never throws.
+ */
+export function reportClient(now: Date = new Date()): Promise<void> {
+  // Automated browsers that identify themselves (navigator.webdriver: Playwright end-to-end runs, WebDriver
+  // tools) are not installs. Error reports use the same gate (reportError in errors.ts).
+  if (typeof navigator !== 'undefined' && navigator.webdriver) return Promise.resolve()
+  const hour = utcHour(now)
+  if (checkedInHour === hour || get(K.checkIn) === hour) return Promise.resolve()
+  if (checkInFlight) return checkInFlight
+  checkInFlight = (async () => {
+    try {
+      const ua = navigator.userAgent
+      const browser = /Edg\//.test(ua) ? 'Edge' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : /Firefox\//.test(ua) ? 'Firefox' : 'Browser'
+      const os = /iPhone|iPad/.test(ua) ? 'iOS' : /Android/.test(ua) ? 'Android' : /Mac OS X/.test(ua) ? 'macOS' : /Windows/.test(ua) ? 'Windows' : 'Web'
+      const body = { install_id: installID(), platform: 'web', app_version: APP_VERSION, build: APP_BUILD.slice(0, 32), os_version: `${browser} on ${os}`.slice(0, 64), channel: APP_CHANNEL, config_keys: CONFIG_KEYS }
+      const post = async (fn: string, payload: object) =>
+        fetch(`${REST}/rpc/${fn}`, { method: 'POST', headers: { ...(await headers()), 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
+      let res: Response | null = null
+      if (!legacyCheckIn) {
+        res = await post('report_client_hour', { ...body, utc_offset_minutes: utcOffsetMinutes(now) })
+        if (res.status === 404 && (await missingFunction(res))) {
+          legacyCheckIn = true
+          res = null
+        }
+      }
+      if (!res) res = await post('report_client', body)
+      if (res.ok) {
+        checkedInHour = hour
+        put(K.checkIn, hour)
+      }
+    } catch {
+      /* fire and forget: tried again on the next return to the tab */
+    } finally {
+      checkInFlight = null
+    }
+  })()
+  return checkInFlight
+}
+
+/** PostgREST's "no such function" answer (PGRST202). Any other 404 is an ordinary failure. */
+async function missingFunction(res: Response): Promise<boolean> {
   try {
-    const ua = navigator.userAgent
-    const browser = /Edg\//.test(ua) ? 'Edge' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : /Firefox\//.test(ua) ? 'Firefox' : 'Browser'
-    const os = /iPhone|iPad/.test(ua) ? 'iOS' : /Android/.test(ua) ? 'Android' : /Mac OS X/.test(ua) ? 'macOS' : /Windows/.test(ua) ? 'Windows' : 'Web'
-    await fetch(`${REST}/rpc/report_client`, {
-      method: 'POST',
-      headers: { ...(await headers()), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ install_id: installID(), platform: 'web', app_version: APP_VERSION, build: APP_BUILD.slice(0, 32), os_version: `${browser} on ${os}`.slice(0, 64), channel: APP_CHANNEL, config_keys: CONFIG_KEYS }),
-    })
+    const j = (await res.json()) as { code?: unknown }
+    return j?.code === 'PGRST202'
   } catch {
-    /* fire and forget */
+    return false
   }
+}
+
+/** Tests only: forget the in-memory check-in state. */
+export function resetCheckInForTests() {
+  legacyCheckIn = false
+  checkInFlight = null
+  checkedInHour = null
 }

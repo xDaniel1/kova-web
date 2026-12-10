@@ -2,7 +2,13 @@
 
 ## Unreleased
 
-- **CI runs on Node 24.** Node 22 has no `navigator.locks`, so the sync tests fell back to memory-only storage and leaked into each other (#44).
+- **Hourly check-in (Tower usage chart, Phase 2):** the app now checks in when it opens and each time its tab comes back into view, at most once per UTC hour, shared by every tab. Before, it checked in once per page load.
+  - It calls `report_client_hour` with the same fields as before plus the browser's UTC offset in minutes. The offset lets Tower chart local time; the time zone name and location are not sent.
+  - Until Tower's migration 0028 is applied, the first answer is "function not found" (404 PGRST202), and the page falls back to `report_client` for the rest of the visit.
+  - The hour is remembered only after Tower accepts the check-in, so a failed one is retried on the next return. Automated browsers still never check in.
+  - A page that opens hidden (a background tab, a prerender) checks in only once it is shown. The schedule lives in `src/hooks/remoteRefresh.ts`, tested without a browser.
+- **CI runs on Node 24**, as local development does. Node 22 has no `navigator.locks`, so the account-sync tests coming with #43 would fall back to memory-only storage there and leak into each other (#44).
+- **Repo:** generated coverage reports and TypeScript build info are no longer tracked (both are ignored). The U.S. coverage baseline table and the audit's state fixture move to `docs/coverage/`; the November 11 JSON snapshots are removed and remain in Git history (linked from that README).
 - **Security hardening (`sec/hardening`).**
   - **One rule for "the same place", shared with iOS Build 85** (`src/lib/placeIdentity.ts`). Web and iPhone sync one snapshot, so they now agree on when two saved places are one. Before this, the web treated anything within about 1 m as the same place whatever its name, so a sync, import or recent could drop a bank saved at a dentist's spot.
     - **Strict rule for anything that merges or drops data** (sync merges, the guest import, recents): the same id, or the same kind, title, subtitle and full address within 100 m. With no position on either side, names decide; with one only, never. An empty subtitle never equals a filled one. Copies merge only as whole groups in which every pair matches (union-find, then a pairwise check, split by id otherwise), so the input order never changes the result and a chain of copies 90 m apart keeps all three. The earliest copy is kept, with an empty name, emoji or colour filled from the others. A Home or Work moves over only if no other favorite holds it, and two different roles keep two entries.
@@ -164,6 +170,8 @@
   - **Photos:** load only when on screen, and the photo sorter uses only photos already shown.
 - **Edge function limits:** a per-IP rate limit, a daily cap and a kill switch; see `docs/google-cost.md`.
 - **CI:** e2e mocks Google; one live check runs after each deploy of main.
+- **CI:** e2e fakes both check-in calls (`report_client*`), so no test check-in reaches production now that `report_client_hour` exists there. The version test also asserts that only the hourly call is made, with a UTC offset. A shared fixture fakes the check-in in every browser context as a backstop.
+- **Error reports:** automated browsers that identify themselves (`navigator.webdriver`, as Playwright does) no longer send error reports, the same rule as the check-in, so neither CI's e2e runs nor the live check after each deploy can add rows to production's `client_errors`. In the mocked e2e suite, the shared fixture also fakes `client_errors` inserts in every browser context. Fixes #49.
 
 ## 1.0.11 — 2026-11-24
 

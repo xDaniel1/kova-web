@@ -45,4 +45,4 @@ Tracked in [#24](https://github.com/xDaniel1/kova-web/issues/24).
 - [ ] Inventory airport indoor floors and directory contents by venue, with confirmed/partial/unavailable status.
 - [ ] Add state-specific browser journeys and checks on physical low-end hardware.
 
-See [the state-by-state results](coverage/README.md). Provider samples are not comprehensive statewide certification.
+See [the state-by-state results](docs/coverage/README.md). Provider samples are not comprehensive statewide certification.

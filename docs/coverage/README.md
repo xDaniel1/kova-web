@@ -64,7 +64,7 @@ The initial New Shoreham audit failure was a harness error: `types=place` exclud
 
 ## Reproduce
 
-Use Node 22 and the existing `VITE_MAPBOX_TOKEN` environment variable or local `.env.local`. The script calls paid provider services and runs sequentially with request timeouts. It exits nonzero on gaps; it does not silently skip failures or retry them into passes.
+Use Node 24 and the existing `VITE_MAPBOX_TOKEN` environment variable or local `.env.local`. The script calls paid provider services and runs sequentially with request timeouts. It exits nonzero on gaps; it does not silently skip failures or retry them into passes.
 
 ```sh
 npm run audit:us
@@ -74,7 +74,7 @@ npm run audit:us -- --states=AK,HI
 
 The manual **U.S. coverage audit** GitHub workflow supports the same capital/smaller-town selection and stores the result as an artifact. It is not run automatically on every PR.
 
-Machine-readable snapshots: [capitals](us-latest.json), [smaller towns](us-small-towns-latest.json). Fixture list: [states and sample locations](us-states.json).
+The November 11 snapshots are available in Git history for [capitals](https://github.com/xDaniel1/kova-web/blob/c7f9710d67a0953756780b3707f15ed321d6be96/coverage/us-latest.json) and [smaller towns](https://github.com/xDaniel1/kova-web/blob/c7f9710d67a0953756780b3707f15ed321d6be96/coverage/us-small-towns-latest.json). New runs write JSON under `coverage/` by default; that folder is ignored by Git, so results are not committed. The [states and sample locations](us-states.json) fixture is tracked here.
 
 ## Next coverage work
 
