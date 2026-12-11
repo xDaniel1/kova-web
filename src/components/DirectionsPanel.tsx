@@ -1,3 +1,4 @@
+import { MapHint } from './MapHint'
 import { useState } from 'react'
 import { formatArrival, formatDistance, formatDuration } from '../lib/format'
 import type { Lane, Route, RouteStep, TravelMode } from '../lib/types'
@@ -88,6 +89,7 @@ function delayLabel(r: Route): string | null {
 export function DirectionsPanel(p: Props) {
   const { stops, routes, selectedRoute, mode, busy, error, near, onStops, onMode, onSelectRoute } = p
   const [details, setDetails] = useState(false)
+  const incomplete = stops.some((s) => s.kind === 'place' && !Number.isFinite(s.place.latitude))
   const route = routes[selectedRoute] ?? null
 
   const setStop = (i: number, s: Stop) => onStops(stops.map((x, j) => (j === i ? s : x)))
@@ -159,7 +161,10 @@ export function DirectionsPanel(p: Props) {
         <button className="icon-btn small" onClick={share} aria-label="Copy link to these directions" title="Share"><Icon name="share" size={18} /></button>
       </div>
 
-      {busy && <div className="loading-rows">{[0, 1].map((i) => <div key={i} className="skeleton tall" />)}</div>}
+      {incomplete && !error && !routes.length && (
+        <MapHint icon="directions" title="Where to?">Enter your stops above, then choose how you want to travel.</MapHint>
+      )}
+      {busy && !incomplete && <div className="loading-rows">{[0, 1].map((i) => <div key={i} className="skeleton tall" />)}</div>}
       {error && !busy && <p className="error pad">{error}</p>}
 
       {!busy && !details && routes.length > 0 && (

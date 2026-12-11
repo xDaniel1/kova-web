@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Explore nearby places, plan a route and sync your saved stops with Kova Maps on iPhone.">
+  <title>Kova Maps — Explore your city</title>
+  <link rel="icon" href="/favicon.svg">
+  <link rel="stylesheet" href="/src/about.css">
+</head>
+<body>
+  <header>
+    <a class="brand" href="/"><img src="/favicon.svg" width="38" height="38" alt="">Kova Maps</a>
+    <a class="iphone" href="https://testflight.apple.com/join/cWQN9SQm">Get the iPhone beta ↗</a>
+  </header>
+  <main>
+    <section>
+      <div class="copy">
+        <h1>Take the<br><em>scenic</em> route.</h1>
+        <p>Find a café, check the traffic or catch the next train. Keep your favorite stops close on the web and iPhone.</p>
+        <a class="cta" href="/">Open Kova Maps <span aria-hidden="true">→</span></a>
+      </div>
+      <svg viewBox="0 0 1000 900" aria-hidden="true">
+        <image href="/atlas.svg" width="1000" height="900"/>
+        <defs>
+          <path id="route" d="M290 645l70-41-43-141 216-128 52 22 106-63-23-75"/>
+        </defs>
+        <g fill="none" stroke-linejoin="round">
+          <use href="#route" stroke="white" stroke-width="22"/>
+          <use href="#route" stroke="#006980" stroke-width="14"/>
+          <use href="#route" stroke="#16a7b5" stroke-width="7"/>
+        </g>
+        <circle cx="290" cy="645" r="43" fill="#0087b632"/>
+        <circle cx="290" cy="645" r="17" fill="#007baf" stroke="white" stroke-width="6"/>
+        <g transform="translate(668 219)">
+          <ellipse rx="25" ry="7" fill="#153c4240"/>
+          <path d="M0 0Q-46-50-46-77a46 46 0 1 1 92 0Q46-50 0 0" fill="#ff6744" stroke="white" stroke-width="5"/>
+          <circle cy="-77" r="16" fill="white"/>
+        </g>
+        <g transform="translate(527 335)">
+          <circle r="15" fill="white" stroke="#006980" stroke-width="7"/>
+          <rect x="-129" y="-90" width="258" height="59" rx="19" fill="#12383d"/>
+          <text y="-51" text-anchor="middle" fill="white" font-size="26" font-weight="750">Riverside Café</text>
+        </g>
+      </svg>
+    </section>
+    <footer>
+      <article><b>01</b><h2>Explore nearby</h2><p>Search the area for coffee, parks and places to eat.</p></article>
+      <article><b>02</b><h2>Plan the trip</h2><p>Compare routes and check traffic before you leave.</p></article>
+      <article><b>03</b><h2>Save your stops</h2><p>Sign in to bring your saved places along on iPhone.</p></article>
+    </footer>
+  </main>
+</body>
+</html>
