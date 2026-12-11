@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 900" preserveAspectRatio="xMidYMid slice">
+ <defs>
+  <pattern id="blocks" width="154" height="106" patternUnits="userSpaceOnUse">
+   <rect width="154" height="106" fill="#fdfcf6"/>
+   <path fill="#e7e6da" d="M4 4h82v44H4zM92 4h57v44H92zM4 54h82v47H4zM92 54h57v47H92z"/>
+   <path fill="#dcded3" d="M8 8h42v11H20v22H8zM98 10h45v29h-8V20H98zM40 60h39v35H66V71H40zM97 61h17v34H97z"/>
+  </pattern>
+  <pattern id="trees" width="31" height="27" patternUnits="userSpaceOnUse">
+   <rect width="31" height="27" fill="#acd8ad"/>
+   <circle cx="8" cy="6" r="4" fill="#94cb9d"/><circle cx="23" cy="20" r="5" fill="#9bd1a0"/>
+  </pattern>
+  <path id="river" d="M740 -90C850 230 400 180 532 452S330 730 302 990"/>
+  <path id="roads" d="M-100 90L1020 570M-50 838L1040 192M130 960L430 -40M722 960L1000 71M-40 522L1130 824"/>
+ </defs>
+ <rect x="-500" y="-500" width="2000" height="2000" transform="rotate(-17 500 450)" fill="url(#blocks)"/>
+ <g transform="rotate(-17 500 450)">
+  <path fill="url(#trees)" d="M157 110h287v150H157zM620 535h145v202H620zM-20 640h260v210H-20zM770 4h220v200H770zM315 430h135v92H315z"/>
+  <path stroke="#e4f3cc" stroke-width="4" fill="none" d="M157 110l287 150m0-150L157 260M620 535l145 202m0-202L620 737M0 640l240 210"/>
+ </g>
+ <g fill="none">
+  <use href="#river" stroke="#a3d5b3" stroke-width="142"/>
+  <use href="#river" stroke="#86cbdc" stroke-width="116"/>
+  <use href="#river" stroke="#b4e2ec" stroke-width="106"/>
+  <use href="#roads" stroke="#d1d2c6" stroke-width="18"/>
+  <use href="#roads" stroke="#fffdf5" stroke-width="14"/>
+  <use href="#roads" stroke="#f1deaf" stroke-width="3"/>
+ </g>
+ <g font-family="system-ui,sans-serif" font-size="14" letter-spacing="3" font-weight="600" fill="#677771" text-anchor="middle" stroke="#fafaf1" stroke-width="4" paint-order="stroke">
+  <text x="286" y="398">WEST END</text><text x="764" y="560">RIVERSIDE</text>
+  <text x="824" y="255">EAST BANK</text><text x="197" y="686">MARKET DISTRICT</text>
+  <text x="610" y="804">SOUTH PARK</text><text x="447" y="134">NORTH HILL</text>
+ </g>
+</svg>

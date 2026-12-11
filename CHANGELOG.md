@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added a map illustration and product introduction at `/about.html`, linked from the Kova mark. The map remains the home page. Updated search, nearby categories, saved places, directions and map controls with responsive layouts, local Manrope type and keyboard focus indicators.
+
 - **Hourly check-in (Tower usage chart, Phase 2):** the app now checks in when it opens and each time its tab comes back into view, at most once per UTC hour, shared by every tab. Before, it checked in once per page load.
   - It calls `report_client_hour` with the same fields as before plus the browser's UTC offset in minutes. The offset lets Tower chart local time; the time zone name and location are not sent.
   - Until Tower's migration 0028 is applied, the first answer is "function not found" (404 PGRST202), and the page falls back to `report_client` for the rest of the visit.

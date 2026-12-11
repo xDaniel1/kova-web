@@ -15,6 +15,7 @@
     "e2e:live": "E2E_LIVE=1 playwright test --project=chrome"
   },
   "dependencies": {
+    "@fontsource-variable/manrope": "^5.3.2",
     "@supabase/supabase-js": "^2.49.0",
     "@tensorflow/tfjs-backend-cpu": "^4.22.0",
     "@tensorflow/tfjs-backend-webgl": "^4.22.0",

@@ -1,3 +1,4 @@
+import { MapHint } from './MapHint'
 import { roleLabel, sortedFavorites } from '../lib/favorites'
 import type { FavoritePlace, RecentSearch } from '../lib/types'
 import { Icon } from './Icon'
@@ -8,7 +9,7 @@ export function SavedPanel({ favorites, signedIn, onPick, onRemove }: { favorite
     <div className="panel-body">
       <h2 className="results-title">Saved</h2>
       <p className="muted small results-sub">{signedIn ? 'Synced with the Kova Maps iPhone app' : 'Kept on this device. Sign in to sync with your iPhone.'}</p>
-      {favorites.length === 0 && <p className="muted pad">Places you save appear here. Open a place and tap Save.</p>}
+      {favorites.length === 0 && <MapHint icon="bookmark" title="Keep a place handy">Places you save appear here. Open a place and tap Save.</MapHint>}
       <ul className="results">
         {sortedFavorites(favorites).map((f) => (
           <li key={f.id}>
@@ -32,7 +33,7 @@ export function RecentsPanel({ recents, onPick, onClear }: { recents: RecentSear
         <h2 className="results-title">Recents</h2>
         {recents.length > 0 && <button className="link-plain" onClick={onClear}>Clear all</button>}
       </div>
-      {recents.length === 0 && <p className="muted pad">Places you look at appear here.</p>}
+      {recents.length === 0 && <MapHint icon="history" title="Retrace your steps">Places you look at appear here.</MapHint>}
       <ul className="results">
         {recents.map((r) => (
           <li key={r.id}>
