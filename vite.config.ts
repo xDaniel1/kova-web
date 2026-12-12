@@ -31,6 +31,7 @@ export default defineConfig({
     cssCodeSplit: true,
     chunkSizeWarningLimit: 1800,
     rollupOptions: {
+      input: { main: "index.html", eta: "eta.html" },
       output: {
         // Long-lived vendor chunks: an app change doesn't make returning visitors re-download Mapbox.
         manualChunks(id) {
