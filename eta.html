@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex,nofollow">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Shared ETA · Kova Maps</title>
+  <link rel="icon" href="/favicon.svg">
+</head>
+<body>
+  <main>
+    <header><img src="/favicon.svg" width="32" height="32" alt=""> Kova Maps</header>
+    <section aria-live="polite">
+      <strong id="status">Checking link…</strong>
+      <h1 id="title">Shared ETA</h1>
+      <div id="time"></div>
+      <p id="detail"></p>
+    </section>
+    <footer>Only the arrival estimate is shared. Your sender’s location stays private.</footer>
+  </main>
+  <script type="module" src="/src/eta.ts"></script>
+</body>
+</html>

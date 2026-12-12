@@ -29,6 +29,8 @@ self.addEventListener('fetch', (e) => {
   const req = e.request
   if (req.method !== 'GET') return
   const url = new URL(req.url)
+  // The standalone ETA viewer must never replace the offline map shell.
+  if (url.origin === location.origin && url.pathname === "/eta.html") return
 
   // The photo sorter's model (about 4 MB, versioned path): download once, keep.
   if (url.origin === location.origin && url.pathname.startsWith('/models/')) {
